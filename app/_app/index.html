@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PDF校正アシスト</title>
   <!-- favicon を明示しないとブラウザが /favicon.ico を取りに行き、コンソールに404が出る。 -->
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%232457d6'/><path d='M9 16.5l5 5 9-11' fill='none' stroke='%23fff' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M6 2.5h14l6 6v21H6z' fill='%23fff' stroke='%231d1d1f' stroke-width='2' stroke-linejoin='round'/><path d='M10.5 11.5h8M10.5 16h11' fill='none' stroke='%231d1d1f' stroke-width='2' stroke-linecap='round'/><path d='M11 25.5l5-5.5 5 5.5' fill='none' stroke='%23c7351f' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
   <style id="kosei-startup-gate">
     /* Hide the shell until the module has completed its first coherent render. */
     html[data-kosei-startup="booting"] body { visibility: hidden; }
@@ -18,16 +18,16 @@
     html:not([data-kosei-advanced="true"]) .manual-flow { display: none !important; }
     #koseiStartupFailure {
       position: fixed; inset: 18px 18px auto; z-index: 1000;
-      padding: 14px 18px; border: 1px solid #fecdca; border-left: 5px solid #d92d20;
-      border-radius: 12px; background: #fff4f4; color: #7a271a; font-weight: 700;
+      padding: 12px 16px; border: 1px solid #c7351f; border-left-width: 4px;
+      border-radius: 4px; background: #fbf0ed; color: #1d1d1f; font-weight: 700;
     }
     #koseiStoppedState {
       position: fixed; inset: 0; z-index: 1100; display: grid; place-content: center;
-      gap: 8px; padding: 32px; background: #fcfcfd; color: #17171a; text-align: center;
+      gap: 8px; padding: 32px; background: #fff; color: #1d1d1f; text-align: center;
     }
-    #koseiStoppedState h2 { margin: 0; font-size: clamp(24px, 4vw, 40px); }
-    #koseiStoppedState p { margin: 0; color: #667085; }
-    .danger-action { border-color: #fda29b !important; color: #b42318 !important; }
+    #koseiStoppedState h2 { margin: 0; font-size: clamp(22px, 3vw, 28px); letter-spacing: .02em; }
+    #koseiStoppedState p { margin: 0; color: #646468; }
+    .danger-action { color: #c7351f !important; }
   </style>
   <script>
   (() => {
@@ -79,398 +79,511 @@
   })();
   </script>
   <style>
+    /* メイン画面。題材は指摘レポートと同じ「校正のゲラ」。白い紙と墨で静かに組み、朱は誤り・取り消しだけに使う。
+       以前は v52 → v94 と上書きの層を重ねていたが、1枚のスタイルシートに書き直した。
+       色: 紙 #fff / 墨 #1d1d1f / 墨2 #3d3d40 / 鼠 #646468（白地 5.9:1）/ 罫 #e3e3e0 / 机 #ebebe8 / 朱 #c7351f（白地 5.3:1）。
+           比較資料（日本語の原稿）を指すときだけ藍鼠 #3b6f96 を使う（指摘レポートと同じ）。
+           状態は必ず文字で示し、色（緑・黄土・朱）は補助にとどめる。
+       文字: 12 / 13 / 14 / 15（本文）/ 18（節見出し）/ 22（題）。原稿からの引用は明朝系。
+       余白: 4px を基準に 4 / 8 / 12 / 16 / 24 / 32 / 48。角丸は 4px（面は 6px）。影は紙（PDF）と浮く面（トースト）だけ。 */
     :root {
-      --bg: #fcfcfd;
-      --card: #ffffff;
-      --ink: #17171a;
-      --muted: #6f7078;
-      --line: #e7e7ec;
-      --line2: #ececf1;
-      --line-strong: #d8d8e0;
-      --soft: #f6f6f8;
-      --accent: #5E6AD2;
-      --accent-hover: #505cc7;
-      --accent2: #eef0fb;
-      --focus: rgba(94, 106, 210, .18);
-      --danger: #b42318;
-      --warn: #a15c00;
-      --ok: #0f7b55;
-      --shadow: 0 14px 40px rgba(16, 24, 40, .05);
+      --paper: #ffffff;
+      --ink: #1d1d1f;
+      --ink-2: #3d3d40;
+      --muted: #646468;
+      --rule: #e3e3e0;
+      --rule-strong: #cfcfcb;
+      --wash: #f3f3f1;
+      --desk: #ebebe8;
+      --shu: #c7351f;
+      --shu-wash: #fbf0ed;
+      --ref: #3b6f96;
+      --ref-wash: #edf2f6;
+      --ok: #1f6b4a;
+      --ok-wash: #eef5f1;
+      --warn: #8a5300;
+      --warn-wash: #fbf5e8;
+      --r: 4px;
+      --r-lg: 6px;
+      --shadow-paper: 0 1px 2px rgba(29, 29, 31, .08), 0 6px 18px rgba(29, 29, 31, .06);
+      --shadow-pop: 0 10px 28px rgba(29, 29, 31, .14);
       --ease: cubic-bezier(.22, 1, .36, 1);
       --font-ja: "BIZ UDPGothic", "BIZ UDPゴシック", "BIZ UDP Gothic", "Yu Gothic UI", "Meiryo", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-text: "Cambria", "BIZ UDPMincho", "BIZ UDP明朝", "Yu Mincho", serif;
+      /* 旧い名前（スクリプトが組み立てる要素のインラインスタイルから参照される）は新しい役割へ寄せる。 */
+      --bg: var(--paper);
+      --card: var(--paper);
+      --line: var(--rule);
+      --line2: var(--rule);
+      --line-strong: var(--rule-strong);
+      --soft: var(--wash);
+      --accent: var(--ink);
+      --accent-hover: #000000;
+      --accent2: var(--wash);
+      --focus: rgba(29, 29, 31, .2);
+      --danger: var(--shu);
     }
+
+    /* ---------- 土台 ---------- */
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
-      background: var(--bg);
+      background: var(--paper);
       color: var(--ink);
       font-family: var(--font-ja);
-      line-height: 1.65;
+      font-size: 15px;
+      line-height: 1.7;
       overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
     }
-    button, input, textarea { font: inherit; }
-    .page { width: min(100% - 36px, 1680px); margin: 0 auto; padding: 34px 0 56px; }
-    .top { display: grid; grid-template-columns: 1fr auto; gap: 20px; align-items: start; margin-bottom: 22px; }
-    h1 { margin: 0 0 8px; font-size: clamp(30px, 4vw, 46px); letter-spacing: -.04em; }
-    h2 { margin: 0 0 14px; font-size: clamp(22px, 2.1vw, 30px); letter-spacing: -.03em; }
-    .lead { max-width: 880px; margin: 0; color: var(--muted); font-size: 18px; }
-    .badge { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 999px; background: #ecfdf3; color: #067647; font-weight: 850; font-size: 14px; border: 1px solid #abefc6; }
-    .card { background: rgba(255,255,255,.94); border: 1px solid var(--line2); border-radius: 24px; padding: 24px; box-shadow: var(--shadow); margin: 18px 0; }
-    .drop-zone { border: 2px dashed #b9c8df; background: #fbfdff; border-radius: 22px; padding: 28px; cursor: pointer; transition: .16s ease; }
-    .reference-panel { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line2); }
-    .reference-panel .drop-zone { padding: 18px; }
-    .reference-panel .drop-icon { width: 56px; height: 56px; border-radius: 16px; }
-    .reference-panel .drop-title { font-size: 18px; }
-    .reference-actions { margin-top: 10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-    .compare-badge { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; background:#eef4ff; color:#2457d6; font-weight:900; font-size:12px; }
-    .drop-zone:hover, .drop-zone.dragover { border-color: var(--accent); background: #f5f8ff; }
-    .drop-inner { display: grid; grid-template-columns: auto 1fr; gap: 16px; align-items: center; }
-    .drop-icon { width: 72px; height: 72px; border-radius: 20px; display:grid; place-items:center; background: var(--accent2); color: var(--accent); font-weight: 950; letter-spacing: .06em; }
-    .drop-title { margin:0; font-size: 22px; font-weight: 900; }
-    .drop-subtitle { margin: 4px 0 0; color: var(--muted); }
-    .selected-file { margin-top: 12px; display: inline-flex; padding: 8px 12px; border-radius: 999px; background: #f2f4f7; color: #344054; font-weight: 800; }
-    .visually-hidden { position: absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
-    .status { margin-top: 14px; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line2); background: #f9fbff; color: #344054; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    a { color: var(--ink); text-underline-offset: 3px; }
+    a:hover { color: var(--muted); }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .92em; }
+    summary { cursor: pointer; }
+    .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    .btn:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
+    .drop-zone:focus-visible, .viewer-shell:focus-visible, .finding-card:focus-visible, .page-note[role="button"]:focus-visible,
+    .review-packet-row[data-review-packet-select]:focus-visible, .status:focus-visible, .review-source-evidence:focus-visible {
+      outline: 2px solid var(--ink); outline-offset: 2px;
+    }
+    .finding-card:focus-visible { outline-offset: -2px; }
+
+    /* ---------- 紙面の枠 ---------- */
+    .page { width: min(100% - 48px, 1680px); margin: 0 auto; padding: 0 0 64px; }
+    .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 24px; padding: 20px 0 16px; border-bottom: 1px solid var(--ink); }
+    .top > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; min-width: 0; }
+    h1 { margin: 0; font-size: 22px; font-weight: 700; line-height: 1.3; letter-spacing: .02em; }
+    h2 { margin: 0 0 16px; font-size: 18px; font-weight: 700; line-height: 1.4; letter-spacing: .02em; color: var(--ink); }
+    h3 { letter-spacing: .01em; }
+    .lead { margin: 0; max-width: 760px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .top > .row { gap: 4px; }
+    .badge { display: inline-flex; align-items: center; gap: 8px; margin-right: 8px; padding: 0; color: var(--muted); font-size: 12px; font-weight: 400; }
+    .hint { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+    .summary { font-size: 15px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
+    .empty { padding: 32px 16px; color: var(--muted); font-size: 13px; text-align: center; }
+
+    /* ---------- ボタン: 墨のベタ（主）・罫の枠（副）・文字だけ（補助） ---------- */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      min-height: 36px; padding: 6px 16px; border: 1px solid var(--ink); border-radius: var(--r);
+      background: var(--ink); color: #fff; font-size: 13.5px; font-weight: 700; line-height: 1.4; cursor: pointer;
+      transition: background-color .14s var(--ease), border-color .14s var(--ease), color .14s var(--ease);
+    }
+    .btn:hover:not(:disabled) { background: #000; border-color: #000; }
+    .btn:active:not(:disabled) { transform: translateY(1px); }
+    .btn.secondary { background: var(--paper); border-color: var(--rule-strong); color: var(--ink); font-weight: 400; }
+    .btn.secondary:hover:not(:disabled) { background: var(--wash); border-color: var(--ink-2); }
+    .btn.ghost { background: transparent; border-color: transparent; color: var(--shu); }
+    .btn:disabled { background: var(--wash); border-color: var(--rule); color: #8e8e92; cursor: not-allowed; }
+    .btn.secondary:disabled { background: var(--paper); }
+    /* 上部の補助操作は文字だけで置く（たまにしか使わない）。 */
+    .top .btn.secondary, #showCopilotBtn { min-height: 32px; padding: 4px 10px; border-color: transparent; background: transparent; color: var(--ink-2); font-size: 12.5px; }
+    .top .btn.secondary:hover:not(:disabled) { background: var(--wash); border-color: transparent; color: var(--ink); }
+    .top .btn.danger-action:hover:not(:disabled) { background: var(--shu-wash); }
+
+    /* ---------- 入力 ---------- */
+    .field { display: grid; gap: 6px; align-content: start; }
+    .field label { font-size: 13px; font-weight: 700; color: var(--ink); }
+    .field input, .field select, .field textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--rule-strong); border-radius: var(--r); background: var(--paper); color: var(--ink); font-size: 14px; }
+    .field input:hover:not(:disabled), .field select:hover:not(:disabled) { border-color: var(--ink-2); }
+    .field input:disabled { background: var(--wash); color: var(--muted); }
+    .field textarea { min-height: 118px; resize: vertical; line-height: 1.6; }
+    .field output.hint { font-size: 13.5px; color: var(--ink); }
+    .compact-field label { font-size: 12.5px; }
+    .compact-field input, .compact-field select { padding: 6px 10px; font-size: 13.5px; }
+    .settings-grid { display: grid; grid-template-columns: repeat(2, minmax(180px, 1fr)); gap: 16px 24px; }
+    .controls-grid { display: grid; grid-template-columns: minmax(280px, 420px) 1fr; gap: 24px; align-items: start; }
+    .field-error { color: var(--shu) !important; }
+    .input-error { border-color: var(--shu) !important; background: var(--shu-wash); }
+    .inline-setting { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
+    .inline-setting input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--ink); }
+    .inline-setting select { min-width: 200px; padding: 6px 8px; border: 1px solid var(--rule-strong); border-radius: var(--r); background: var(--paper); color: var(--ink); font-size: 12.5px; }
+
+    /* ---------- 状態を知らせる行（読み込み結果・校正ログ） ---------- */
+    .status { margin-top: 12px; padding: 8px 12px; border: 0; border-left: 2px solid var(--ink); border-radius: 0 var(--r) var(--r) 0; background: var(--wash); color: var(--ink); font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+    .privacy { border-left-color: var(--warn); background: var(--warn-wash); color: var(--warn); }
+    .scope-box { margin-bottom: 12px; padding: 8px 12px; border: 1px solid var(--rule); border-radius: var(--r); background: var(--paper); color: var(--muted); font-size: 13px; }
     /* 自動校正カードは取込のたびに行数が変わっても後続の配置を動かさない。 */
     #autoReviewCard[data-idle="true"] { height: auto; max-height: 24rem; }
     #autoReviewCard { height: clamp(12rem, 32vh, 24rem); overflow-y: auto; overflow-anchor: none; contain: layout paint; }
-    .auto-review-details { margin-top: 8px; border-top: 1px solid var(--line2); padding-top: 6px; }
-    .auto-review-details summary { color: var(--muted); font-size: 12px; cursor: pointer; }
-    .auto-review-details-body { margin-top: 6px; }
-    .auto-attempt-details { margin-top: 6px; padding: 7px 9px; border: 1px solid var(--line2); border-radius: 8px; background: #fff; }
-    .auto-attempt-details summary { color: var(--muted); font-size: 11.5px; cursor: pointer; }
-    .auto-attempt-timeline { margin: 6px 0; padding-left: 20px; color: var(--muted); font-size: 11.5px; }
-    .auto-raw-label { margin-top: 5px; color: var(--muted); font-size: 11px; font-weight: 700; }
-    .auto-raw-excerpt { max-height: 150px; margin: 4px 0 0; padding: 8px; overflow: auto; border-radius: 7px; background: #111827; color: #e5e7eb; font-size: 10.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
-    .auto-attempt-actions { margin-top: 5px; color: var(--muted); font-size: 11px; }
-    .privacy { border-color: #fedf89; background: #fffbeb; color: #7a4d00; }
-    .step-note { color: var(--muted); margin: -4px 0 18px; }
-    .controls-grid { display: grid; grid-template-columns: minmax(280px, 420px) 1fr; gap: 18px; align-items: start; }
-    .field { display: grid; gap: 8px; }
-    .field label { font-weight: 900; }
-    .field input, .field select, .field textarea { width: 100%; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; background: #fff; color: var(--ink); }
-    .field textarea { min-height: 118px; resize: vertical; line-height: 1.6; }
-    .hint { margin: 0; color: var(--muted); font-size: 14px; }
-    .help-card { margin-top: 8px; padding: 12px 14px; border: 1px solid #d6b6f6; border-radius: 14px; background: #fbfaff; color: #37352f; line-height: 1.65; }
-    .help-card code { display:inline-block; background:#f6f5f4; border:1px solid #e5e3df; border-radius:8px; padding:1px 6px; font-family:ui-monospace, SFMono-Regular, Consolas, monospace; color:#1a1a1a; }
-    .mapping-guide { margin-top: 10px; display:grid; gap:10px; padding: 14px; border:1px solid #e5e3df; border-radius:18px; background:#fafaf9; }
-    .mapping-format { display:grid; grid-template-columns: 1fr auto 1fr; gap:10px; align-items:center; }
-    .mapping-format span { padding: 12px 14px; border-radius:14px; background:#fff; border:1px solid #e5e3df; font-weight:900; color:#37352f; }
-    .mapping-format b { color:#5645d4; font-size:24px; line-height:1; }
-    .mapping-examples { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-    .example-chip { border:1px solid #d6b6f6; background:#f4efff; color:#391c57; border-radius:999px; padding:8px 12px; font-size:14px; font-weight:900; cursor:pointer; box-shadow:none; }
-    .mapping-note { margin:0; color:#667085; font-size:14px; line-height:1.55; }
+    #autoReviewCard { margin-top: 4px; padding: 12px 16px; font-variant-numeric: tabular-nums; }
+    #autoReviewCard > strong:first-child { font-size: 14px; }
+    #autoReviewCard a { margin-left: 4px; font-weight: 700; }
+    .auto-review-details { margin-top: 8px; border-top: 1px solid var(--rule-strong); padding-top: 6px; }
+    .auto-review-details summary { color: var(--muted); font-size: 12px; }
+    .auto-review-details summary:hover { color: var(--ink); }
+    .auto-review-details-body { margin-top: 6px; line-height: 1.9; }
+    .auto-attempt-details { margin-top: 6px; padding: 6px 10px; border: 1px solid var(--rule); border-radius: var(--r); background: var(--paper); }
+    .auto-attempt-details summary { color: var(--muted); font-size: 12px; }
+    .auto-attempt-timeline { margin: 6px 0; padding-left: 20px; color: var(--muted); font-size: 12px; }
+    .auto-raw-label { margin-top: 6px; color: var(--muted); font-size: 11.5px; font-weight: 700; }
+    .auto-raw-excerpt { max-height: 150px; margin: 4px 0 0; padding: 8px 10px; overflow: auto; border-radius: var(--r); background: var(--ink); color: #ececea; font: 11.5px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .auto-attempt-actions { margin-top: 6px; color: var(--muted); font-size: 12px; }
 
-    .row { display:flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    .btn { border: 0; background: var(--accent); color: #fff; border-radius: 14px; padding: 11px 18px; font-weight: 900; cursor: pointer; box-shadow: 0 8px 20px rgba(36,87,214,.18); }
-    .btn:hover:not(:disabled) { filter: brightness(.97); }
-    .btn.secondary { background: #fff; color: #344054; border: 1px solid var(--line); box-shadow: none; }
-    .btn.ghost { background: transparent; color: var(--accent); box-shadow: none; border: 1px solid #bfcbf5; }
-    .btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
-    .prompt-details { margin-top: 14px; }
-    .prompt-details summary { cursor: pointer; color: var(--muted); font-weight: 850; padding: 10px 0; }
-    .prompt-box, .response-box { width: 100%; min-height: 260px; resize: vertical; border: 1px solid var(--line); border-radius: 18px; padding: 16px; background: #fff; line-height: 1.7; }
-    .prompt-box { min-height: 330px; font-size: 14px; }
-    .response-box { min-height: 230px; }
-    .scope-box { padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: #fbfdff; margin-bottom: 12px; color: #344054; font-weight: 850; }
-    .viewer-bar { display:grid; grid-template-columns:minmax(0, 1fr); align-items:start; gap:9px; margin-bottom:14px; }
-    .viewer-bar > .summary { min-width:0; min-height:1.5em; overflow-wrap:anywhere; }
-    .viewer-bar > .row { justify-content:flex-start; }
-    .inline-setting { display:flex; align-items:center; gap:8px; color:var(--muted); font-weight:700; font-size:13px; }
-    .inline-setting select { min-width:230px; padding:9px 10px; border:1px solid var(--line); border-radius:10px; background:#fff; color:var(--ink); font-weight:700; }
-    .summary { font-weight: 900; color: var(--ink); }
-    .workbench { display: grid; grid-template-columns: minmax(320px, 420px) minmax(0, 1fr); gap: 18px; align-items: start; }
-    .workbench > * { min-width: 0; }
-    .workbench > div:last-child { min-width: 0; max-width: 100%; overflow: hidden; }
-    .list { max-height: 720px; overflow: auto; border: 1px solid var(--line2); border-radius: 18px; background: #fbfcff; padding: 12px; }
-    .finding-card { border: 1px solid var(--line2); background: #fff; border-radius: 16px; padding: 14px; margin: 0 0 10px; cursor: pointer; }
-    .finding-card.active { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(36,87,214,.12); }
-    .finding-card:focus-visible, .page-note[role="button"]:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-    .quality-warning { display:inline-flex; margin-top:8px; padding:4px 8px; border-radius:999px; background:#fffaeb; color:#b54708; border:1px solid #fedf89; font-weight:800; font-size:12px; }
-    .finding-head { display:flex; justify-content: space-between; gap: 10px; align-items: baseline; }
-    .finding-title { font-weight: 950; }
-    .severity { font-size: 12px; border-radius: 999px; padding: 3px 8px; font-weight: 900; background: #f2f4f7; color: #344054; }
-    .severity.high { background: #fef3f2; color: var(--danger); }
-    .severity.medium { background: #fffaeb; color: var(--warn); }
-    .severity.low { background: #eff8ff; color: #175cd3; }
-    .quote { margin: 9px 0 0; font-weight: 850; color: #344054; }
-    .fix-main { margin-top: 10px; padding: 9px 11px; border-left: 5px solid var(--warn); border-radius: 12px; background: #fff8eb; color: #101828; font-weight: 950; line-height: 1.55; }
-    .fix-sub { margin-top: 7px; padding: 8px 10px; border-radius: 10px; background: #f8fafc; color: #344054; font-weight: 850; }
-    .reason { margin-top: 7px; color: var(--muted); font-size: 14px; }
-    .empty { color: var(--muted); padding: 26px; text-align: center; }
-    .viewer-shell { width: 100%; max-width: 100%; min-width: 0; height:auto; min-height:0; overflow:auto; overscroll-behavior:contain; background: #dce3ee; border-radius: 20px; border: 1px solid #cad5e4; padding: 20px; }
-    .pages-container { display: grid; gap: 22px; align-items: start; }
-    .pages-container.native-pdf-container { width: 100%; max-width: 100%; min-width: 0; height:auto; min-height:0; display: block; }
-    .native-pdf-frame { width: 100%; height: 100%; min-height: 560px; border: 0; border-radius: 12px; background: #fff; box-shadow: 0 12px 28px rgba(16,24,40,.18); }
-    .native-pdf-help { margin-top: 10px; padding: 10px 12px; border: 1px solid #cfd8e6; border-radius: 12px; background: #fff; color: #475467; font-size: 13px; line-height: 1.55; }
-    .page-wrap { display:flex; gap: 14px; align-items: stretch; justify-content: center; }
-    .page-frame { background: #fff; box-shadow: 0 12px 28px rgba(16,24,40,.18); position: relative; flex: 0 0 auto; }
-    .pdf-canvas { display:block; background:#fff; }
-    .native-pdf-frame { display:block; width:100%; height:100%; min-height:600px; border:0; border-radius:14px; background:#fff; box-shadow:0 12px 28px rgba(16,24,40,.18); }
-    .native-pdf-note { color:#667085; font-size:13px; margin-top:8px; }
-    .pdfjs-original-container { width:100%; max-width:100%; min-width:0; height:auto; min-height:0; display:flex; flex-direction:column; align-items:center; gap:10px; overflow:visible; contain:layout paint; }
-    .pdfjs-original-page { position:relative; flex:0 0 auto; background:#fff; box-shadow:0 12px 28px rgba(16,24,40,.18); border-radius:12px; overflow:hidden; }
-    .pdfjs-original-canvas { display:block; background:#fff; }
-    .pdfjs-highlight-layer { position:absolute; inset:0; pointer-events:none; z-index:4; }
-    .pdfjs-highlight-box { position:absolute; background:rgba(255, 220, 0, .42); outline:2px solid rgba(221, 91, 0, .9); border-radius:3px; box-shadow:0 0 0 1px rgba(255,255,255,.65) inset; mix-blend-mode:multiply; }
-    .pdfjs-highlight-box.active { animation: pdfKoseiPulse 1.1s ease-in-out 0s 2; }
-    @keyframes pdfKoseiPulse { 0%,100%{ outline-width:2px; } 50%{ outline-width:5px; } }
-    .pdfjs-original-help { width:100%; max-width:980px; padding:10px 12px; border:1px solid #cfd8e6; border-radius:12px; background:#fff; color:#475467; font-size:13px; line-height:1.55; }
-    .pdfjs-original-help.error { border-color:#ffb3b3; border-left:5px solid #d92d20; background:#fff4f4; color:#8a1f1f; font-weight:850; }
-    .page-notes { width: 320px; background: #fff; border: 1px solid #cfd8e6; border-radius: 18px; box-shadow: 0 12px 26px rgba(16,24,40,.08); padding: 14px; align-self: stretch; max-height: 100%; overflow: auto; }
-    .page-note-title { font-weight: 950; margin-bottom: 8px; }
-    .page-note { border-top: 1px solid var(--line2); padding: 10px 0; }
-    .page-note[role="button"] { cursor: pointer; }
-    .page-note:first-of-type { border-top: 0; }
-    .page-note strong { display:block; margin-bottom: 4px; }
-    .page-note .area { color: #667085; font-size: 12px; margin-top: 4px; }
-    .page-note-empty { color: #98a2b3; font-size: 13px; }
-    .toast { position: fixed; right: 22px; bottom: 22px; max-width: min(520px, calc(100vw - 44px)); padding: 14px 18px; background: #101828; color: #fff; border-radius: 16px; box-shadow: 0 16px 40px rgba(16,24,40,.25); opacity:0; transform: translateY(8px); transition:.18s ease; pointer-events:none; z-index: 20; }
-    .toast.show { opacity:1; transform: translateY(0); }
-    .mini-steps { display:grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 16px; }
-    .mini-step { padding: 12px; border: 1px solid var(--line2); background: #fbfdff; border-radius: 16px; color: #344054; }
-    .mini-step strong { display:block; color: var(--ink); margin-bottom: 2px; }
-
-
-    /* v52: 初見でも見やすい大きめUI */
-    body { font-size: 18px; line-height: 1.72; }
-    .page { width: min(100% - 48px, 1760px); padding: 42px 0 68px; }
-    .top { grid-template-columns: 1fr; margin-bottom: 20px; }
-    .badge { font-size: 16px; padding: 10px 15px; }
-    h1 { font-size: clamp(44px, 5.2vw, 70px); line-height: 1.08; margin-bottom: 12px; }
-    h2 { font-size: clamp(30px, 2.7vw, 42px); line-height: 1.22; margin-bottom: 18px; }
-    .lead { max-width: 1180px; font-size: clamp(20px, 1.45vw, 25px); color: #344054; }
-    .workflow { display:grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin: 26px 0 30px; }
-    .workflow-step { background: rgba(255,255,255,.96); border: 1px solid var(--line2); border-radius: 26px; padding: 22px; box-shadow: 0 14px 38px rgba(16,24,40,.07); display:grid; gap: 8px; }
-    .workflow-no { width: 46px; height: 46px; border-radius: 16px; display:grid; place-items:center; background: var(--accent); color: #fff; font-weight: 950; font-size: 22px; }
-    .workflow-title { font-size: 22px; font-weight: 950; letter-spacing: -.02em; }
-    .workflow-text { color: var(--muted); font-size: 17px; }
-    .card { border-radius: 30px; padding: 34px; margin: 24px 0; }
-    .step-note { margin: 0 0 24px; padding: 17px 20px; border-left: 7px solid var(--accent); border-radius: 18px; background: #f8fbff; color: #344054; font-size: 20px; }
-    .drop-zone { border-radius: 26px; padding: 36px; }
-    .reference-panel { margin-top: 24px; padding-top: 24px; }
-    .reference-panel .drop-zone { padding: 24px; }
-    .drop-inner { gap: 20px; }
-    .drop-icon { width: 88px; height: 88px; border-radius: 24px; font-size: 22px; }
-    .reference-panel .drop-icon { width: 70px; height: 70px; border-radius: 20px; font-size: 18px; }
-    .drop-title { font-size: 29px; line-height: 1.25; }
-    .reference-panel .drop-title { font-size: 24px; }
-    .drop-subtitle { font-size: 18px; color: #475467; }
-    .selected-file { font-size: 17px; padding: 10px 14px; }
-    .status { font-size: 18px; padding: 16px 18px; border-radius: 18px; }
-    .controls-grid { grid-template-columns: minmax(340px, 480px) 1fr; gap: 24px; }
-    .field { gap: 10px; }
-    .field label { font-size: 21px; }
-    .field input, .field select, .field textarea { font-size: 20px; padding: 17px 18px; border-radius: 18px; }
-    .settings-grid { display:grid; grid-template-columns: repeat(2, minmax(180px, 1fr)); gap: 12px; }
-    .compact-field label { font-size: 15px; }
-    .compact-field input, .compact-field select { padding: 12px 14px; font-size: 16px; }
-    .hint { font-size: 17px; color: #475467; }
-    .row { gap: 12px; }
-    .btn { font-size: 18px; padding: 16px 24px; border-radius: 18px; }
-    .prompt-details summary { font-size: 19px; padding: 14px 0; }
-    .prompt-box, .response-box { font-size: 19px; padding: 18px; border-radius: 20px; }
-    .prompt-box { min-height: 360px; font-size: 17px; }
-    .response-box { min-height: 260px; }
-    .scope-box { font-size: 18px; padding: 16px 18px; border-radius: 18px; }
-    .mini-steps { gap: 14px; }
-    .mini-step { padding: 18px; border-radius: 22px; font-size: 18px; }
-    .mini-step strong { font-size: 20px; margin-bottom: 4px; }
-    .viewer-bar { margin-bottom: 18px; }
-    .summary { font-size: 22px; }
-    .workbench { grid-template-columns: minmax(360px, 480px) minmax(0, 1fr); gap: 22px; }
-    .workbench > * { min-width: 0; }
-    .list { border-radius: 22px; padding: 14px; }
-    .finding-card { padding: 18px; border-radius: 20px; font-size: 18px; }
-    .severity { font-size: 14px; padding: 4px 10px; }
-    .reason { font-size: 16px; }
-    .viewer-shell { border-radius: 24px; padding: 24px; }
-    .page-notes { width: 390px; padding: 18px; border-radius: 22px; font-size: 16px; }
-    .page-note-title { font-size: 19px; }
-    .page-note-empty { font-size: 15px; }
-    .toast { font-size: 17px; border-radius: 18px; }
-    @media (max-width: 1240px) { .workflow { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    @media (max-width: 680px) {
-      .page { width: min(100% - 24px, 100%); padding-top: 24px; }
-      .workflow { grid-template-columns: 1fr; }
-      .card { padding: 22px; border-radius: 24px; }
-      .drop-inner { grid-template-columns: 1fr; }
-      .drop-zone { padding: 24px; }
-      .drop-title { font-size: 24px; }
-      .btn { width: 100%; justify-content: center; }
-    }
-
-    @media (max-width: 1080px) {
-      .top, .controls-grid, .workbench { display:block; }
-      .mini-steps { grid-template-columns: 1fr; }
-      .page-wrap { flex-direction: column; align-items: center; }
-      .page-notes { width: min(100%, 720px); }
-      .viewer-shell { min-height: 560px; }
-    }
-
-    /* ===== v94 Phase3 theme: Apple白基調 × Linearミニマル（上書きレイヤー） ===== */
-    [hidden] { display: none !important; }
-    body { font-size: 15px; line-height: 1.68; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
-    .page { width: min(100% - 48px, 1680px); padding: 40px 0 64px; }
-    .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; max-width: 1160px; margin: 0 auto 8px; }
-    .send-notice {
-      margin: 0 0 14px; padding: 10px 14px; border-radius: 8px;
-      background: #f3f7fb; border: 1px solid #cddbe8; font-size: 13px; line-height: 1.7;
-    }
-    .send-notice-title { margin: 0 0 4px; font-weight: 700; color: #1f3b57; }
-    .send-notice ul { margin: 0; padding-left: 1.2em; }
-    .send-notice code { background: #fff; padding: 0 3px; border-radius: 3px; }
-    .send-notice-foot { margin: 4px 0 0; color: #4a5c6b; }
-    .card { max-width: 1160px; margin: 16px auto; padding: 28px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); box-shadow: none; }
-    .card:has(.workbench) { max-width: 1680px; }
-    h1 { font-size: 22px; font-weight: 700; letter-spacing: -.01em; line-height: 1.2; margin: 0 0 6px; }
-    h2 { font-size: 16px; font-weight: 700; letter-spacing: -.01em; line-height: 1.25; margin: 0 0 14px; color: var(--ink); }
-    .lead { font-size: 13.5px; color: var(--muted); max-width: 760px; margin: 0; }
-    .badge { font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 999px; background: var(--card); color: var(--muted); border: 1px solid var(--line); }
-    .step-note { margin: -6px 0 18px; padding: 0; border: 0; background: transparent; color: var(--muted); font-size: 13.5px; }
-
-    .btn { font-size: 13.5px; font-weight: 600; padding: 9px 16px; border-radius: 8px; background: var(--accent); box-shadow: none; transition: background-color .14s var(--ease), border-color .14s var(--ease), box-shadow .14s var(--ease); }
-    .btn:hover:not(:disabled) { background: var(--accent-hover); filter: none; }
-    .btn.secondary { background: var(--card); color: var(--ink); border: 1px solid var(--line-strong); }
-    .btn.secondary:hover:not(:disabled) { background: var(--soft); border-color: var(--line-strong); }
-    .btn.ghost { color: var(--danger); border: 0; background: transparent; }
-    .btn:disabled { opacity: .45; }
-    .btn:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
-    a { color: var(--accent); }
-
-    .drop-zone { border: 1px dashed var(--line-strong); background: #fbfbfd; border-radius: 10px; padding: 22px; transition: background-color .14s var(--ease), border-color .14s var(--ease); }
-    .drop-zone:hover, .drop-zone.dragover { border-color: var(--accent); background: var(--accent2); }
-    .drop-inner { gap: 14px; }
-    .drop-icon, .reference-panel .drop-icon { width: 44px; height: 44px; border-radius: 10px; background: var(--soft); color: var(--muted); font-weight: 700; font-size: 12px; letter-spacing: .04em; }
-    .drop-title, .reference-panel .drop-title { font-size: 15px; font-weight: 600; }
-    .drop-subtitle { font-size: 12.5px; color: var(--muted); }
-    .selected-file { font-size: 12.5px; font-weight: 600; padding: 5px 10px; background: var(--soft); color: var(--ink); }
-    .compare-badge { font-size: 11px; font-weight: 600; padding: 3px 8px; background: var(--accent2); color: var(--accent); }
-    .reference-panel { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line2); }
-    .setup-summary { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13.5px; color: var(--ink); padding: 2px 0 2px; }
-    .setup-summary a { font-weight: 600; font-size: 12.5px; }
-
-    .status { font-size: 13px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: #fbfbfd; color: var(--ink); }
-    .scope-box { font-size: 13px; font-weight: 500; padding: 10px 12px; border-radius: 8px; background: #fbfbfd; color: var(--muted); }
-    .hint { font-size: 12.5px; color: var(--muted); }
-    .field label { font-size: 13px; font-weight: 600; color: var(--ink); }
-    .field input, .field select, .field textarea { font-size: 13.5px; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line-strong); }
-    .compact-field label { font-size: 12px; color: var(--muted); }
-    .compact-field input, .compact-field select { padding: 7px 9px; font-size: 13px; }
-    .settings-grid { gap: 10px; }
-    .controls-grid { gap: 28px; }
-
-    .prompt-details { margin-top: 12px; }
-    .prompt-details summary { font-size: 13px; font-weight: 600; color: var(--muted); padding: 8px 0; }
-    .prompt-details summary:hover { color: var(--ink); }
-    .prompt-details.manual-flow summary, .fold-summary { color: var(--muted); }
-    .prompt-box, .response-box { font-size: 12.5px; padding: 12px; border-radius: 10px; border-color: var(--line); }
-    .mini-steps { gap: 8px; margin-top: 12px; }
-    .mini-step { font-size: 12.5px; padding: 10px 12px; border-radius: 8px; background: #fbfbfd; border-color: var(--line2); color: var(--muted); }
-    .mini-step strong { font-size: 13px; color: var(--ink); }
-
-    .summary { font-size: 14px; font-weight: 600; }
-    .viewer-bar .btn { padding: 6px 12px; font-size: 12.5px; }
-    .inline-setting { font-size: 12px; font-weight: 500; }
-    .inline-setting select { font-size: 12.5px; font-weight: 500; padding: 6px 8px; border-radius: 8px; min-width: 200px; }
-
-    .list { border: 1px solid var(--line); border-radius: 10px; background: var(--card); padding: 0; }
-    .finding-card { border: 0; border-top: 1px solid var(--line2); border-radius: 0; margin: 0; padding: 13px 14px 13px 14px; font-size: 15px; transition: background-color .14s var(--ease); }
-    .finding-card:first-child { border-top: 0; }
-    .finding-card:hover { background: #fafafb; }
-    .finding-card.active { background: var(--soft); border-color: var(--line2); box-shadow: inset 2px 0 0 var(--accent); }
-    .finding-reason { margin: 12px 0; line-height: 1.65; overflow-wrap: anywhere; }
-    .finding-reason p { margin: 4px 0 0; white-space: pre-wrap; }
-    .finding-options { margin-top: 12px; border-top: 1px solid var(--line2); }
-    .finding-options > summary { padding: 12px 0; cursor: pointer; color: #475467; }
-    .finding-title { font-size: 15.5px; font-weight: 600; }
-    .severity { font-size: 11px; font-weight: 600; padding: 2px 8px; }
-    .severity.high { background: #fef3f2; color: var(--danger); }
-    .severity.medium { background: #fffaf0; color: var(--warn); }
-    .severity.low { background: var(--soft); color: var(--muted); }
-    .fix-main { margin-top: 7px; padding: 0; border: 0; background: transparent; color: var(--ink); font-weight: 500; font-size: 14.5px; line-height: 1.6; }
-    .fix-sub { margin-top: 4px; padding: 0; background: transparent; color: var(--muted); font-weight: 500; font-size: 14px; }
-    .reason { font-size: 13.5px; margin-top: 4px; }
-    .quote { font-weight: 500; font-size: 12.5px; }
-    .empty { font-size: 13px; padding: 32px 20px; }
-
-    .viewer-shell { background: #f4f4f6; border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
-    .page-frame, .pdfjs-original-page, .native-pdf-frame { box-shadow: 0 4px 16px rgba(16, 24, 40, .08); border-radius: 6px; }
-    .page-notes { border: 1px solid var(--line); border-radius: 10px; box-shadow: none; font-size: 13px; }
-    .page-note-title { font-size: 13.5px; font-weight: 600; }
-
-    .toast { font-size: 13px; padding: 10px 14px; border-radius: 10px; background: #17171a; box-shadow: 0 8px 24px rgba(16, 24, 40, .18); }
-    .workflow { display: none; }
-    .advanced-only[hidden] { display: none !important; }
-    .auto-start-primary { width:100%; min-height:54px; font-size:16px; }
-    /* 開始ボタンは2つある。押す前に違いが読めないと選べないので、説明を添えて横に並べる。 */
-    .start-option { flex:1 1 300px; min-width:0; }
-    .start-option > .btn { width:100%; min-height:54px; font-size:16px; }
-    .start-option > p { margin:6px 2px 0; font-size:12.5px; line-height:1.65; color:#5a5a5f; }
-    .start-option > p strong { color:#3a3a3f; }
-    .field-error{color:#b42318 !important}.input-error{border-color:#f04438 !important;background:#fffbfa}
-    .reference-list-ui{display:grid;gap:8px;margin-top:10px}.reference-item{display:grid;grid-template-columns:minmax(180px,1fr) auto auto auto;gap:8px;align-items:center;padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:#fff}.reference-item .ref-buffer{display:flex;align-items:center;gap:4px;white-space:nowrap;font-size:12.5px;color:var(--muted,#475467)}.reference-item .ref-buffer input{width:56px}.reference-item strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.reference-item select,.reference-item input{padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#fff}.reference-item button{min-height:30px;padding:5px 9px}
-
-    /* 初回利用時は、PDF選択から開始までを一続きの作業として一画面に収める。 */
-
-    .setup-workflow { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; max-width: 1160px; margin: 14px auto 18px; padding: 0 22px; }
-    .setup-workflow > .card { max-width: none; width: auto; margin: 0; padding: 20px 22px; }
-    .setup-workflow h2 { margin-bottom: 12px; }
+    /* ---------- 準備: PDFを選ぶ → 校正を開始（中央の1段組） ---------- */
+    .setup-workflow { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: start; max-width: 1040px; margin: 0 auto; padding: 32px 0 48px; }
+    .card { margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+    .setup-workflow > .card { max-width: none; width: auto; }
     .upload-card { grid-column: 1 / -1; }
+    .upload-card > h2 { display: inline-block; margin: 0 16px 12px 0; vertical-align: baseline; }
+    .upload-card > .send-notice { display: inline-block; vertical-align: baseline; }
+    .upload-card > .send-notice[open] { display: block; margin: 0 0 12px; }
     .pdf-choice-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(260px, .8fr); gap: 14px; align-items: stretch; }
     .target-choice-panel { min-width: 0; display: flex; padding: 0; border: 0; border-radius: 0; background: transparent; }
-    .pdf-choice-grid .secondary-setup-card { min-width: 0; display: flex; flex-direction: column; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
+    .pdf-choice-grid .secondary-setup-card { min-width: 0; display: flex; flex-direction: column; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; gap: 8px; }
     .pdf-choice-grid .target-choice-panel .drop-zone,
     .pdf-choice-grid .secondary-setup-card .drop-zone { width: 100%; min-height: 156px; flex: 1 1 auto; align-content: center; }
-    .pdf-choice-grid .target-choice-panel .drop-zone { border-color: rgba(94, 106, 210, .58); background: #fbfcff; }
-    .pdf-choice-grid .secondary-setup-card .drop-zone { border-color: var(--line-strong); background: #fbfbfd; }
     .pdf-choice-grid .reference-list-ui, .pdf-choice-grid .reference-actions { margin-top: 0; }
+
+    /* 置き場: 校正する英文が主、照らし合わせる原稿は従。枠の濃さ・紙片の色・文字の濃さで差をつける。 */
+    .drop-zone { display: grid; padding: 20px 24px; border: 1px dashed var(--rule-strong); border-radius: var(--r-lg); background: var(--paper); cursor: pointer; transition: background-color .14s var(--ease), border-color .14s var(--ease); }
+    .drop-zone:hover, .drop-zone.dragover { border-color: var(--ink); background: var(--wash); }
+    .drop-zone.dragover { border-style: solid; }
+    .target-choice-panel .drop-zone { border-color: var(--ink-2); }
+    .drop-inner { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px; align-items: center; }
+    /* 紙片: 右上を折った1枚の原稿。何語の紙を置く場所かを紙片の上に書く。 */
+    .drop-icon { width: 44px; height: 56px; display: grid; place-items: center; padding-top: 8px; border-radius: 2px; background: var(--ink); color: #fff; font-size: 12px; font-weight: 700; letter-spacing: .04em; clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%); }
+    .reference-panel .drop-icon { background: var(--ref-wash); color: var(--ref); box-shadow: inset 0 0 0 1px var(--ref); }
+    .drop-title { margin: 0; font-size: 16px; font-weight: 700; line-height: 1.5; }
+    .drop-subtitle { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+    .secondary-setup-card .drop-title { font-size: 14px; color: var(--ink-2); }
+    .selected-file { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--rule); color: var(--ink); font-size: 13px; font-weight: 700; line-height: 1.5; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .compare-badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: var(--r); background: var(--ref-wash); color: var(--ref); font-size: 11.5px; font-weight: 700; }
+    .reference-panel { min-width: 0; }
+    .reference-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .upload-card .reference-actions .btn:disabled { display: none; }
+    .reference-actions .btn { min-height: 28px; padding: 2px 0; border: 0; background: transparent; color: var(--muted); font-size: 12.5px; text-decoration: underline; text-decoration-color: var(--rule-strong); text-underline-offset: 3px; }
+    .reference-actions .btn:hover:not(:disabled) { background: transparent; color: var(--ink); }
+    .setup-summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 2px 0; font-size: 13.5px; color: var(--ink); }
+    .setup-summary a { font-size: 12.5px; font-weight: 700; }
+
+    /* 添付済みの原稿の行は、親が狭い2カラムでも子要素が幅を奪わない。 */
+    .reference-list-ui { display: grid; gap: 0; }
+    .reference-list-ui .ref-list-hint { margin: 0; }
+    .reference-item, .reference-item > * { min-width: 0; }
+    .reference-item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto; gap: 6px 8px; align-items: center; max-width: 100%; overflow: hidden; padding: 8px 0; border-bottom: 1px solid var(--rule); }
+    .reference-item strong { min-width: 0; overflow: hidden; grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; font-size: 13px; }
+    .reference-item select, .reference-item input { padding: 5px 8px; border: 1px solid var(--rule-strong); border-radius: var(--r); background: var(--paper); font-size: 12.5px; }
+    .reference-item select { min-width: 0; max-width: 100%; width: 100%; }
+    .reference-item .ref-buffer { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; white-space: nowrap; font-size: 12.5px; color: var(--muted); }
+    .reference-item .ref-buffer input { width: clamp(3.25rem, 16vw, 56px); max-width: 100%; min-width: 0; }
+    .reference-item button { min-height: 30px; max-width: 100%; min-width: 0; padding: 4px 10px; white-space: nowrap; font-size: 12.5px; }
+    @media (max-width: 840px) {
+      .reference-item { grid-template-columns: minmax(0, 1fr) minmax(0, auto); }
+      .reference-item strong { grid-column: 1 / -1; }
+      .reference-item select { width: auto; max-width: 100%; }
+      .reference-item .ref-buffer { justify-self: end; }
+    }
+
+    /* 開始: この画面でいちばん目立つ操作。墨のベタ1つだけを中央に置く。 */
     .setup-action-area {
       grid-column: 1 / -1;
       display: grid;
       justify-items: center;
-      gap: 10px;
+      gap: 8px;
       width: 100%;
+      padding-top: 24px;
       border: 0;
       background: transparent;
       box-shadow: none;
     }
+    .setup-action-area { border-top: 1px solid var(--rule); }
     .setup-action-area > *, .setup-action-main { width: min(100%, 620px); }
     .setup-action-area .data-retention-note:not([open]) { width: auto; justify-self: center; margin-top: 0; }
     .setup-action-buttons { width: 100%; justify-content: center; align-items: center; }
+    .start-option { flex: 1 1 300px; min-width: 0; }
+    .start-option > .btn { width: 100%; }
+    .start-option > p { margin: 6px 2px 0; font-size: 12.5px; line-height: 1.65; color: var(--muted); }
+    .start-option > p strong { color: var(--ink-2); }
     .setup-action-buttons .start-option { flex: 1 1 100%; }
-    .setup-action-buttons .primary-cta { width: 100%; }
-    .send-notice, .data-retention-note { margin: 0 0 12px; padding: 0; border: 1px solid var(--line); border-radius: 8px; background: #fbfbfd; color: var(--muted); font-size: 12px; }
-    .send-notice summary, .data-retention-note summary { padding: 9px 11px; cursor: pointer; color: var(--ink); font-weight: 600; }
-    .send-notice-body { padding: 0 12px 11px; }
-    .send-notice-body ul { margin-top: 0; }
-    .data-retention-note p { margin: 0; padding: 0 12px 11px; line-height: 1.6; }
-    .send-notice summary:focus-visible, .data-retention-note summary:focus-visible, .drop-zone:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .upload-card .drop-zone { padding: 15px; }
-    .upload-card .drop-icon { width: 42px; height: 42px; }
-    .upload-card .reference-panel { margin-top: 0; padding-top: 0; border: 0; background: transparent; }
-    .upload-card .reference-panel .drop-zone { padding: 12px 14px; }
-    .upload-card .reference-actions .btn:disabled { display: none; }
-    .upload-card .status { margin-top: 10px; }
-    .range-options .controls-grid { display: block; }
+    .setup-action-area .start-option { width: 100%; padding: 4px 0; }
+    .auto-start-primary { width: 100%; }
+    .setup-action-area .primary-cta {
+      width: 100%;
+      min-height: 56px;
+      border-radius: var(--r-lg);
+      font-size: 17px;
+      letter-spacing: .12em;
+    }
+    .setup-action-area .primary-cta:hover:not(:disabled) { background: #000; }
+    .setup-action-area .primary-cta:disabled { letter-spacing: .12em; }
+    .upload-card .status { margin-top: 12px; }
 
-    /* Acrobat系レビュー画面と同じく、原文を主面、指摘を右ペインに置く。 */
-    .workbench { grid-template-columns: minmax(0, 1fr) minmax(360px, 430px); gap: 18px; }
-    .viewer-pane { min-width: 0; }
-    .findings-pane { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
-    .findings-pane .list { max-height:none; overflow-y:auto; overscroll-behavior:contain; }
-    .findings-pane .findings-list-region h3 { margin: 0 0 8px; font-size: 15px; line-height: 1.4; color: var(--ink); }
-    .viewer-source-tabs { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-    .viewer-source-tabs .btn { min-height: 30px; padding: 5px 9px; }
-    .viewer-source-tabs .btn[aria-selected="true"] { background: var(--accent2); border-color: var(--accent); color: var(--accent); }
-    .viewer-source-tabs select { max-width: 230px; min-height: 30px; padding: 5px 8px; border: 1px solid var(--line-strong); border-radius: 8px; font-size: 12px; background: #fff; color: var(--ink); }
-    .viewer-target-page-tabs { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
-    .viewer-target-page-tabs[hidden] { display: none; }
-    .viewer-target-page-tabs::before { content: "対象PDF内"; color: var(--muted); font-size: 12px; font-weight: 700; margin-right: 2px; }
-    .viewer-target-page-tabs .btn { min-height: 30px; padding: 5px 9px; }
-    .viewer-target-page-tabs .btn[aria-selected="true"] { background: var(--accent2); border-color: var(--accent); color: var(--accent); }
-    .viewer-reference-hint { flex: 1 1 100%; color: var(--muted); font-size: 12px; line-height: 1.4; }
+    /* 補足説明は通常時はリンク相当に抑え、開いたときだけ補足面を出す。 */
+    .send-notice, .data-retention-note, .range-options {
+      margin: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .send-notice summary, .data-retention-note summary, .range-options summary {
+      display: inline-flex;
+      align-items: center;
+      min-height: 28px;
+      padding: 2px 0;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 400;
+      text-decoration: underline;
+      text-decoration-color: var(--rule-strong);
+      text-underline-offset: 3px;
+      cursor: pointer;
+    }
+    .send-notice summary:hover, .data-retention-note summary:hover, .range-options summary:hover { color: var(--ink); text-decoration-color: var(--ink); }
+    .send-notice[open], .data-retention-note[open], .range-options[open] {
+      padding: 8px 16px 4px;
+      border: 1px solid var(--rule);
+      border-radius: var(--r-lg);
+      background: var(--wash);
+    }
+    .send-notice[open] summary, .data-retention-note[open] summary, .range-options[open] summary {
+      display: flex;
+      padding: 0 0 4px;
+      color: var(--ink);
+      font-weight: 700;
+      text-decoration: none;
+    }
+    .send-notice summary:focus-visible, .data-retention-note summary:focus-visible, .range-options summary:focus-visible {
+      outline: 2px solid var(--ink);
+      outline-offset: 3px;
+      border-radius: 3px;
+    }
+    .send-notice-body { padding: 0 0 8px; color: var(--ink-2); font-size: 12.5px; line-height: 1.8; }
+    .send-notice-body ul { margin: 0; padding-left: 1.2em; }
+    .send-notice code { padding: 0 4px; border-radius: 3px; background: var(--paper); }
+    .send-notice-title { margin: 0 0 4px; font-weight: 700; color: var(--ink); }
+    .send-notice-foot { margin: 4px 0 0; color: var(--muted); }
+    .data-retention-note p { margin: 0; padding: 0 0 8px; color: var(--ink-2); line-height: 1.7; }
+    .range-options { width: min(100%, 620px); }
+    .range-options[open] { padding: 12px 16px 16px; background: var(--paper); border-color: var(--rule-strong); }
+    .range-options .controls-grid { display: block; }
+    .range-options .field { margin-top: 12px; }
+    .range-options .field:first-child, .range-options .settings-grid .field { margin-top: 0; }
+    .setup-options-heading { margin: 20px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--rule); color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .08em; }
+    .range-options > .setup-options-heading:first-of-type { margin-top: 4px; }
+
+    /* 折りたたみ（補助の操作・詳細）。開閉できることを山形の印で示し、開くと下を向く。 */
+    #reviewProcessingDetails > summary, #reviewFindingDetails > summary, .finding-options > summary, .auto-review-details > summary, .auto-attempt-details > summary, .prompt-details > summary { list-style: none; }
+    #reviewProcessingDetails > summary::-webkit-details-marker, #reviewFindingDetails > summary::-webkit-details-marker, .finding-options > summary::-webkit-details-marker,
+    .auto-review-details > summary::-webkit-details-marker, .auto-attempt-details > summary::-webkit-details-marker, .prompt-details > summary::-webkit-details-marker { display: none; }
+    #reviewProcessingDetails > summary::before, #reviewFindingDetails > summary::before, .finding-options > summary::before,
+    .auto-review-details > summary::before, .auto-attempt-details > summary::before, .prompt-details > summary::before {
+      content: ""; display: inline-block; flex: 0 0 auto; width: 6px; height: 6px; margin: 0 10px 2px 2px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+      transform: rotate(-45deg); transition: transform .14s var(--ease); vertical-align: middle;
+    }
+    #reviewProcessingDetails[open] > summary::before, #reviewFindingDetails[open] > summary::before, .finding-options[open] > summary::before,
+    .auto-review-details[open] > summary::before, .auto-attempt-details[open] > summary::before, .prompt-details[open] > summary::before { transform: rotate(45deg); }
+    .prompt-details { margin-top: 12px; }
+    .prompt-details summary, .fold-summary { padding: 6px 0; color: var(--muted); font-size: 13px; font-weight: 400; }
+    .prompt-details summary:hover { color: var(--ink); }
+    .prompt-box, .response-box { width: 100%; min-height: 230px; resize: vertical; padding: 12px; border: 1px solid var(--rule-strong); border-radius: var(--r); background: var(--paper); font-size: 12.5px; line-height: 1.7; }
+    .prompt-box { min-height: 330px; }
+    .mini-steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+    .mini-step { padding: 8px 12px; border-left: 2px solid var(--rule-strong); color: var(--muted); font-size: 12.5px; }
+    .mini-step strong { display: block; color: var(--ink); font-size: 13px; }
+    #manualResponseSection { max-width: 1040px; margin: 0 auto 32px; }
+    .help-card { margin-top: 8px; padding: 12px 16px; border: 1px solid var(--rule); border-radius: var(--r); background: var(--wash); color: var(--ink-2); line-height: 1.65; }
+    .help-card code { display: inline-block; padding: 1px 6px; border: 1px solid var(--rule); border-radius: var(--r); background: var(--paper); color: var(--ink); }
+    .mapping-guide { margin-top: 8px; display: grid; gap: 8px; padding: 12px 16px; border: 1px solid var(--rule); border-radius: var(--r); background: var(--wash); }
+    .mapping-format { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: center; }
+    .mapping-format span { padding: 8px 12px; border: 1px solid var(--rule); border-radius: var(--r); background: var(--paper); font-weight: 700; color: var(--ink-2); }
+    .mapping-format b { color: var(--ink); font-size: 20px; line-height: 1; }
+    .mapping-examples { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .example-chip { padding: 4px 12px; border: 1px solid var(--rule-strong); border-radius: var(--r); background: var(--paper); color: var(--ink-2); font-size: 13px; cursor: pointer; }
+    .mapping-note { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+    .step-note { margin: -8px 0 16px; color: var(--muted); font-size: 13px; }
+    .workflow { display: none; }
+
+    /* ---------- 結果: 指摘を確認する（紙面いっぱいの作業面） ---------- */
+    .results-card { max-width: 1680px; padding-top: 24px; border-top: 1px solid var(--ink); }
+    .results-card > h2 { margin-bottom: 12px; }
+    /* PDFを置く前は見出しだけが残る。まだ使えない面だと分かるよう鼠にする。 */
+    .results-card:has(> #resultsWorkbench[hidden]) { border-top-color: var(--rule); }
+    .results-card:has(> #resultsWorkbench[hidden]) > h2 { margin-bottom: 0; color: #8e8e92; font-weight: 400; }
+    .results-empty-state { margin-top: 12px; padding: 16px 20px; border: 1px dashed var(--rule-strong); border-radius: var(--r-lg); color: var(--muted); font-size: 13px; }
+    .results-empty-state p { margin: 0; }
+    .results-empty-state:empty { margin: 0; padding: 0; border: 0; min-height: 0; }
+    .viewer-bar { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 8px; margin-bottom: 12px; }
+    .viewer-bar > .summary { min-width: 0; min-height: 1.5em; overflow-wrap: anywhere; }
+    .viewer-bar > .row { justify-content: flex-start; }
+    .viewer-bar .btn { min-height: 32px; padding: 4px 12px; font-size: 12.5px; }
+    /* 件数の要約を左、いちばん使う「レポートを保存」を右端に置く。 */
+    .simple-output-bar { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 24px; margin-bottom: 0; padding-bottom: 12px; }
+    .simple-output-bar > .summary { font-size: 16px; }
+    .simple-output-bar > .row { justify-content: flex-end; gap: 8px 20px; }
+    .simple-output-bar .btn { min-height: 40px; padding: 6px 20px; font-size: 13.5px; }
+    .results-card .optional-exports { margin-top: 4px; }
+    .results-card .optional-exports .btn { min-height: 32px; padding: 4px 12px; font-size: 12.5px; }
+
+    /* 校正の進み具合: 囲みを重ねず、罫と文字の濃さで組む。 */
+    .review-overview { margin-top: 0; padding: 12px 0 4px; border-top: 1px solid var(--rule); color: var(--ink); }
+    .review-overview[hidden] { display: none; }
+    .review-overview-header { display: flex; align-items: center; justify-content: flex-start; gap: 4px 12px; flex-wrap: wrap; }
+    .review-overview-header > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; min-width: 0; }
+    .review-overview-header h3 { margin: 0; font-size: 14px; font-weight: 700; }
+    .review-overview-subtitle { margin: 0; color: var(--muted); font-size: 13px; }
+    /* 状態の札: 必ず文字で状態を言い、色は補助。 */
+    .review-overview-state, .review-decision-chip, .review-packet-state, .review-packet-detail-state, .review-detail-state {
+      display: inline-flex; align-items: center; min-height: 24px; padding: 1px 8px; border: 1px solid var(--rule-strong); border-radius: var(--r);
+      background: var(--paper); color: var(--muted); font-size: 12px; font-weight: 700; white-space: nowrap;
+    }
+    .review-overview-state.needs-review, .review-packet-state.needs-review, .review-packet-detail-state.needs-review, .review-detail-state.needs-review, .review-decision-chip.needs-review,
+    .review-overview-state.incomplete, .review-packet-state.incomplete { border-color: var(--warn); background: var(--warn-wash); color: var(--warn); }
+    .review-overview-state.page-complete, .review-packet-state.page-complete, .review-packet-detail-state.page-complete, .review-detail-state.accepted, .review-decision-chip.accepted { border-color: var(--ok); background: var(--ok-wash); color: var(--ok); }
+    .review-overview-state.invalid, .review-packet-state.invalid, .review-packet-detail-state.incomplete, .review-packet-detail-state.invalid, .review-detail-state.rejected, .review-decision-chip.rejected { border-color: var(--shu); background: var(--shu-wash); color: var(--shu); }
+    .review-packet-detail-state.held, .review-detail-state.held, .review-decision-chip.held { border-color: var(--muted); background: var(--wash); color: var(--ink-2); }
+    .review-overview-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .review-overview-actions:empty { margin-top: 0; }
+    .review-overview-actions .btn { min-height: 44px; }
+    .review-overview-live { margin-top: 4px; color: var(--muted); font-size: 12px; }
+    .review-overview-live:empty { margin: 0; }
+    #reviewProcessingDetails, #reviewFindingDetails { margin-top: 8px; }
+    #reviewProcessingDetails > summary, #reviewFindingDetails > summary { display: inline-flex; align-items: center; min-height: 32px; padding: 4px 0; color: var(--muted); font-size: 13px; }
+    #reviewProcessingDetails > summary:hover, #reviewFindingDetails > summary:hover { color: var(--ink); }
+    #reviewProcessingDetails[open] > summary, #reviewFindingDetails[open] > summary { color: var(--ink); font-weight: 700; }
+    #reviewProcessingDetails[open] { padding-bottom: 16px; }
+    .review-completion-banner { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 10px; background: var(--wash); color: var(--ink); box-shadow: none; }
+    .review-completion-banner h3 { margin: 0; font-size: 15px; line-height: 1.45; letter-spacing: 0; }
+    .review-completion-banner p { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.55; }
+    .review-completion-banner.warning { border-color: var(--warn); background: var(--warn-wash); color: var(--warn); }
+    .review-completion-banner.warning p { color: var(--warn); }
+    .review-completion-banner[hidden] { display: none; }
+    /* 数字の列: 箱に入れず、縦の罫で区切った1行の表として読む。 */
+    .review-overview-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px 0; margin-top: 16px; }
+    .review-metric { min-width: 0; padding: 0 16px; border-left: 1px solid var(--rule); }
+    .review-metric-label { color: var(--muted); font-size: 12px; }
+    .review-metric-value { margin-top: 2px; color: var(--ink); font-size: 20px; font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .review-metric-note { margin-top: 2px; color: var(--muted); font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+    .review-decision-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+    .review-decision-summary:empty { margin: 0; }
+    .review-packet-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px; margin-top: 16px; border-top: 1px solid var(--rule); }
+    .review-packet-list:empty { border: 0; margin: 0; }
+    .review-packet-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; padding: 8px 8px; border-bottom: 1px solid var(--rule); background: var(--paper); }
+    .review-packet-row[data-review-packet-select] { cursor: pointer; }
+    .review-packet-row[data-review-packet-select]:hover { background: #f8f8f7; }
+    .review-packet-row.selected { background: var(--wash); }
+    .review-packet-row.selected .review-packet-title { font-weight: 700; }
+    .review-packet-row.held { color: var(--muted); }
+    .review-packet-title { min-width: 0; font-size: 14px; font-weight: 400; font-variant-numeric: tabular-nums; }
+    .review-packet-meta { color: var(--muted); font-size: 12px; }
+    .review-packet-row .btn { min-height: 44px; padding: 8px 12px; }
+    .review-packet-detail { margin-top: 16px; padding: 16px; border: 1px solid var(--rule-strong); border-radius: var(--r-lg); background: var(--paper); }
+    .review-packet-detail[hidden] { display: none; }
+    .review-packet-detail-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .review-packet-detail-header h4 { margin: 0; font-size: 15px; }
+    .review-packet-detail-header p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+    .review-packet-state-ladder { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; margin-top: 12px; }
+    .review-packet-state-step { min-width: 0; padding: 6px 6px; border-top: 2px solid var(--rule-strong); color: var(--muted); text-align: center; font-size: 11.5px; line-height: 1.4; }
+    .review-packet-state-step strong { display: block; color: inherit; font-size: 11.5px; }
+    .review-packet-state-step.active { border-top-color: var(--ink); background: var(--wash); color: var(--ink); font-weight: 700; }
+    .review-packet-state-step.done { border-top-color: var(--ok); color: var(--ok); }
+    .review-packet-attempt-timeline { margin-top: 12px; }
+    .review-packet-attempt { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: baseline; padding: 8px; border-top: 1px solid var(--rule); font-size: 12.5px; }
+    .review-packet-attempt:first-child { border-top: 0; }
+    .review-packet-attempt-mark { width: 22px; height: 22px; display: inline-grid; place-items: center; border-radius: 50%; background: var(--wash); color: var(--ink); font-weight: 700; }
+    .review-packet-attempt.failed .review-packet-attempt-mark { background: var(--shu-wash); color: var(--shu); }
+    .review-packet-attempt-meta { color: var(--muted); white-space: nowrap; }
+    .review-packet-raw { margin-top: 12px; padding: 10px 12px; border-radius: var(--r); background: var(--ink); color: #ececea; font: 12px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow: auto; max-height: 170px; }
+    .review-packet-raw[hidden] { display: none; }
+    .review-packet-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .review-packet-detail-actions .btn { min-height: 44px; }
+
+    /* 作業面: Acrobat系レビュー画面と同じく、原文を主面、指摘を右ペインに置く。原稿は机の色の上に紙として置く。 */
+    .workbench { display: grid; grid-template-columns: minmax(0, 1fr) minmax(360px, 430px); gap: 0; align-items: start; }
+    .workbench > * { min-width: 0; }
+    .workbench > div:last-child { min-width: 0; max-width: 100%; overflow: hidden; }
+    .results-workbench { margin-top: 12px; border-top: 1px solid var(--rule); }
+    .viewer-pane { min-width: 0; padding-top: 12px; }
+    .results-workbench .viewer-pane { min-width: 0; padding-right: 20px; }
+    .viewer-pane > .viewer-bar { gap: 4px; margin-bottom: 8px; }
+    #pageIndicator { font-size: 14px; }
+    .findings-pane { min-width: 0; display: flex; flex-direction: column; gap: 8px; padding-top: 12px; }
+    .results-workbench .findings-pane { border-left: 1px solid var(--rule); padding-left: 0; }
     .findings-pane .findings-list-region { min-width: 0; }
+    .findings-pane .findings-list-region h3, .results-workbench .findings-list-region h3 { margin: 0; padding: 0 16px 8px; border-bottom: 1px solid var(--rule); color: var(--muted); font-size: 12px; font-weight: 700; line-height: 1.5; letter-spacing: .08em; }
+    .findings-pane .list { max-height: none; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--rule-strong) transparent; }
+    /* 表示するPDFの切り替えは文字だけで置き、選んでいる方に下線を引く。原稿（比較資料）は藍鼠。 */
+    .viewer-source-tabs, .viewer-target-page-tabs { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+    .viewer-source-tabs { margin-right: 8px; }
+    .viewer-source-tabs .btn, .viewer-target-page-tabs .btn { min-height: 32px; padding: 4px 10px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--ink-2); }
+    .viewer-source-tabs .btn:hover:not(:disabled), .viewer-target-page-tabs .btn:hover:not(:disabled) { background: transparent; color: var(--ink); border-bottom-color: var(--rule-strong); }
+    .viewer-source-tabs .btn[aria-selected="true"], .viewer-target-page-tabs .btn[aria-selected="true"] { border-bottom-color: var(--ink); color: var(--ink); font-weight: 700; }
+    .viewer-source-tabs #viewReferencePdfBtn[aria-selected="true"] { border-bottom-color: var(--ref); color: var(--ref); }
+    .viewer-source-tabs .btn:disabled { background: transparent; color: #8e8e92; }
+    .viewer-source-tabs select { max-width: 230px; min-height: 30px; padding: 4px 8px; border: 1px solid var(--rule-strong); border-radius: var(--r); font-size: 12px; background: var(--paper); color: var(--ink); }
+    .viewer-target-page-tabs[hidden] { display: none; }
+    .viewer-target-page-tabs::before { content: "対象PDF内"; color: var(--muted); font-size: 12px; margin-right: 4px; }
+    .viewer-reference-hint { flex: 1 1 100%; color: var(--muted); font-size: 12px; line-height: 1.4; }
+    .viewer-shell { width: 100%; max-width: 100%; min-width: 0; height:auto; min-height:0; overflow:auto; overscroll-behavior:contain; padding: 20px; border: 0; border-radius: var(--r); background: var(--desk); }
+    .pages-container { display: grid; gap: 20px; align-items: start; }
+    .pages-container.native-pdf-container { width: 100%; max-width: 100%; min-width: 0; height: auto; min-height: 0; display: block; }
+    .page-wrap { display: flex; gap: 16px; align-items: stretch; justify-content: center; }
+    .page-frame { position: relative; flex: 0 0 auto; background: #fff; }
+    .pdf-canvas, .pdfjs-original-canvas { display: block; background: #fff; }
+    .native-pdf-frame { display: block; width: 100%; height: 100%; min-height: 600px; border: 0; background: #fff; }
+    .page-frame, .pdfjs-original-page, .native-pdf-frame { border-radius: 0; box-shadow: var(--shadow-paper); }
+    .native-pdf-help, .native-pdf-note { margin-top: 8px; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+    .pdfjs-original-container { width: 100%; max-width: 100%; min-width: 0; height: auto; min-height: 0; display: flex; flex-direction: column; align-items: center; gap: 12px; overflow: visible; contain: layout paint; }
+    .pdfjs-original-page { position: relative; flex: 0 0 auto; background: #fff; overflow: hidden; }
+    .pdfjs-highlight-layer { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
+    .pdfjs-highlight-box { position: absolute; background: rgba(255, 214, 10, .3); outline: 3px solid #f59f00; outline-offset: 1px; border-radius: 2px; box-shadow: 0 0 0 6px rgba(255, 190, 0, .28); mix-blend-mode: multiply; }
+    .pdfjs-highlight-box.active { animation: pdfKoseiPulse .5s ease-in-out 0s 2; }
+    @keyframes pdfKoseiPulse { 0%, 100% { opacity: 1; } 50% { opacity: .15; } }
+    .pdfjs-original-help { width: 100%; max-width: 980px; padding: 0 4px; color: var(--muted); font-size: 12.5px; line-height: 1.6; text-align: center; }
+    .pdfjs-original-help.error { padding: 8px 12px; border-left: 2px solid var(--shu); background: var(--shu-wash); color: var(--shu); font-weight: 700; text-align: left; }
+    .page-notes { width: 320px; align-self: stretch; max-height: 100%; overflow: auto; padding: 12px 16px; border: 0; border-radius: 0; background: var(--paper); box-shadow: var(--shadow-paper); font-size: 13px; }
+    .page-note-title { margin-bottom: 8px; font-size: 13.5px; font-weight: 700; }
+    .page-note { border-top: 1px solid var(--rule); padding: 8px 0; }
+    .page-note[role="button"] { cursor: pointer; }
+    .page-note:first-of-type { border-top: 0; }
+    .page-note strong { display: block; margin-bottom: 4px; }
+    .page-note .area { color: var(--muted); font-size: 12px; margin-top: 4px; }
+    .page-note-empty { color: var(--muted); font-size: 13px; }
+
+    /* 指摘の行: 索引のように並べる。選んだ行は薄い地だけで示す。 */
+    .list { max-height: 720px; overflow: auto; border: 0; border-radius: 0; background: var(--paper); padding: 0; }
+    .finding-card { margin: 0; padding: 14px 16px 14px; border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; background: var(--paper); font-size: 14px; cursor: pointer; transition: background-color .14s var(--ease); }
+    .finding-card:hover { background: #f8f8f7; }
+    .finding-card.active { background: var(--wash); }
+    .finding-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+    .finding-title { color: var(--muted); font-size: 12.5px; font-weight: 400; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+    .finding-card.active .finding-title { color: var(--ink); font-weight: 700; }
+    .fix-main { margin-top: 2px; color: var(--ink); font-size: 15px; font-weight: 700; line-height: 1.6; overflow-wrap: anywhere; }
+    .fix-sub { margin-top: 8px; color: var(--ink); font-family: var(--font-text); font-size: 15px; line-height: 1.7; overflow-wrap: anywhere; }
+    .finding-reason { margin: 8px 0; line-height: 1.7; overflow-wrap: anywhere; }
+    .finding-reason strong { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
+    .finding-reason p { margin: 0; white-space: pre-wrap; color: var(--ink-2); font-size: 14px; }
+    .reason { margin-top: 4px; color: var(--muted); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+    .quote { margin: 8px 0 0; color: var(--ink-2); font-size: 13px; }
+    .quality-warning { display: inline-flex; margin-top: 8px; padding: 2px 8px; border: 1px solid var(--warn); border-radius: var(--r); background: var(--warn-wash); color: var(--warn); font-size: 12px; font-weight: 700; }
+    .severity { padding: 1px 8px; border-radius: var(--r); background: var(--wash); color: var(--ink-2); font-size: 11.5px; font-weight: 700; }
+    .severity.high { background: var(--shu-wash); color: var(--shu); }
+    .severity.medium { background: var(--warn-wash); color: var(--warn); }
+    .severity.low { background: var(--wash); color: var(--muted); }
+    .finding-options { margin-top: 8px; }
+    .finding-options > summary { display: inline-flex; align-items: center; min-height: 32px; padding: 4px 0; color: var(--muted); font-size: 12.5px; }
+    .finding-options > summary:hover { color: var(--ink); }
+    .finding-options[open] { padding-bottom: 4px; }
+    .finding-review-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+    .finding-evidence-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+    .finding-evidence-box { display: grid; gap: 2px; min-width: 0; padding: 6px 10px; border: 0; border-left: 2px solid var(--rule-strong); border-radius: 0; background: var(--paper); color: var(--ink-2); font-size: 12px; line-height: 1.45; }
+    .finding-card.active .finding-evidence-box { background: transparent; }
+    .finding-evidence-box strong { color: var(--muted); font-size: 11.5px; font-weight: 700; }
+    .finding-evidence-box.deterministic { border-left-color: var(--ink); }
+    .finding-evidence-box span { overflow-wrap: anywhere; }
+    .finding-confidence { align-self: center; color: var(--muted); font-size: 11.5px; font-weight: 700; }
+    .finding-decision-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 12px; }
+    .finding-decision-actions .btn { min-height: 44px; padding: 8px 6px; font-size: 12.5px; }
+    .finding-decision-actions .btn.secondary[data-decision="accepted"] { color: var(--ok); }
+    .finding-decision-actions .btn.secondary[data-decision="needs_review"] { color: var(--warn); }
+    .finding-decision-actions .btn.secondary[data-decision="rejected"] { color: var(--shu); }
     @media (min-width: 981px) {
       .results-workbench { height:clamp(620px, calc(100vh - 96px), 900px); align-items:stretch; }
       .results-workbench .viewer-pane { display:flex; min-height:0; flex-direction:column; }
@@ -482,170 +595,83 @@
       .results-workbench .findings-pane .list { flex:1 1 auto; height:0; min-height:0; }
     }
 
-    /* 添付済み比較資料の行は、親が狭い2カラムでも子要素が幅を奪わない。 */
-    .reference-item, .reference-item > * { min-width: 0; }
-    .reference-item { grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto; max-width: 100%; overflow: hidden; }
-    .reference-item strong { min-width: 0; overflow: hidden; grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
-    .reference-list-ui .ref-list-hint { margin: 0; }
-    .reference-item select { min-width: 0; max-width: 100%; width: 100%; }
-    .reference-item .ref-buffer { min-width: 0; max-width: 100%; }
-    .reference-item .ref-buffer input { width: clamp(3.25rem, 16vw, 56px); max-width: 100%; min-width: 0; }
-    .reference-item button { max-width: 100%; min-width: 0; white-space: nowrap; }
-    @media (max-width: 840px) {
-      .reference-item { grid-template-columns: minmax(0, 1fr) minmax(0, auto); }
-      .reference-item strong { grid-column: 1 / -1; }
-      .reference-item select { width: auto; max-width: 100%; }
-      .reference-item .ref-buffer { justify-self: end; }
-    }
+    /* 選んだ指摘の根拠・判定: 英文と原稿を左右に並べる。引用は原稿に近い明朝系。 */
+    .review-detail-panel { margin-top: 4px; padding: 16px 0 0; border: 0; border-top: 1px solid var(--rule); border-radius: 0; background: var(--paper); color: var(--ink); }
+    .review-detail-panel[hidden] { display: none; }
+    .review-detail-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .review-detail-header h3 { margin: 0; font-size: 16px; }
+    .review-detail-subtitle { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+    .review-detail-tabs { display: none; gap: 8px; margin-top: 12px; }
+    .review-detail-tabs .btn { min-height: 44px; flex: 1 1 0; }
+    .review-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; margin-top: 16px; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+    .review-source-pane { min-width: 0; padding: 12px 20px 16px 0; border: 0; border-radius: 0; background: transparent; }
+    .review-source-pane + .review-source-pane { padding-left: 20px; padding-right: 0; border-left: 1px solid var(--rule); }
+    .review-source-pane-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .review-source-pane-heading h4 { margin: 0; font-size: 12.5px; font-weight: 700; letter-spacing: .06em; color: var(--ink); }
+    #reviewReferenceEvidenceHeading { color: var(--ref); }
+    .review-source-pane-heading span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .review-source-evidence { display: grid; gap: 8px; margin-top: 8px; max-height: 220px; overflow: auto; overscroll-behavior: contain; }
+    .review-evidence-line { padding: 4px 0 4px 12px; border: 0; border-left: 2px solid var(--rule-strong); border-radius: 0; background: transparent; color: var(--ink); font-family: var(--font-text); font-size: 15px; line-height: 1.75; overflow-wrap: anywhere; }
+    .review-evidence-line.target { border-left-color: var(--ink); }
+    .review-evidence-line.reference { border-left-color: var(--ref); }
+    .review-evidence-line.missing { border-left: 2px dashed var(--shu); color: var(--shu); font-family: var(--font-ja); font-size: 13px; }
+    .review-evidence-line.boxed { background: var(--ref-wash); }
+    .review-detail-evidence { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 16px; }
+    .review-detail-evidence:empty { margin: 0; }
+    .review-detail-evidence .finding-evidence-box { min-height: 56px; align-content: start; }
+    .review-detail-decisions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 16px; max-width: 720px; }
+    .review-detail-decisions .btn { min-height: 44px; }
+    .review-detail-live { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
 
-    /* 結果確認を主面にしつつ、初回操作はPDF選択→開始の順に見せる。 */
-    .primary-setup-card {
-      border-color: rgba(94, 106, 210, .34);
-      box-shadow: 0 0 0 1px rgba(94, 106, 210, .08), 0 12px 26px rgba(36, 87, 214, .06);
-      background: #fbfcff;
+    /* ---------- 浮く面 ---------- */
+    .toast { position: fixed; right: 24px; bottom: 24px; z-index: 20; max-width: min(520px, calc(100vw - 48px)); padding: 10px 16px; border-radius: var(--r); background: var(--ink); color: #fff; font-size: 13px; line-height: 1.6; box-shadow: var(--shadow-pop); opacity: 0; transform: translateY(8px); transition: opacity .18s var(--ease), transform .18s var(--ease); pointer-events: none; }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    /* ---------- 幅の狭い画面 ---------- */
+    @media (max-width: 1080px) {
+      .controls-grid { display: block; }
+      .mini-steps { grid-template-columns: 1fr; }
+      .page-wrap { flex-direction: column; align-items: center; }
+      .page-notes { width: min(100%, 720px); }
     }
-    .primary-setup-card > h2 { color: #3343a8; }
-    .secondary-setup-card {
-      margin-top: 16px;
-      padding: 16px;
-      border-top: 1px solid var(--line);
-      border-radius: 10px;
-      background: #fafbfe;
+    @media (max-width: 980px) {
+      .setup-action-area { grid-column: 1; width: 100%; }
+      .pdf-choice-grid { grid-template-columns: 1fr; }
+      .workbench { grid-template-columns: 1fr; }
+      .results-workbench .viewer-pane { padding-right: 0; }
+      .results-workbench .findings-pane { border-left: 0; padding-left: 0; }
+      /* 縦に積むときは指摘を先に置く。一覧は画面の6割までにして、すぐ下の原稿へ届くようにする。 */
+      .findings-pane { order: -1; }
+      .findings-pane .list { max-height: 60vh; border-bottom: 1px solid var(--rule-strong); }
+      .viewer-shell { min-height: 420px; max-height: 80vh; padding: 12px; }
+      .review-overview-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .review-packet-list { grid-template-columns: 1fr; }
     }
-    .secondary-setup-card .drop-zone { background: #fff; }
-    .secondary-setup-card .drop-title { color: var(--muted); }
-    .secondary-setup-card .drop-subtitle { color: #7a7d87; }
-    .range-options {
-      width: min(100%, 620px);
-      margin: 0;
-      color: var(--muted);
-      font-size: 12px;
-    }
-    .range-options summary {
-      display: inline-flex;
-      padding: 3px 0;
-      color: var(--muted);
-      font-size: 12px;
-      font-weight: 500;
-      text-decoration: underline;
-      text-decoration-color: var(--line-strong);
-      text-underline-offset: 3px;
-      cursor: pointer;
-    }
-    .range-options[open] {
-      padding: 8px 10px 0;
-      border: 1px solid var(--line2);
-      border-radius: 8px;
-      background: #fbfbfd;
-    }
-    .range-options[open] summary {
-      display: flex;
-      padding: 0 0 6px;
-      color: var(--ink);
-      text-decoration: none;
-    }
-    .range-options summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
-    .range-options .field { margin-top: 10px; }
-    .range-options .field:first-child { margin-top: 0; }
-    .setup-options-heading { margin: 14px 0 8px; color: var(--ink); font-size: 12px; font-weight: 700; }
-    .range-options > .setup-options-heading:first-of-type { margin-top: 2px; }
-    .setup-action-area .start-option { width: 100%; padding: 8px 0 2px; }
-    .setup-action-area .primary-cta {
-      width: 100%;
-      min-height: 52px;
-      background: #3343a8;
-      color: #fff;
-      box-shadow: 0 8px 18px rgba(51, 67, 168, .2);
-    }
-    .setup-action-area .primary-cta:hover:not(:disabled) { background: #29378f; }
-    .setup-action-area .manual-flow summary,
-    .setup-action-area .data-retention-note summary,
-    .setup-action-area .prompt-details summary { color: #7a7d87; }
-    #showCopilotBtn { padding: 7px 11px; font-size: 12px; color: var(--muted); }
-    .results-card { max-width: 1680px; }
-    .results-card .optional-exports { opacity: .78; }
-    .results-workbench { margin-top: 14px; }
-    .results-workbench .viewer-pane { min-width: 0; }
-    .results-workbench .findings-pane { border-left: 1px solid var(--line2); padding-left: 16px; }
-    .results-workbench .findings-list-region h3 { color: #4d5260; font-size: 14px; font-weight: 600; }
-    .results-empty-state {
-      margin-top: 14px;
-      padding: 18px 20px;
-      border: 1px dashed var(--line-strong);
-      border-radius: 10px;
-      background: rgba(255,255,255,.72);
-      color: var(--muted);
-      font-size: 13px;
-    }
-    .results-empty-state p { margin: 0; }
-    .results-empty-state:empty {
-      margin: 0;
-      padding: 0;
-      border: 0;
-      min-height: 0;
-    }
-    .review-completion-banner { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--line2); border-radius: 10px; background: #f9fbff; color: var(--ink); box-shadow: none; }
-    .review-completion-banner h3 { margin: 0; font-size: 15px; line-height: 1.45; letter-spacing: 0; }
-    .review-completion-banner p { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.55; }
-    .review-completion-banner.warning { border-color: #fedf89; background: #fffaeb; color: #7a4d00; }
-    .review-completion-banner.warning p { color: #925b00; }
-    .review-completion-banner[hidden] { display: none; }
-    .review-overview { margin-top: 14px; padding: 16px; border: 1px solid var(--line2); border-radius: 12px; background: #f6f8fc; color: var(--ink); }
-    .review-overview[hidden] { display: none; }
-    .review-overview-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-    .review-overview-header h3 { margin: 0; font-size: 18px; }
-    .review-overview-subtitle { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
-    .review-overview-state, .review-decision-chip, .review-packet-state { display: inline-flex; align-items: center; min-height: 28px; padding: 3px 10px; border: 1px solid var(--line-strong); border-radius: 999px; background: #fff; color: var(--muted); font-size: 12px; font-weight: 700; white-space: nowrap; }
-    .review-overview-state.needs-review, .review-packet-state.needs-review { border-color: #d97706; background: #fffaeb; color: #925b00; }
-    .review-overview-state.incomplete, .review-packet-state.incomplete { border-color: #d97706; background: #fff7e6; color: #7a4d00; }
-    .review-overview-state.page-complete, .review-packet-state.page-complete { border-color: #12b76a; background: #ecfdf3; color: #067647; }
-    .review-overview-state.invalid, .review-packet-state.invalid { border-color: #f04438; background: #fef3f2; color: #b42318; }
-    .review-overview-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
-    .review-metric { min-width: 0; padding: 12px; border: 1px solid var(--line2); border-radius: 10px; background: #fff; }
-    .review-metric-label { color: var(--muted); font-size: 12px; }
-    .review-metric-value { margin-top: 3px; color: var(--ink); font-size: 22px; font-weight: 800; line-height: 1.2; }
-    .review-metric-note { margin-top: 4px; color: var(--muted); font-size: 11.5px; line-height: 1.35; }
-    .review-decision-summary { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
-    .review-decision-chip { border-radius: 8px; }
-    .review-decision-chip.accepted { border-color: #12b76a; background: #ecfdf3; color: #067647; }
-    .review-decision-chip.needs-review { border-color: #d97706; background: #fffaeb; color: #925b00; }
-    .review-decision-chip.held { border-color: #667085; background: #f2f4f7; color: #344054; }
-    .review-decision-chip.rejected { border-color: #f04438; background: #fef3f2; color: #b42318; }
-    #reviewProcessingDetails, #reviewFindingDetails { margin-top: 14px; }
-    #reviewProcessingDetails > summary, #reviewFindingDetails > summary { padding: 10px 0; cursor: pointer; font-weight: 600; }
-    .review-overview-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-    .review-overview-actions .btn { min-height: 44px; }
-    .review-packet-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
-    .review-packet-detail { margin-top: 12px; padding: 12px; border: 1px solid var(--line2); border-radius: 10px; background: #fff; }
-    .review-packet-detail[hidden] { display: none; }
-    .review-packet-detail-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-    .review-packet-detail-header h4 { margin: 0; font-size: 15px; }
-    .review-packet-detail-header p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
-    .review-packet-detail-state { display: inline-flex; align-items: center; min-height: 28px; padding: 3px 10px; border: 1px solid var(--line-strong); border-radius: 999px; background: #fff; color: var(--muted); font-size: 12px; font-weight: 700; white-space: nowrap; }
-    .review-packet-detail-state.incomplete, .review-packet-detail-state.invalid { border-color: #f04438; background: #fef3f2; color: #b42318; }
-    .review-packet-detail-state.held { border-color: #667085; background: #f2f4f7; color: #344054; }
-    .review-packet-detail-state.needs-review { border-color: #d97706; background: #fffaeb; color: #925b00; }
-    .review-packet-detail-state.page-complete { border-color: #12b76a; background: #ecfdf3; color: #067647; }
-    .review-packet-state-ladder { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px; margin-top: 10px; }
-    .review-packet-state-step { min-width: 0; padding: 7px 6px; border: 1px solid var(--line-strong); border-radius: 7px; background: #fff; color: var(--muted); text-align: center; font-size: 11px; line-height: 1.35; }
-    .review-packet-state-step strong { display: block; color: inherit; font-size: 11px; }
-    .review-packet-state-step.active { border-color: #2457d6; background: #eef4ff; color: #2457d6; box-shadow: 0 0 0 2px rgba(36,87,214,.12); }
-    .review-packet-state-step.done { border-color: #12b76a; background: #ecfdf3; color: #067647; }
-    .review-packet-attempt-timeline { margin-top: 10px; }
-    .review-packet-attempt { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: baseline; padding: 7px 8px; border-top: 1px solid var(--line2); font-size: 12px; }
-    .review-packet-attempt:first-child { border-top: 0; }
-    .review-packet-attempt-mark { width: 22px; height: 22px; display: inline-grid; place-items: center; border-radius: 50%; background: #eef4ff; color: #2457d6; font-weight: 800; }
-    .review-packet-attempt.failed .review-packet-attempt-mark { background: #fef3f2; color: #b42318; }
-    .review-packet-attempt-meta { color: var(--muted); white-space: nowrap; }
-    .review-packet-raw { margin-top: 10px; padding: 10px; border-radius: 8px; background: #101828; color: #e6edf7; font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow: auto; max-height: 170px; }
-    .review-packet-raw[hidden] { display: none; }
-    .review-packet-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-    .review-packet-detail-actions .btn { min-height: 44px; }
-    .review-packet-row[data-review-packet-select] { cursor: pointer; }
-    .review-packet-row[data-review-packet-select]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .review-packet-row.selected { border-color: #7aa2ff; box-shadow: 0 0 0 2px rgba(36,87,214,.12); }
-    .review-packet-row.held { border-color: #667085; background: #f2f4f7; }
     @media (max-width: 680px) {
+      .page { width: min(100% - 32px, 100%); }
+      .top { padding: 16px 0 12px; }
+      .top > .row { margin-left: -10px; }
+      .setup-workflow { padding: 24px 0 32px; }
+      .drop-zone { padding: 16px; }
+      .pdf-choice-grid .target-choice-panel .drop-zone,
+      .pdf-choice-grid .secondary-setup-card .drop-zone { min-height: 112px; }
+      .settings-grid { grid-template-columns: 1fr; }
+      .reference-item { grid-template-columns: minmax(0, 1fr) auto; }
+      .reference-item strong { grid-column: 1 / -1; min-width: 0; }
+      .reference-item select, .reference-item .ref-buffer, .reference-item button { min-width: 0; }
+      .simple-output-bar { grid-template-columns: minmax(0, 1fr); }
+      .simple-output-bar > .row { justify-content: flex-start; }
+      .simple-output-bar .btn { width: 100%; min-height: 44px; }
+      .viewer-pane > .viewer-bar .btn { min-height: 40px; }
+      .review-overview-header { display: block; }
+      .review-overview-state { margin-top: 8px; }
+      .review-overview-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .review-overview-actions { position: sticky; bottom: 0; z-index: 5; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 8px 0; border-top: 1px solid var(--rule); background: var(--paper); }
+      .review-overview-actions:empty { display: none; }
+      .review-overview-actions .btn { width: 100%; }
+      .review-packet-row { grid-template-columns: minmax(0, 1fr) auto; }
+      .review-packet-row .review-packet-meta { grid-column: 1 / -1; grid-row: 2; }
+      .review-packet-row .btn { grid-column: 2; grid-row: 1; }
       .review-packet-detail-header { display: block; }
       .review-packet-detail-state { margin-top: 8px; }
       .review-packet-state-ladder { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -653,143 +679,29 @@
       .review-packet-attempt-meta { grid-column: 2; }
       .review-packet-detail-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .review-packet-detail-actions .btn { width: 100%; }
-    }
-    .review-packet-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line2); border-radius: 10px; background: #fff; }
-    .review-packet-title { min-width: 0; font-weight: 700; }
-    .review-packet-meta { color: var(--muted); font-size: 12px; }
-    .review-packet-row .btn { min-height: 44px; padding: 8px 12px; }
-    .finding-review-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 8px; }
-    .finding-evidence-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 9px; }
-    .finding-evidence-box { display: grid; gap: 2px; min-width: 0; padding: 7px 9px; border: 1px solid #c7d7fe; border-radius: 8px; background: #eef4ff; color: #344054; font-size: 11.5px; line-height: 1.35; }
-    .finding-evidence-box.deterministic { border-color: #67e8f9; background: #ecfeff; }
-    .finding-evidence-box.reviewer-a { border-color: #a5b4fc; background: #eef2ff; }
-    .finding-evidence-box.reviewer-b { border-color: #c4b5fd; background: #f5f3ff; }
-    .finding-evidence-box span { overflow-wrap: anywhere; }
-    .finding-confidence { align-self: center; color: var(--muted); font-size: 11.5px; font-weight: 700; }
-    .finding-decision-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 10px; }
-    .finding-decision-actions .btn { min-height: 44px; padding: 8px 6px; font-size: 12px; }
-    .finding-decision-actions .btn[data-decision="accepted"] { color: #067647; border-color: #12b76a; }
-    .finding-decision-actions .btn[data-decision="needs_review"] { color: #925b00; border-color: #d97706; }
-    .finding-decision-actions .btn[data-decision="rejected"] { color: #b42318; border-color: #f04438; }
-    .review-overview-live { margin-top: 8px; color: var(--muted); font-size: 12px; }
-    .review-detail-panel { margin-top: 14px; padding: 16px; border: 1px solid var(--line2); border-radius: 12px; background: #fff; color: var(--ink); }
-    .review-detail-panel[hidden] { display: none; }
-    .review-detail-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-    .review-detail-header h3 { margin: 0; font-size: 18px; }
-    .review-detail-subtitle { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
-    .review-detail-state { display: inline-flex; align-items: center; min-height: 28px; padding: 3px 10px; border: 1px solid var(--line-strong); border-radius: 999px; color: var(--muted); background: #fff; font-size: 12px; font-weight: 700; white-space: nowrap; }
-    .review-detail-state.accepted { border-color: #12b76a; background: #ecfdf3; color: #067647; }
-    .review-detail-state.needs-review { border-color: #d97706; background: #fffaeb; color: #925b00; }
-    .review-detail-state.held { border-color: #667085; background: #f2f4f7; color: #344054; }
-    .review-detail-state.rejected { border-color: #f04438; background: #fef3f2; color: #b42318; }
-    .review-detail-tabs { display: none; gap: 6px; margin-top: 12px; }
-    .review-detail-tabs .btn { min-height: 44px; flex: 1 1 0; }
-    .review-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
-    .review-source-pane { min-width: 0; padding: 12px; border: 1px solid var(--line2); border-radius: 10px; background: #fbfcff; }
-    .review-source-pane.reference { background: #faf9ff; }
-    .review-source-pane-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-    .review-source-pane-heading h4 { margin: 0; font-size: 15px; }
-    .review-source-pane-heading span { color: var(--muted); font-size: 12px; }
-    .review-source-evidence { display: grid; gap: 6px; margin-top: 9px; max-height: 220px; overflow: auto; overscroll-behavior: contain; }
-    .review-evidence-line { padding: 9px 10px; border: 1px solid var(--line2); border-radius: 7px; background: #fff; color: var(--ink); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-    .review-evidence-line.target { border-left: 4px solid #2457d6; }
-    .review-evidence-line.reference { border-left: 4px solid #7c3aed; }
-    .review-evidence-line.missing { border: 1px dashed #f04438; background: #fff7f6; color: #b42318; }
-    .review-evidence-line.boxed { outline: 2px solid rgba(124,58,237,.42); outline-offset: -2px; background: #faf5ff; }
-    .review-detail-evidence { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
-    .review-detail-evidence .finding-evidence-box { min-height: 64px; }
-    .review-detail-decisions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
-    .review-detail-decisions .btn { min-height: 44px; }
-    .review-detail-live { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
-    @media (max-width: 680px) {
-      .review-detail-panel { padding: 14px; }
+      .finding-decision-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .finding-evidence-grid { grid-template-columns: 1fr; }
       .review-detail-header { display: block; }
       .review-detail-state { margin-top: 8px; }
       .review-detail-tabs { display: flex; }
       .review-compare-grid { display: block; }
       .review-source-pane { display: none; }
       .review-source-pane.active { display: block; }
+      .review-source-pane, .review-source-pane + .review-source-pane { padding: 12px 0 16px; border-left: 0; }
       .review-detail-evidence { grid-template-columns: 1fr; }
       .review-detail-decisions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
-    @media (max-width: 980px) {
-      .review-overview-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      .review-packet-list { grid-template-columns: 1fr; }
-    }
-    @media (max-width: 680px) {
-      .review-overview { padding: 14px; }
-      .review-overview-header { display: block; }
-      .review-overview-state { margin-top: 8px; }
-      .review-overview-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .review-overview-actions { position: sticky; bottom: 0; z-index: 5; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 10px 0 2px; background: linear-gradient(180deg, rgba(246,248,252,0), #f6f8fc 24%); }
-      .review-overview-actions .btn { width: 100%; }
-      .review-packet-row { grid-template-columns: minmax(0, 1fr) auto; }
-      .review-packet-row .review-packet-meta { grid-column: 1 / -1; grid-row: 2; }
-      .review-packet-row .btn { grid-column: 2; grid-row: 1; }
-      .finding-decision-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .finding-evidence-grid { grid-template-columns: 1fr; }
+      .toast { right: 16px; bottom: 16px; max-width: calc(100vw - 32px); }
     }
     @media (max-width: 420px) {
       .review-overview-metrics { grid-template-columns: 1fr; }
       .review-overview-actions { grid-template-columns: 1fr; }
     }
 
-    /* 補足説明は通常時はリンク相当に抑え、開いたときだけ補足面を出す。 */
-    .send-notice, .data-retention-note {
-      margin: 6px 0;
-      padding: 0;
-      border: 0;
-      border-radius: 0;
-      background: transparent;
-      color: var(--muted);
-      font-size: 12px;
+    /* 動きを減らす設定では、移り変わりとハイライトの点滅をやめる。 */
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; }
+      .pdfjs-highlight-box.active { animation: none; }
     }
-    .send-notice summary, .data-retention-note summary {
-      display: inline-flex;
-      padding: 3px 0;
-      color: var(--muted);
-      font-size: 12px;
-      font-weight: 500;
-      text-decoration: underline;
-      text-decoration-color: var(--line-strong);
-      text-underline-offset: 3px;
-      cursor: pointer;
-    }
-    .send-notice[open], .data-retention-note[open] {
-      padding: 8px 10px 0;
-      border: 1px solid var(--line2);
-      border-radius: 8px;
-      background: #fbfbfd;
-    }
-    .send-notice[open] summary, .data-retention-note[open] summary {
-      display: flex;
-      padding: 0 0 6px;
-      color: var(--ink);
-      text-decoration: none;
-    }
-    .send-notice-body { padding: 0 0 8px; }
-    .data-retention-note p { padding: 0 0 8px; }
-    .send-notice summary:focus-visible, .data-retention-note summary:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 3px;
-      border-radius: 3px;
-    }
-
-    @media (max-width: 980px) {
-      .setup-action-area { grid-column: 1; width: 100%; }
-      .pdf-choice-grid { grid-template-columns: 1fr; }
-      .workbench { grid-template-columns: 1fr; }
-      .results-workbench .findings-pane { border-left: 0; padding-left: 0; }
-      .findings-pane { order: -1; }
-    }
-    @media (max-width: 680px) {
-      .card { padding: 18px; border-radius: 10px; }
-      .setup-workflow { padding: 0 14px; }
-      .reference-item { grid-template-columns: minmax(0, 1fr) auto; }
-      .reference-item strong { grid-column: 1 / -1; min-width: 0; }
-      .reference-item select, .reference-item .ref-buffer, .reference-item button { min-width: 0; }
-    }
-    /* ===== /v94 Phase3 theme ===== */
   </style>
 </head>
 <body>
@@ -7803,9 +7715,9 @@ ${files}
 
           ${f.excludedReason ? `<div class="quality-warning">除外理由: ${escapeHtml(excludedReasonLabel(f.excludedReason))}</div>` : ""}
 
-          ${f.pageCorrectionNote ? `<div class="quality-warning" style="background:#eef4ff;color:#2457d6;border-color:#c7d7fe">↻ ${escapeHtml(f.pageCorrectionNote)}</div>` : ""}
+          ${f.pageCorrectionNote ? `<div class="quality-warning" style="background:#edf2f6;color:#3b6f96;border-color:#3b6f96">↻ ${escapeHtml(f.pageCorrectionNote)}</div>` : ""}
           ${referencePagesLabel(f) || f.referenceQuote ? `<div class="reason">原稿: ${referencePagesLabel(f) ? escapeHtml(referencePagesLabel(f)) : ""}${f.referenceQuote ? `「${escapeHtml(f.referenceQuote)}」` : ""}</div>` : ""}
-          ${f.referenceQuoteLayoutWarning ? `<div class="reason" style="color:#b54708">※ ${escapeHtml(f.referenceQuoteLayoutWarning)}</div>` : ""}
+          ${f.referenceQuoteLayoutWarning ? `<div class="reason" style="color:#8a5300">※ ${escapeHtml(f.referenceQuoteLayoutWarning)}</div>` : ""}
           <details class="finding-options" ${openFindingDetails.has(f.id) ? "open" : ""}>
             <summary>補足情報・判定（任意）</summary>
             <p class="reason">分類: ${escapeHtml(f.displayCategory || f.category || "未指定")} / 重要度: ${escapeHtml(f.displaySeverity || f.severity || "未指定")}</p>
@@ -9668,7 +9580,7 @@ ${files}
             ? `<button type="button" class="jump-ref" data-no="${Number(r.no)}">比較資料 P.${Number(r.reference_highlight_page || (r.reference_pages || [])[0] || 1)} を表示${r.reference_highlight_status === "ok" || r.reference_highlight_status === "ok-other-page" ? "" : "（位置不明）"}</button>`
             : "";
           const locator = locatorTokens(r.quote || r.suggestion || r.issue_summary);
-          const refBlock = (r.reference_pages_label || r.reference_quote) ? `<div class="field-box ref-box"><dt>比較資料</dt><dd>${escapeHtml(r.reference_pages_label)}${r.reference_quote ? `<blockquote>${escapeHtml(r.reference_quote)}</blockquote>` : ""}${r.reference_quote_layout_warning ? `<p style="color:#b54708">※ ${escapeHtml(r.reference_quote_layout_warning)}</p>` : ""}</dd></div>` : "";
+          const refBlock = (r.reference_pages_label || r.reference_quote) ? `<div class="field-box ref-box"><dt>比較資料</dt><dd>${escapeHtml(r.reference_pages_label)}${r.reference_quote ? `<blockquote>${escapeHtml(r.reference_quote)}</blockquote>` : ""}${r.reference_quote_layout_warning ? `<p style="color:#8a5300">※ ${escapeHtml(r.reference_quote_layout_warning)}</p>` : ""}</dd></div>` : "";
           // ⚠️ 比較資料を開くボタンは card-actions 側だけに置く。ここにも出すと1件につき2個並ぶ。
           const reasonBlock = r.reason && r.reason !== r.issue_summary ? `<div class="field-box"><dt>理由</dt><dd>${escapeHtml(r.reason)}</dd></div>` : "";
           const modelReasonBlock = r.excluded_reason && r.model_reason ? `<div class="field-box"><dt>モデル出力の理由（参考）</dt><dd>${escapeHtml(r.model_reason)}</dd></div>` : "";
@@ -9711,7 +9623,7 @@ ${files}
       const embeddedJson = JSON.stringify(data, null, 2).replace(/</g, "\\u003c");
       const firstPage = sortedPages[0] || 1;
       return `<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PDF校正アシスト 指摘ビューア</title><link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%232457d6'/><path d='M9 16.5l5 5 9-11' fill='none' stroke='%23fff' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<html lang="ja"><head><meta charset="utf-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PDF校正アシスト 指摘ビューア</title><link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M6 2.5h14l6 6v21H6z' fill='%23fff' stroke='%231d1d1f' stroke-width='2' stroke-linejoin='round'/><path d='M10.5 11.5h8M10.5 16h11' fill='none' stroke='%231d1d1f' stroke-width='2' stroke-linecap='round'/><path d='M11 25.5l5-5.5 5 5.5' fill='none' stroke='%23c7351f' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <script>
 (function(){
   var ua = (window.navigator && window.navigator.userAgent) || "";
@@ -11763,7 +11675,7 @@ try {
           ? `残り およそ ${formatDuration(elapsed / done * (total - done), true)}`
           : "残りの見込みは、あと1件終わると出ます");
       }
-      return `<span style="color:#667085;font-size:12px">${parts.join("　/　")}</span>`;
+      return `<span style="color:#646468;font-size:12px">${parts.join("　/　")}</span>`;
     }
     /**
      * 「送る」のトレイ表示用の構造化した進捗（issue #182）。
@@ -11885,11 +11797,11 @@ try {
         const activePacket = (st.per_packet || []).find(p => p.status === "running");
         const stageText = String(st.current_stage_label || fullRunStage || "").trim();
         const packetText = activePacket ? `（${escapeHtmlAuto(autoPacketLabel(activePacket.packet_id))}）` : "";
-        lines.push(`<span style="color:#344054;font-size:12.5px"><strong>現在の段階:</strong> ${escapeHtmlAuto(stageText || (activePacket ? copilotPhaseLabel(activePacket.phase) : "Copilotへの依頼を順番に開始しています"))}${packetText}</span>`);
+        lines.push(`<span style="color:#3d3d40;font-size:12.5px"><strong>現在の段階:</strong> ${escapeHtmlAuto(stageText || (activePacket ? copilotPhaseLabel(activePacket.phase) : "Copilotへの依頼を順番に開始しています"))}${packetText}</span>`);
       } else if (importing && !["done","error","cancelled"].includes(String(st && st.mode || ""))) {
-        lines.push(`<span style="color:#344054;font-size:12.5px"><strong>現在の段階:</strong> ${escapeHtmlAuto(copilotPhaseLabel("processing_response"))}（${escapeHtmlAuto(autoPacketLabel(importingPacketId))}）</span>`);
+        lines.push(`<span style="color:#3d3d40;font-size:12.5px"><strong>現在の段階:</strong> ${escapeHtmlAuto(copilotPhaseLabel("processing_response"))}（${escapeHtmlAuto(autoPacketLabel(importingPacketId))}）</span>`);
       } else {
-        lines.push(`<span style="color:#667085;font-size:12.5px"><strong>現在の段階:</strong> ${escapeHtmlAuto(String(st.current_stage_label || (st.mode === "done" ? "取り込み完了" : kindLabel)))}</span>`);
+        lines.push(`<span style="color:#646468;font-size:12.5px"><strong>現在の段階:</strong> ${escapeHtmlAuto(String(st.current_stage_label || (st.mode === "done" ? "取り込み完了" : kindLabel)))}</span>`);
       }
       if (running) { const t = autoElapsedLine(st); if (t) lines.push(t); }
       for (const p of st.per_packet || []) {
@@ -11916,7 +11828,7 @@ try {
             const sec = Number(x.elapsed_ms || 0) / 1000;
             return `${escapeHtmlAuto(passLensLabel(x.lens))} ${Number(x.findings_count || 0)}${sec >= 0.1 ? `(${sec.toFixed(0)}s)` : ""}`;
           }).join(" / ");
-          line += `<br>　<span style="color:#667085;font-size:12px">観点別: ${breakdown}</span>`;
+          line += `<br>　<span style="color:#646468;font-size:12px">観点別: ${breakdown}</span>`;
         }
         const attemptMarkup = packetAttemptMarkup(p);
         if (attemptMarkup) line += `<br>${attemptMarkup}`;
@@ -11936,7 +11848,7 @@ try {
       // ⚠️ 以前は 2 だけを見て「観点passが記録されていません」と出していたため、
       //    1 で走らせると必ず誤った警告が出た（実測 2026-08-05）。
       if (shouldWarnMissingLens(lastAutoReviewKind, finished)) {
-        detailLines.push('<span style="color:#b54708">観点ごとの確認が記録されていません。アプリを更新してから、もう一度実行してください。</span>');
+        detailLines.push('<span style="color:#8a5300">観点ごとの確認が記録されていません。アプリを更新してから、もう一度実行してください。</span>');
       }
       const warningSummary = autoReviewWarningUiSummary(st);
       const terminal = autoReviewTerminalBehavior(st.mode, fullRunPhase, fullRunConsistencyRound);
@@ -11944,7 +11856,7 @@ try {
         const warningHeading = terminal.announceCompletion
           ? "一部未完了"
           : "未完了の依頼があります。";
-        detailLines.push(`<div class="auto-review-warning-summary" role="status" style="margin-top:8px;padding:10px 12px;border:1px solid #f5c26b;border-left:5px solid #d97706;border-radius:8px;background:#fffbeb;color:#7a4d00">`
+        detailLines.push(`<div class="auto-review-warning-summary" role="status" style="margin-top:8px;padding:10px 12px;border:1px solid #8a5300;border-left-width:4px;border-radius:4px;background:#fbf5e8;color:#8a5300">`
           + `<strong>${warningHeading}</strong> ${escapeHtmlAuto(warningSummary.progressText)}。${escapeHtmlAuto(warningSummary.countsText)}。<br>`
           + `<span>未確認: ${escapeHtmlAuto(warningSummary.impactText)}</span><br>`
           + `<span>理由: ${escapeHtmlAuto(warningSummary.reasonText || "一部の確認が未完了")}。</span>${warningSummary.caution ? `<br><span>${escapeHtmlAuto(warningSummary.caution)}</span>` : ""}<br>`
@@ -11976,10 +11888,10 @@ try {
         //    通しの時間が目に見えて違うときは、両方出す。
         const whole = autoRunFirstStartedAt && Date.now() - autoRunFirstStartedAt;
         const retried = whole && started && (whole - (Date.now() - started)) > 60_000;
-        if (started) detailLines.push(`<span style="color:#667085;font-size:12px">かかった時間 ${formatDuration(Date.now() - started)}`
+        if (started) detailLines.push(`<span style="color:#646468;font-size:12px">かかった時間 ${formatDuration(Date.now() - started)}`
           + `${retried ? `（最初の実行からは ${formatDuration(whole)}）` : ""}</span>`);
       }
-      if (options.note) detailLines.push(`<span style="color:#667085;font-size:12px">${escapeHtmlAuto(options.note)}</span>`);
+      if (options.note) detailLines.push(`<span style="color:#646468;font-size:12px">${escapeHtmlAuto(options.note)}</span>`);
       const hasWarningPacket = (st.per_packet || []).some(packet => String(packet?.status || "") === "warning");
       const completionReady = reviewCompletionEligibility(st, {
         terminal,
