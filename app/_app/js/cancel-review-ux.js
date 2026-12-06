@@ -9,12 +9,15 @@
   const decoratedSelector = '[data-kosei-review-cancel="true"]';
   const hintAttribute = 'data-kosei-review-cancel-hint';
   const noticeId = 'kosei-review-cancel-notice';
+  const noticeMessageId = 'kosei-review-cancel-notice-message';
+  const startJobPattern = /\/api\/review\/jobs(?:[?#]|$)/;
 
   const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
 
+  // innerText は読むたびにレイアウトを確定させる（強制レイアウト）。校正中は進捗の再描画や PDF の描画で
+  // DOM が頻繁に変わり、そのたびに全ボタンと祖先の innerText を読んでいたので、textContent を使う。
   function buttonLabel(button) {
     return normalize(
-      button.innerText ||
       button.textContent ||
       button.getAttribute('aria-label') ||
       button.getAttribute('title')
@@ -25,7 +28,10 @@
     let node = button;
     let text = '';
     for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
-      text += ' ' + normalize(node.innerText || node.textContent);
+      // body / html まで上がると、画面全体（埋め込みの大きな script を含む）を読むことになり、
+      // どの「キャンセル」も校正の中止と見なしてしまう。文脈はその手前までで判断する。
+      if (node === document.body || node === document.documentElement) break;
+      text += ' ' + normalize(node.textContent);
       if (node.id === 'autoReviewCard' || node.hasAttribute?.('data-auto-review')) break;
     }
     return text;
@@ -79,13 +85,40 @@
     parent.appendChild(hint);
   }
 
+  function hideNotice() {
+    const notice = document.getElementById(noticeId);
+    if (!notice || notice.hidden) return;
+    const hadFocus = notice.contains(document.activeElement);
+    notice.hidden = true;
+    notice.style.display = 'none';
+    const message = document.getElementById(noticeMessageId);
+    if (message) message.textContent = '';
+    // 閉じるボタンにあったフォーカスを宙に浮かせない。
+    if (hadFocus) {
+      const card = document.getElementById('autoReviewCard');
+      if (card && !card.hidden) {
+        if (!card.hasAttribute('tabindex')) card.setAttribute('tabindex', '-1');
+        card.focus({ preventScroll: true });
+      } else if (document.body) {
+        document.body.focus?.();
+      }
+    }
+  }
+
+  // 中止の結果のお知らせ。画面の右下に固定で出るので、閉じるボタンを付け、次の校正を始めたら消す
+  // （以前は閉じる手段がなく、次の校正の間も残り続けた）。読み上げは本文の部分だけを live region にする
+  // （閉じるボタンの名前まで読み上げないように）。
+  let latestNoticeMessage = '';
   function showNotice(message, isError = false) {
+    latestNoticeMessage = message;
     let notice = document.getElementById(noticeId);
-    if (!notice) {
+    let messageNode = document.getElementById(noticeMessageId);
+    let created = false;
+    if (!notice || !messageNode) {
+      if (notice) notice.remove();
+      created = true;
       notice = document.createElement('div');
       notice.id = noticeId;
-      notice.setAttribute('role', 'status');
-      notice.setAttribute('aria-live', 'polite');
       notice.style.position = 'fixed';
       notice.style.right = '18px';
       notice.style.bottom = '18px';
@@ -99,11 +132,55 @@
       notice.style.background = '#ffffff';
       notice.style.color = '#1f2937';
       notice.style.border = '1px solid #cbd5e1';
+      notice.style.display = 'flex';
+      notice.style.alignItems = 'flex-start';
+      notice.style.gap = '10px';
+
+      messageNode = document.createElement('div');
+      messageNode.id = noticeMessageId;
+      messageNode.setAttribute('role', 'status');
+      messageNode.setAttribute('aria-live', 'polite');
+      messageNode.setAttribute('aria-atomic', 'true');
+      messageNode.style.flex = '1 1 auto';
+
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.setAttribute('data-kosei-review-cancel-notice-close', 'true');
+      close.setAttribute('aria-label', '中止のお知らせを閉じる');
+      close.title = '閉じる';
+      close.textContent = '×';
+      close.style.flex = '0 0 auto';
+      close.style.minWidth = '28px';
+      close.style.minHeight = '28px';
+      close.style.margin = '-4px -6px 0 0';
+      close.style.padding = '0 6px';
+      close.style.border = '1px solid transparent';
+      close.style.borderRadius = '6px';
+      close.style.background = 'transparent';
+      close.style.color = 'inherit';
+      close.style.font = 'inherit';
+      close.style.fontSize = '18px';
+      close.style.lineHeight = '1';
+      close.style.cursor = 'pointer';
+      close.addEventListener('click', hideNotice);
+
+      notice.append(messageNode, close);
+      notice.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { event.stopPropagation(); hideNotice(); }
+      });
       document.body.appendChild(notice);
     }
     notice.style.borderColor = isError ? '#dc2626' : '#94a3b8';
-    notice.textContent = message;
+    notice.style.display = 'flex';
     notice.hidden = false;
+    // 作ったばかりの live region へ同時に書くと読み上げられないことがあるので、一呼吸おいて書く。
+    // 待つ間に次のお知らせが来たら、新しい方を書く。
+    if (created) {
+      messageNode.textContent = '';
+      setTimeout(() => { if (!notice.hidden) messageNode.textContent = latestNoticeMessage; }, 50);
+    } else {
+      messageNode.textContent = message;
+    }
   }
 
   function decorateButtons() {
@@ -121,6 +198,9 @@
     const url = typeof input === 'string' ? input : String(input?.url || '');
     const method = String(init?.method || input?.method || 'GET').toUpperCase();
     const isCancel = method === 'POST' && /\/api\/review\/cancel(?:[?#]|$)/.test(url);
+
+    // 新しい校正（リトライを含む）を始めたら、前回の中止のお知らせは消す。
+    if (method === 'POST' && startJobPattern.test(url)) hideNotice();
 
     if (isCancel) {
       document.querySelectorAll(decoratedSelector).forEach(button => setCancelButtonState(button, 'cancelling'));
@@ -153,7 +233,24 @@
     }
   };
 
-  const observer = new MutationObserver(() => decorateButtons());
+  // DOM の変化のたびに同期で全ボタンを調べると、校正中の進捗更新や PDF 描画のたびに走って重い。
+  // 変化はまとめて、次の描画の前（裏のタブでは短い待ちの後）に1回だけ調べる。
+  let decorateScheduled = false;
+  function runScheduledDecorate() {
+    if (!decorateScheduled) return;
+    decorateScheduled = false;
+    decorateButtons();
+  }
+  function scheduleDecorate() {
+    if (decorateScheduled) return;
+    decorateScheduled = true;
+    if (typeof requestAnimationFrame === 'function' && document.visibilityState !== 'hidden') {
+      requestAnimationFrame(runScheduledDecorate);
+    }
+    // requestAnimationFrame は裏のタブでは止まるので、タイマーでも拾う（先に走った方だけが調べる）。
+    setTimeout(runScheduledDecorate, 200);
+  }
+  const observer = new MutationObserver(scheduleDecorate);
   observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
 
   if (document.readyState === 'loading') {
