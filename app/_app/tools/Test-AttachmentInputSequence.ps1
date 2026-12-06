@@ -49,9 +49,10 @@ $doneBranch = $loopSource.IndexOf('} elseif ($live -and $doneRe.IsMatch($live))'
 $progressBranch = $loopSource.IndexOf('} elseif ($live -and $progressRe.IsMatch($live))', [StringComparison]::Ordinal)
 $stableBranch = $loopSource.IndexOf('} else {', [StringComparison]::Ordinal)
 $donePatternMatch = [regex]::Match($liveAttachSource, "upload_done_pattern\s*=\s*'([^']+)'")
-$progressPatternMatch = [regex]::Match($liveAttachSource, "`$progressRe\s*=\s*\[regex\]::new\('([^']+)'")
-$donePattern = if ($donePatternMatch.Success) { $donePatternMatch.Groups[1].Value } else { '' }
+$progressPatternMatch = [regex]::Match($liveAttachSource, '\$progressRe\s*=\s*\[regex\]::new\(''([^'']+)''')
+$donePattern = if ($donePatternMatch.Success) { $donePatternMatch.Groups[1].Value } elseif ($liveAttachSource -match 'defaultSelectors\.upload_done_pattern') { [string](Get-KoseiDefaultSettings).selectors.upload_done_pattern } else { '' }
 $progressPattern = if ($progressPatternMatch.Success) { $progressPatternMatch.Groups[1].Value } else { '' }
+Assert-True '完了パターンと進行パターンを取得できる' ((-not [string]::IsNullOrWhiteSpace($donePattern)) -and (-not [string]::IsNullOrWhiteSpace($progressPattern)))
 $doneRegex = [regex]::new($donePattern, 'IgnoreCase')
 $progressRegex = [regex]::new($progressPattern, 'IgnoreCase')
 $busyAbs = $loopStart + $busyBranch

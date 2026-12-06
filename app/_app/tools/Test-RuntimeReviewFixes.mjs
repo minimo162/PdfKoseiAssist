@@ -6,6 +6,7 @@ import vm from 'node:vm';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const fixes = readFileSync(join(ROOT, 'src', 'RuntimeReviewFixes.ps1'), 'utf8');
+const client = readFileSync(join(ROOT, 'src', 'CopilotClient.ps1'), 'utf8');
 const paths = readFileSync(join(ROOT, 'src', 'Paths.ps1'), 'utf8');
 const cancelUx = readFileSync(join(ROOT, 'js', 'cancel-review-ux.js'), 'utf8');
 
@@ -13,24 +14,30 @@ const results = [];
 const ok = name => results.push({ ok: true, name });
 const fail = (name, detail) => results.push({ ok: false, name, detail });
 
-const readerMatch = fixes.match(
-  /function Get-KoseiLatestResponseTextRuntime[\s\S]*?\$js = @'\r?\n([\s\S]*?)\r?\n'@/
+// 回答取得は CopilotClient.ps1 の Get-KoseiLatestResponseText に一本化した（RuntimeReviewFixes 側は委譲のみ）。
+// 製品の埋め込みJSと共通部品（kosei-dom）・セレクタ定義をそのまま取り出して走らせる。
+const readerMatch = client.match(
+  /function Get-KoseiLatestResponseText \{[\s\S]*?\$js = @'\r?\n([\s\S]*?)\r?\n'@/
 );
-if (!readerMatch) {
-  console.error('Get-KoseiLatestResponseTextRuntime の埋め込みJSが見つかりません');
+const preludeMatch = client.match(/\$script:KoseiPageJsPrelude = @'\r?\n([\s\S]*?)\r?\n'@/);
+const psArray = name => {
+  const m = client.match(new RegExp('\\$script:' + name + ' = @\\(([\\s\\S]*?)\\n\\)'));
+  if (!m) return null;
+  return [...m[1].matchAll(/^\s*'((?:[^']|'')*)',?\s*$/gm)].map(x => x[1].replace(/''/g, "'"));
+};
+const selectors = psArray('KoseiAssistantMessageSelectors');
+const bodySelectors = psArray('KoseiAssistantBodySelectors');
+if (!readerMatch || !preludeMatch || !selectors || !bodySelectors) {
+  console.error('Get-KoseiLatestResponseText の埋め込みJS／共通部品／セレクタ定義が見つかりません');
   process.exit(1);
 }
-const readerJs = readerMatch[1];
+const prelude = preludeMatch[1];
+const readerJs = readerMatch[1]
+  .replace('/*__KOSEI_DOM__*/', prelude)
+  .replace('__ASSISTANT_SELECTORS__', JSON.stringify(selectors))
+  .replace('__ASSISTANT_BODY_SELECTORS__', JSON.stringify(bodySelectors));
 
-const selectors = [
-  '[data-testid="markdown-reply"]',
-  '[data-content="ai-message"]',
-  '[class*="ai-message" i]',
-  '[role="article"][data-author="assistant"], [role="article"][aria-label*="Copilot" i]',
-  '[data-message-author-role="assistant"]'
-];
-
-function fakeNode({ innerText = '', textContent = '', selectorIndex = 0, id = '' }) {
+function fakeNode({ innerText = '', textContent = '', selectorIndex = 0, id = '', bodies = null, bodySelector = '' }) {
   const contained = new Set();
   return {
     innerText,
@@ -42,8 +49,10 @@ function fakeNode({ innerText = '', textContent = '', selectorIndex = 0, id = ''
       return contained.has(node);
     },
     matches(selector) {
+      if (bodySelector && selector === bodySelector) return true;
       return selector === selectors[selectorIndex];
     },
+    ...(bodies ? { querySelectorAll() { return bodies; } } : {}),
     getAttribute(name) {
       if (name === 'data-message-id' || name === 'id') return id;
       if (name === 'data-testid' && selectorIndex === 0) return 'markdown-reply';
@@ -56,6 +65,7 @@ function runReader(nodes) {
   let combinedQuery = '';
   const document = {
     querySelectorAll(query) {
+      if (query === '*') return [];
       combinedQuery = query;
       return nodes;
     }
@@ -121,6 +131,78 @@ try {
 }
 
 try {
+  // 既存の5セレクタは先頭・同じ順（selectorIndex のログ互換）。新しい M365 の要素は後ろへフォールバックとして足す。
+  assert.deepEqual(selectors.slice(0, 5), [
+    '[data-testid="markdown-reply"]',
+    '[data-content="ai-message"]',
+    '[class*="ai-message" i]',
+    '[role="article"][data-author="assistant"], [role="article"][aria-label*="Copilot" i]',
+    '[data-message-author-role="assistant"]'
+  ]);
+  for (const sel of ['.fai-CopilotMessage', '[data-testid="copilot-message-div"]', '[data-testid="copilot-message-reply-div"]', '.fai-CopilotMessage__content', '[data-testid="chatOutput"]']) {
+    assert.ok(selectors.includes(sel), sel);
+  }
+  assert.deepEqual(bodySelectors, ['[data-testid="markdown-reply"]', '.fai-CopilotMessage__content', '[data-testid="chatOutput"]']);
+  ok('回答セレクタ: 既存の5つを先頭に残し、新しいM365要素をフォールバックに足す');
+} catch (error) {
+  fail('回答セレクタ: 既存の5つを先頭に残し、新しいM365要素をフォールバックに足す', error.stack);
+}
+
+try {
+  // 外枠 .fai-CopilotMessage に一致したときは、アクションバーの文字を混ぜず中の本文（最後の中身付き）を読む。
+  const body = fakeNode({ innerText: validAnswer, textContent: validAnswer, selectorIndex: 0, id: 'body', bodySelector: '[data-testid="markdown-reply"]' });
+  const trailingBody = fakeNode({ innerText: '', textContent: '', selectorIndex: 0, id: 'empty-body', bodySelector: '[data-testid="markdown-reply"]' });
+  const outer = fakeNode({ innerText: validAnswer + '\nコピー\n いいね', textContent: validAnswer + 'コピーいいね', selectorIndex: 5, id: 'outer', bodies: [body, trailingBody] });
+  outer.contain(body); outer.contain(trailingBody);
+  const { result } = runReader([outer, body, trailingBody]);
+  assert.equal(result.text, validAnswer);
+  assert.equal(result.selectorIndex, 6);
+  assert.equal(result.bodySelector, '[data-testid="markdown-reply"]');
+  assert.equal(result.skippedEmpty, 1);
+  assert.equal(result.assistantDomKey, 'outer');
+
+  // 本文要素がまだ空（生成開始直後）の外枠は、付随表示を回答と誤認せず飛ばす。
+  const pendingBody = fakeNode({ selectorIndex: 0, id: 'pending-body', bodySelector: '[data-testid="markdown-reply"]' });
+  const pending = fakeNode({ innerText: 'Copilot\nコピー', textContent: 'Copilotコピー', selectorIndex: 5, id: 'pending', bodies: [pendingBody] });
+  pending.contain(pendingBody);
+  const older = fakeNode({ innerText: 'OLD', textContent: 'OLD', selectorIndex: 0, id: 'older' });
+  const r2 = runReader([older, pending, pendingBody]).result;
+  assert.equal(r2.text, 'OLD');
+  assert.equal(r2.skippedEmpty, 1);
+  ok('外枠一致時は本文要素を優先し、空の本文の外枠は飛ばす');
+} catch (error) {
+  fail('外枠一致時は本文要素を優先し、空の本文の外枠は飛ばす', error.stack);
+}
+
+try {
+  // 停止ボタンの判定（ページ内 kIsStopLabel）。完全一致では拾えなかった新しい文言を部分一致で拾い、
+  // 共有・録音などの「停止」は拾わない。PowerShell 側の Test-KoseiStopButtonLabel と同じ規則。
+  const isStop = vm.runInNewContext('(() => { const document = { querySelectorAll() { return []; } };\n' + prelude + '\n return kIsStopLabel; })()', { JSON });
+  for (const label of ['Stop', 'Stop generating', 'Stop responding', '停止', '応答を停止', '生成を停止', '応答の生成を停止', '回答の生成を中止']) {
+    assert.equal(isStop(label), true, label);
+  }
+  for (const label of ['', 'Send', '送信', 'Stop sharing', '共有を停止', '録音を停止', 'Stop recording', '音声入力を停止', 'Stopwatch', 'x'.repeat(61) + ' stop']) {
+    assert.equal(isStop(label), false, label);
+  }
+  const psRule = client.match(/function Test-KoseiStopButtonLabel \{[\s\S]*?\n\}/)?.[0] || '';
+  assert.ok(psRule.includes('共有|shar(?:e|ing)|録音|録画|record'), 'PowerShell 側も同じ除外規則');
+  assert.match(psRule, /\\bstop\\b\|停止\|中止/);
+  ok('停止ボタンは部分一致（Stop generating / 応答の生成を停止）で拾い、共有・録音の停止は除く');
+} catch (error) {
+  fail('停止ボタンは部分一致（Stop generating / 応答の生成を停止）で拾い、共有・録音の停止は除く', error.stack);
+}
+
+try {
+  // 実行時 Alias の受け口は残すが、実装は CopilotClient 側1か所に委譲する。
+  const runtimeFn = fixes.match(/function Get-KoseiLatestResponseTextRuntime \{[\s\S]*?\n\}/)?.[0] || '';
+  assert.match(runtimeFn, /Get-Command -Name Get-KoseiLatestResponseText -CommandType Function/);
+  assert.doesNotMatch(runtimeFn, /querySelectorAll/);
+  ok('回答取得の実装は1か所（RuntimeReviewFixes は基準関数へ委譲するだけ）');
+} catch (error) {
+  fail('回答取得の実装は1か所（RuntimeReviewFixes は基準関数へ委譲するだけ）', error.stack);
+}
+
+try {
   assert.match(paths, /RuntimeHtmlPolicy\.ps1/);
   assert.match(paths, /RuntimeReviewFixes\.ps1/);
   assert.match(fixes, /Set-Alias -Name Get-KoseiLatestResponseText/);
@@ -141,7 +223,7 @@ try {
 }
 
 try {
-  assert.match(fixes, /cancel-review-ux\.js\?v=77/);
+  assert.match(fixes, /cancel-review-ux\.js\?v=78/);
   assert.match(cancelUx, /校正を中止/);
   assert.match(cancelUx, /中止しています…/);
   assert.match(cancelUx, /api\\\/review\\\/cancel/);

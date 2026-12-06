@@ -72,9 +72,29 @@ t("最終指示で回答 packet_id を expected id に上書きする",
 t("サンプルは同じ生成済み text/pdf を共有し、添付内容を変えない",
   /const \{ text, pdf_base64 \} = applyMasking\(rawText, pdfBytes, effectivePacket\.packetId\)/.test(build)
   && /text,\n\s+text_name: textName,\n\s+pdf_base64/.test(build));
-t("元データ/PDF/TEXTの生成は sample loop の外側で一度だけ",
-  build.indexOf("const pdfBytes = await buildReviewPacketPdfBytes(effectivePacket);") < build.indexOf("for (let sampleNo")
-  && build.indexOf("const rawText = await buildPacketTextSidecar(effectivePacket);") < build.indexOf("for (let sampleNo"));
+{
+  const pdfAt = build.indexOf("const pdfBytes = await buildReviewPacketPdfBytesForSend(effectivePacket);");
+  const textAt = build.indexOf("const sidecar = await buildPacketTextSidecar(effectivePacket, { returnMetadata: true });");
+  const loopAt = build.indexOf("for (let sampleNo");
+  t("元データ/PDF/TEXTの生成は sample loop の外側で一度だけ",
+    pdfAt >= 0 && textAt >= 0 && loopAt >= 0 && pdfAt < loopAt && textAt < loopAt);
+}
+// masked-text では送らない確認用PDFを結合しない（元PDFのテキストレイヤー検証は残す）。
+{
+  const start = html.indexOf("async function buildReviewPacketPdfBytesForSend(");
+  const end = html.indexOf("\n    }\n", start);
+  const helper = start >= 0 && end > start ? html.slice(start, end) : "";
+  t("masked-text では確認用PDFを結合せず、元PDFの検証だけ行う",
+    /if \(!MASKING_ENABLED\) return buildReviewPacketPdfBytes\(packet\);/.test(helper)
+    && /await validateOriginalTextLayersForPacket\(packet\);/.test(helper)
+    && /return null;/.test(helper)
+    && !/buildSourcePacketPdfBytes|validateGeneratedPacketTextLayer/.test(helper));
+  const consStart = html.indexOf("async function buildConsistencySectionPackets(");
+  const cons = consStart >= 0 ? html.slice(consStart, html.indexOf("\n    }\n", consStart)) : "";
+  t("自動校正・整合性レビューのパケットは送る用の PDF 準備を使う",
+    build.includes("buildReviewPacketPdfBytesForSend(effectivePacket)") && !build.includes("buildReviewPacketPdfBytes(effectivePacket)")
+    && cons.includes("buildReviewPacketPdfBytesForSend(effectivePacket)") && !cons.includes("buildReviewPacketPdfBytes(effectivePacket)"));
+}
 
 // --- 2. 独立探索 strategy と厳格 gate ----------------------------------
 const strategyStart = html.indexOf("function autoSampleStrategyPrompt");

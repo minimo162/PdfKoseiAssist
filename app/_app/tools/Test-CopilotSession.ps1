@@ -178,6 +178,54 @@ try {
     $nonFreshIdx = $startFn.IndexOf('try { $null = Register-KoseiExistingCopilotTarget')
     $pageIdx = if ($nonFreshIdx -ge 0) { $startFn.IndexOf('try{$page=Get-KoseiCopilotPage', $nonFreshIdx) } else { -1 }
     Assert-True 'non-fresh cold path adopts before Get-KoseiCopilotPage' ($nonFreshIdx -ge 0 -and $pageIdx -gt $nonFreshIdx)
+
+    # --- 信頼オリジンの移行ペア（m365.cloud.microsoft ⇔ copilot.cloud.microsoft, MC1462915） ---
+    $m365 = 'https://m365.cloud.microsoft/chat/'
+    $copilotUrl = 'https://copilot.cloud.microsoft/chat/'
+    Assert-True 'origin: configured m365 accepts itself' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $m365 -ActualOrigin 'https://m365.cloud.microsoft')
+    Assert-True 'origin: configured m365 accepts the migration target copilot.cloud.microsoft' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $m365 -ActualOrigin 'https://copilot.cloud.microsoft')
+    Assert-True 'origin: configured copilot.cloud.microsoft accepts m365 (pair is symmetric)' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $copilotUrl -ActualOrigin 'https://m365.cloud.microsoft')
+    Assert-True 'origin: explicit :443 is the standard port' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $m365 -ActualOrigin 'https://copilot.cloud.microsoft:443')
+    foreach ($bad in @('http://copilot.cloud.microsoft', 'https://copilot.cloud.microsoft:444', 'https://evil.copilot.cloud.microsoft',
+        'https://copilot.cloud.microsoft.example.invalid', 'https://copilotXcloud.microsoft', 'https://login.microsoftonline.com',
+        'https://user@copilot.cloud.microsoft', 'https://copilot.microsoft.com', 'https://example.invalid', '', 'null')) {
+        Assert-True "origin: rejects $bad" (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $m365 -ActualOrigin $bad))
+    }
+    # 設定URLがペア外なら、従来どおり単一オリジンの完全一致だけ（ペアを勝手に足さない）。
+    Assert-True 'origin: non-paired configured URL keeps exact single-origin matching' (
+        (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://contoso.example/chat/' -ActualOrigin 'https://contoso.example') -and
+        -not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://contoso.example/chat/' -ActualOrigin 'https://copilot.cloud.microsoft'))
+    $originsJson = Get-KoseiTrustedCopilotOriginsJson -Settings $settings
+    Assert-True "origin: page JS receives browser-form origins ($originsJson)" ($originsJson -eq '["https://m365.cloud.microsoft","https://copilot.cloud.microsoft"]')
+
+    # trusted_copilot_origins（任意設定）: https オリジンだけを受け付ける。
+    $withExtra = [pscustomobject]@{ cdp_port = 9444; copilot_url = 'https://contoso.example/chat/'; browser_display_mode = 'foreground'
+        trusted_copilot_origins = @('https://copilot-alt.example', 'http://insecure.example', 'https://path.example/chat', 'https://*.wild.example', 'https://q.example/?a=1', '') }
+    $extra = @(Get-KoseiConfiguredTrustedOrigins -Settings $withExtra)
+    Assert-True ("trusted_copilot_origins: only https origins are accepted (" + ($extra -join ',') + ")") (($extra -join ',') -eq 'https://copilot-alt.example:443')
+    Assert-True 'trusted_copilot_origins: accepted origin is trusted for sending' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $withExtra.copilot_url -ActualOrigin 'https://copilot-alt.example' -AdditionalOrigins $extra)
+    Assert-True 'trusted_copilot_origins: rejected values stay untrusted' (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $withExtra.copilot_url -ActualOrigin 'https://path.example' -AdditionalOrigins $extra))
+
+    # ターゲット探索: リダイレクト後の copilot.cloud.microsoft タブも Copilot として扱い、無関係なページより優先する。
+    $savedLaunch = [Environment]::GetEnvironmentVariable('PDF_KOSEI_LAUNCH_ID')
+    [Environment]::SetEnvironmentVariable('PDF_KOSEI_LAUNCH_ID', $null)
+    try {
+        $unrelated = [pscustomobject]@{ id = 'unrelated'; type = 'page'; url = 'https://www.example.invalid/'; webSocketDebuggerUrl = 'ws://127.0.0.1:9444/devtools/page/unrelated' }
+        $migrated = [pscustomobject]@{ id = 'migrated'; type = 'page'; url = 'https://copilot.cloud.microsoft/chat/conversation/abc'; webSocketDebuggerUrl = 'ws://127.0.0.1:9444/devtools/page/migrated' }
+        $picked = Select-KoseiCopilotTarget -Settings $settings -Targets @($unrelated, $migrated) -SessionDescriptor $null
+        Assert-True 'discovery: migrated copilot.cloud.microsoft tab is selected' ($null -ne $picked -and [string]$picked.id -eq 'migrated')
+        Assert-True 'discovery: Test-KoseiTrustedCopilotUrl matches both hosts exactly' (
+            (Test-KoseiTrustedCopilotUrl -Url 'https://copilot.cloud.microsoft/chat/' -Settings $settings) -and
+            (Test-KoseiTrustedCopilotUrl -Url 'https://m365.cloud.microsoft/chat/?auth=2' -Settings $settings) -and
+            -not (Test-KoseiTrustedCopilotUrl -Url 'https://copilot.cloud.microsoft.example.invalid/' -Settings $settings) -and
+            -not (Test-KoseiTrustedCopilotUrl -Url 'http://copilot.cloud.microsoft/' -Settings $settings))
+    } finally { [Environment]::SetEnvironmentVariable('PDF_KOSEI_LAUNCH_ID', $savedLaunch) }
+
+    # 新規チャットの入れ直し先: 現在のページが移行先オリジンなら、そのオリジンに設定URLのパスを付ける。
+    Assert-True 'fresh chat: same origin keeps configured URL' ((Resolve-KoseiFreshChatUrl -Settings $settings -CurrentOrigin 'https://m365.cloud.microsoft') -eq $m365)
+    Assert-True 'fresh chat: migrated origin stays on copilot.cloud.microsoft' ((Resolve-KoseiFreshChatUrl -Settings $settings -CurrentOrigin 'https://copilot.cloud.microsoft') -eq 'https://copilot.cloud.microsoft/chat/')
+    Assert-True 'fresh chat: untrusted origin falls back to configured URL' ((Resolve-KoseiFreshChatUrl -Settings $settings -CurrentOrigin 'https://login.microsoftonline.com') -eq $m365)
+    Assert-True 'fresh chat: unknown origin falls back to configured URL' ((Resolve-KoseiFreshChatUrl -Settings $settings -CurrentOrigin '') -eq $m365)
 } finally {
     if (Test-Path -LiteralPath $testDataDir) { Remove-Item -LiteralPath $testDataDir -Recurse -Force -ErrorAction SilentlyContinue }
     [Environment]::SetEnvironmentVariable('PDF_KOSEI_DATA_DIR', $originalDataDir)
