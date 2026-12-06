@@ -55,6 +55,7 @@ function Test-KoseiReleasePath {
     if (@('PDF校正アシスト起動.cmd','PDF校正アシスト_初回セットアップ.cmd','はじめにお読みください.txt') -contains $p) { return $true }
     if (@('_app/VERSION','_app/Launch-KoseiAssist.ps1','_app/release-manifest.json','_app/Start-KoseiAssist.ps1','_app/Start-DropReview.ps1','_app/Setup-KoseiAssist.ps1','_app/index.html','_app/README.txt') -contains $p) { return $true }
     if (@('_app/config/settings.template.json','_app/config/runtime-html-policy.json') -contains $p) { return $true }
+    if ($p -eq '_app/js/cancel-review-ux.js') { return $true }
     if ($p -match '^_app/js/[^/]+\.mjs$') { return $true }
     if ($p -match '^_app/src/[^/]+\.ps1$') { return $true }
     if ($p -match '^_app/(?:pdfjs|pdflib)/.+$') { return $true }
@@ -129,6 +130,7 @@ try {
         '_app\index.html',
         '_app\config\settings.template.json',
         '_app\config\runtime-html-policy.json',
+        '_app\js\cancel-review-ux.js',
         '_app\js\finding-quality.mjs',
         '_app\js\heading-index.mjs',
         '_app\js\number-mask.mjs',
@@ -136,11 +138,13 @@ try {
         '_app\js\review-merge.mjs',
         '_app\src\Paths.ps1',
         '_app\src\RuntimeHtmlPolicy.ps1',
+        '_app\src\RuntimeReviewFixes.ps1',
         '_app\src\Settings.ps1',
         '_app\src\CopilotClient.ps1',
         '_app\src\ReviewJob.ps1',
         '_app\src\Server.ps1',
         '_app\pdfjs\build\pdf.min.mjs',
+        '_app\pdfjs\build\pdf.worker.compat.mjs',
         '_app\pdfjs\build\pdf.worker.min.mjs',
         '_app\pdflib\pdf-lib.esm.min.js'
     )

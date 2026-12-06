@@ -561,6 +561,15 @@
     {
       "path": "app/_app/tools/Test-SignedOkuWidth.mjs",
       "suite": "fast"
+    },
+    {
+      "path": "app/_app/tools/Test-CancelReviewUx.mjs",
+      "suite": "fast"
+    },
+    {
+      "path": "app/_app/tools/Test-ServerSecurityAndLifecycle.ps1",
+      "suite": "fast",
+      "timeout_seconds": 60
     }
   ]
 }

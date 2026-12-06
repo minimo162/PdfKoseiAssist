@@ -57,6 +57,7 @@ Windows 11では「その他のオプションを確認」（またはShift＋�
 ├─ app/                        ← 配布物そのもの。ZIPの中身はこのディレクトリの内容
 │  ├─ PDF校正アシスト_初回セットアップ.cmd  「送る」の登録・削除とサインイン確認
 │  ├─ PDF校正アシスト起動.cmd   画面での校正。PDF引数があれば非表示の校正
+│  ├─ はじめにお読みください.txt 利用者向けガイド
 │  └─ _app/
 │     ├─ Launch-KoseiAssist.ps1 すべての入口。共有フォルダの版を手元へ写してから起動
 │     ├─ Start-DropReview.ps1   「送る」からの校正・結果フォルダの保存
@@ -67,14 +68,24 @@ Windows 11では「その他のオプションを確認」（またはShift＋�
 │     ├─ README.txt             利用者向けの起動トラブル対応
 │     ├─ debug-start-visible-console.cmd
 │     ├─ config/
-│     │  └─ settings.template.json
+│     │  ├─ settings.template.json
+│     │  └─ runtime-html-policy.json  配信直前の index.html に適用する実行時ポリシー
+│     ├─ js/                    フロントエンドESモジュール（*.mjs）と中止UI補助（cancel-review-ux.js）
 │     ├─ src/
-│     │  ├─ Paths.ps1           ルート解決・ログ
+│     │  ├─ Paths.ps1           ルート解決・ログ・実行時ポリシー/修正の読み込み
 │     │  ├─ Settings.ps1        既定値 + settings.json のマージ
 │     │  ├─ CopilotClient.ps1   Edge起動・CDP・添付・モデル選択・応答待機・JSON抽出
 │     │  ├─ ReviewJob.ps1       校正ジョブ（runspace非同期・パケット直列処理）
-│     │  └─ Server.ps1          ローカルHTTPサーバー + /api/review/*
-│     ├─ tools/                 構文検査・単体テスト
+│     │  ├─ Server.ps1          ローカルHTTPサーバー + /api/review/*
+│     │  ├─ DropApi.ps1         「送る」用の /api/drop/* エンドポイント
+│     │  ├─ DropFiles.ps1       「送る」の入力検証・言語割り当て・結果ZIP展開
+│     │  ├─ DropReview.ps1      「送る」校正の制御ループ・進捗変換
+│     │  ├─ DesktopUi.ps1       進捗画面・タスクトレイ・通知・ダイアログ（WinForms）
+│     │  ├─ SendToShortcut.ps1  「送る」ショートカットの登録・修復・削除
+│     │  ├─ Setup.ps1           初回セットアップの対話とサインイン確認
+│     │  ├─ RuntimeHtmlPolicy.ps1   index.html への実行時ポリシー適用
+│     │  └─ RuntimeReviewFixes.ps1  応答取得・中止後終了・中止UI注入の実行時修正
+│     ├─ tools/                 構文検査・単体/結合テスト
 │     ├─ pdfjs/                 PDF.js 5.6.205（同梱）
 │     └─ pdflib/                pdf-lib（同梱）
 │
@@ -87,7 +98,13 @@ Windows 11では「その他のオプションを確認」（またはShift＋�
 ├─ legacy/                      未使用の旧実装と旧起動スクリプト（.vbs）
 ├─ tools/
 │  ├─ Verify-Repo.ps1           構文検査・必須/禁止ファイル検査・BOM検査
-│  └─ Package-Release.ps1       配布ZIPの生成（UTF-8ファイル名フラグ付き）
+│  ├─ Package-Release.ps1       配布ZIPの生成（UTF-8ファイル名フラグ付き）・共有フォルダ配置
+│  ├─ Assert-AppVersion.ps1     VERSION 整合検査
+│  ├─ Run-Tests.ps1             テストランナー（test-manifest.json に従いスイート実行）
+│  ├─ test-manifest.json        テスト一覧とスイート定義（fast / headless-integration / live-M365）
+│  ├─ Test-PackageRelease.ps1   配布ZIP・-DeployTo・manifest 整合テスト
+│  ├─ Test-TestRunner.ps1       テストランナーの単体テスト
+│  └─ Test-WindowsWorkflow.mjs  GitHub Actions ワークフロー定義の検査
 ├─ .gitattributes               改行・エンコーディングの自動変換を全面禁止
 └─ .gitignore
 ```
@@ -115,6 +132,8 @@ git pull
 app\PDF校正アシスト起動.cmd で実機動作確認   ← Windows + Edge が必要
   ↓
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\Verify-Repo.ps1
+  ↓
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\Run-Tests.ps1 -Suite fast
   ↓
 git commit / push
   ↓
@@ -175,20 +194,29 @@ PDFや判定が拮抗する文書は「その他」として扱い、読み込�
 
 ## 検査コマンド
 
+テストは `tools/test-manifest.json` に `fast`・`headless-integration`・`live-M365` の3スイートで登録されており、`tools/Run-Tests.ps1` でまとめて実行できます（未登録の `Test-*` ファイルがあると失敗します）。
+
 ```powershell
 # リポジトリ全体の検査（構文・必須ファイル・禁止ファイル・BOM）
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\Verify-Repo.ps1
 
-# PowerShell構文検査のみ（従来どおり）
+# 高速テストスイート（単体・静的・モック・配布パッケージ検査）
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\Run-Tests.ps1 -Suite fast
+
+# ヘッドレス Edge 連携テスト（Edge と Node.js が必要）
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\Run-Tests.ps1 -Suite headless-integration
+
+# 実 Microsoft 365 Copilot 接続テスト（サインイン済みの専用 Edge が必要）
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\Run-Tests.ps1 -Suite live-M365
+
+# test-manifest.json とテストファイルの整合のみ確認
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\Run-Tests.ps1 -ValidateManifestOnly
+
+# PowerShell構文検査のみ（個別実行）
 powershell -NoProfile -ExecutionPolicy Bypass -File app\_app\tools\Syntax-Check.ps1
 
-# 空白のみ差分判定の単体テスト（Node.js がある場合）
+# 個別の Node.js テスト実行例
 node app\_app\tools\Test-WsOnlyFinding.mjs
-
-# Copilot添付の完了検出（Node.js がある場合）
-node app\_app\tools\Test-AttachmentVisibility.mjs
-
-# 起動ゲート・終了UI・終了APIの安全条件（Node.js がある場合）
 node app\_app\tools\Test-ShutdownEndpoint.mjs
 ```
 

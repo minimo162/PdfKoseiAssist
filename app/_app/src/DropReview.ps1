@@ -26,12 +26,12 @@ function ConvertTo-KoseiDropStatusText {
 }
 
 function Invoke-KoseiDropReview {
-    param([string[]]$Paths, [hashtable]$Shared, [int]$TimeoutMinutes=180)
+    param([string[]]$Paths, [hashtable]$Shared, [int]$TimeoutMinutes=180, [int]$PollIntervalMs=5000)
     $root = Get-KoseiRoot
     $settings = Get-KoseiSettings
     $version = Get-KoseiAppVersion
     $id = [guid]::NewGuid().ToString('N')
-    $session = $null; $ownedServer=$false; $url=''; $targetId=''; $browserWs=''; $pageWs=''; $success=$false; $ownJobId=''
+    $session = $null; $process = $null; $ownedServer=$false; $url=''; $targetId=''; $browserWs=''; $pageWs=''; $success=$false; $ownJobId=''; $pollDeadline=$null; $copilotReady=$false
     $signin = 'Copilot にサインインしていません。「PDF校正アシスト_初回セットアップ.cmd」を実行してサインインしてから、もう一度「送る」を実行してください。'
     function Invoke-DropHttp([string]$Path,[string]$Method='GET',[string]$Body='{}') {
         $params=@{Uri=($url.TrimEnd('/')+$Path);Method=$Method;TimeoutSec=10;UseBasicParsing=$true}
@@ -39,12 +39,24 @@ function Invoke-KoseiDropReview {
         Invoke-RestMethod @params
     }
     function Invoke-DropApp([string]$Expression,[int]$Timeout=120) { Invoke-KoseiCdpEval -WebSocketUrl $pageWs -Expression $Expression -TimeoutSeconds $Timeout }
+    function Invoke-DropManualShowCopilot {
+        if ($Shared.ShowCopilot) {
+            $Shared.ShowCopilot=$false
+            try { $null=Show-KoseiCopilotEdgeWindow -Settings $settings } catch { Write-KoseiLog "drop id=$id manual show copilot failed: $($_.Exception.Message)" 'WARN' }
+        }
+    }
     function Assert-DropContinue {
         if ($Shared.CancelRequested) { throw '校正を中止しました。途中までの結果は保存していません。' }
+        if ($pollDeadline -and (Get-Date) -ge $pollDeadline) { throw '時間切れのため校正を中止しました。途中までの結果は保存していません。ページ数の多いPDFは、「PDF校正アシスト起動.cmd」から範囲を分けて校正してください。' }
     }
     function Wait-Drop([int]$Milliseconds) {
+        $step=[Math]::Min(100,[Math]::Max(1,$Milliseconds))
         $until=(Get-Date).AddMilliseconds($Milliseconds)
-        while ((Get-Date) -lt $until) { Assert-DropContinue; Start-Sleep -Milliseconds 100 }
+        while ((Get-Date) -lt $until) {
+            Assert-DropContinue
+            if ($copilotReady) { Invoke-DropManualShowCopilot }
+            Start-Sleep -Milliseconds $step
+        }
     }
     try {
         if (Get-Command Repair-KoseiSendToShortcut -ErrorAction SilentlyContinue) {
@@ -61,7 +73,9 @@ function Invoke-KoseiDropReview {
         Write-KoseiLog "drop start version=$version app=$root id=$id files=$($names -join ',')"
         foreach ($port in $settings.server_ports) {
             try { $health=Invoke-RestMethod -Uri "http://127.0.0.1:$port/__health" -TimeoutSec 1 -UseBasicParsing } catch { continue }
-            if ($health.ok) {
+            if ($health.ok -eq $true) {
+                $healthApp = if ($health -is [System.Collections.IDictionary]) { [string]$health['app'] } elseif ($health.PSObject.Properties.Name -contains 'app') { [string]$health.app } else { '' }
+                if (-not [string]::IsNullOrWhiteSpace($healthApp) -and $healthApp -ne 'pdf-kosei-assist') { continue }
                 if ([string]$health.version -ne $version) { throw ('別の版のアプリが起動中です（起動中: v'+$(if($health.version){[string]$health.version}else{'不明'})+' / この操作: v'+$version+'）。アプリ画面の「アプリを終了」で終了してから、もう一度「送る」を実行してください。アプリの画面が見当たらないときは、少し待ってからやり直すか、パソコンを再起動してください。') }
                 $url="http://127.0.0.1:$port/";break
             }
@@ -86,7 +100,11 @@ function Invoke-KoseiDropReview {
         $ready=Invoke-DropHttp '/api/ready-state'
         if ($ready.job_running) { throw '別の校正を実行中です。終わってから、もう一度「送る」を実行してください。' }
         $deadline=(Get-Date).AddSeconds(120)
-        while ($ready.state -in @('preparing','signin_required') -and (Get-Date)-lt $deadline) { $Shared.Status='Copilotの準備を待っています';Wait-Drop 500;$ready=Invoke-DropHttp '/api/ready-state' }
+        while ($ready.state -in @('preparing','signin_required') -and (Get-Date)-lt $deadline) {
+            $Shared.Status='Copilotの準備を待っています'
+            if ($ready.state -eq 'signin_required') { Invoke-DropManualShowCopilot }
+            Wait-Drop 500;$ready=Invoke-DropHttp '/api/ready-state'
+        }
         if ($ready.state -eq 'signin_required') { throw $signin }
         if ($ready.state -ne 'ready') { Write-KoseiLog ("drop id=$id ready-state="+[string]$ready.state+' detail='+[string]$ready.detail) 'WARN'; throw 'Copilot の画面が時間内に準備できませんでした。少し待ってから、もう一度「送る」を実行してください。' }
         # 前の「送る」のアプリ（サーバー）を使い回すとき、Copilot 用の Edge だけが閉じられていることがある。
@@ -96,6 +114,7 @@ function Invoke-KoseiDropReview {
             $Shared.Status='Copilotの準備を待っています'
             Start-KoseiCopilotEdge -Settings $settings
         }
+        $copilotReady=$true
         $browser=Invoke-RestMethod -Uri ('http://127.0.0.1:'+$settings.cdp_port+'/json/version') -UseBasicParsing
         $browserWs=[string]$browser.webSocketDebuggerUrl
         $created=Invoke-KoseiCdpMethod -WebSocketUrl $browserWs -Method 'Target.createTarget' -Params @{url='about:blank';newWindow=$true;background=$false;left=-32000;top=0;width=1200;height=900} -TimeoutSeconds 20
@@ -135,7 +154,9 @@ function Invoke-KoseiDropReview {
         }
         $targetIndex=[int]$assignment.target;$refIndex=[int]$assignment.reference
         $Shared.TargetName=[string]$names[$targetIndex]
+        $Shared.StatusHeading=$(if($japaneseOnly){'日本語PDFの整合性を確認しています'}else{'英文PDFを校正しています'})
         $Shared.Notification=Get-KoseiDropStartNotification -TargetName $names[$targetIndex] -ReferenceName $(if($refIndex -ge 0){$names[$refIndex]}else{''}) -JapaneseOnly:$japaneseOnly
+        $Shared.NotificationSeq=([int]$Shared.NotificationSeq)+1
         $display=$names[$targetIndex] | ConvertTo-Json -Compress
         # 英文と原稿を別々に読み込み、読めなかった方だけを名指しする。
         # 技術的なエラー文（パスワード付き・壊れている）は利用者に見せず、ログにだけ残す。
@@ -156,9 +177,8 @@ function Invoke-KoseiDropReview {
         $ready=Invoke-DropHttp '/api/ready-state';if($ready.job_running){throw '別の校正を実行中です。終わってから、もう一度「送る」を実行してください。'}
         $Shared.Status='準備中'
         $null=Invoke-DropApp $(if($japaneseOnly){'window.__koseiAutomation.startDocumentCheck()'}else{'window.__koseiAutomation.startFull()'})
-        $started=Get-Date;$seenRunning=$false;$lastStatus='';$visibilityShown=$false
+        $started=Get-Date;$pollDeadline=$started.AddMinutes($TimeoutMinutes);$seenRunning=$false;$lastStatus='';$visibilityShown=$false
         while($true){
-            if(((Get-Date)-$started).TotalMinutes -ge $TimeoutMinutes){throw '時間切れのため校正を中止しました。途中までの結果は保存していません。ページ数の多いPDFは、「PDF校正アシスト起動.cmd」から範囲を分けて校正してください。'}
             Assert-DropContinue
             $status=Invoke-DropApp 'window.__koseiAutomation.status()' 15
             if($status.job_id){$ownJobId=[string]$status.job_id}
@@ -166,22 +186,30 @@ function Invoke-KoseiDropReview {
             $description=([string]$status.card+' '+[string]$status.detail).Trim()
             if($description -ne $lastStatus){Write-KoseiLog "drop id=$id $description";$lastStatus=$description}
             if(!$Shared.CancelRequested){$Shared.Status=ConvertTo-KoseiDropStatusText $status.progress}
-            if($Shared.ShowCopilot -or (!$visibilityShown -and $description -match 'needs_user_visibility|クリックしてください|表示操作')){
-                $null=Show-KoseiCopilotEdgeWindow -Settings $settings;$Shared.ShowCopilot=$false;$visibilityShown=$true
-                $Shared.Notification='Edge の Copilot 画面を一度クリックしてください。クリックすると校正が続きます。'
-            }
-            if($status.needs_user_visibility){
-                if(!$visibilityShown){$null=Show-KoseiCopilotEdgeWindow -Settings $settings;$visibilityShown=$true;$Shared.Notification='Edge の Copilot 画面を一度クリックしてください。クリックすると校正が続きます。'}
-                Wait-Drop 5000;continue
+            Invoke-DropManualShowCopilot
+            $isVisibilityPhase=($status.progress -and [string]$status.progress.phase -eq 'needs_user_visibility')
+            $needsVisibility=[bool]$status.needs_user_visibility -or $isVisibilityPhase -or ($status.running -and $description -match 'needs_user_visibility|クリックしてください|表示操作')
+            if($needsVisibility){
+                if(!$visibilityShown){
+                    $null=Show-KoseiCopilotEdgeWindow -Settings $settings
+                    $visibilityShown=$true
+                    $Shared.Notification='Edge の Copilot 画面を一度クリックしてください。クリックすると校正が続きます。'
+                    $Shared.NotificationSeq=([int]$Shared.NotificationSeq)+1
+                }
+                if($status.needs_user_visibility -or $isVisibilityPhase){
+                    Wait-Drop $PollIntervalMs;continue
+                }
+            } else {
+                $visibilityShown=$false
             }
             if(!$status.running){
                 if($seenRunning){break}
                 if($status.last_error){if($status.last_error -match '428|signin|サインイン'){throw $signin};Write-KoseiLog ("drop id=$id last_error="+[string]$status.last_error) 'WARN';throw '校正を開始できませんでした。もう一度「送る」を実行してください。直らないときは「PDF校正アシスト起動.cmd」をダブルクリックして、画面で校正してください。'}
                 if(((Get-Date)-$started).TotalSeconds -ge 10){throw '校正を開始できませんでした。もう一度「送る」を実行してください。直らないときは「PDF校正アシスト起動.cmd」をダブルクリックして、画面で校正してください。'}
             }
-            if(((Get-Date)-$started).TotalMinutes -ge $TimeoutMinutes){throw '時間切れのため校正を中止しました。途中までの結果は保存していません。ページ数の多いPDFは、「PDF校正アシスト起動.cmd」から範囲を分けて校正してください。'}
-            Wait-Drop 5000
+            Wait-Drop $PollIntervalMs
         }
+        $pollDeadline=$null
         $Shared.Status='レポートを作成しています'
         $packets=Invoke-DropApp 'window.__koseiAutomation.packets()'
         $failed=@($packets|Where-Object{$_.status -ne 'done' -and $_.status -ne 'completed' -and $_.status -ne 'success' -and $_.status -ne 'warning'}).Count
@@ -213,27 +241,51 @@ function Invoke-KoseiDropReview {
         $Shared.ExitCode=1
         Write-KoseiLog "drop id=$id error=$($Shared.Error)" 'ERROR'
     } finally {
+        $pollDeadline=$null
         $shutdownBody='{}'
-        if(!$success -and $pageWs){
-            try {
-                $status=Invoke-DropApp 'window.__koseiAutomation.status()' 5
-                if($status.job_id){$ownJobId=[string]$status.job_id}
-                if($status.running -or $status.needs_user_visibility){$null=Invoke-DropApp 'window.__koseiAutomation.cancel()' 10}
-                if($ownJobId){
+        if(!$success){
+            $cancelSent=$false
+            if($pageWs){
+                try {
+                    $status=Invoke-DropApp 'window.__koseiAutomation.status()' 5
+                    if($status.job_id){$ownJobId=[string]$status.job_id}
+                    if($status.running -or $status.needs_user_visibility){$null=Invoke-DropApp 'window.__koseiAutomation.cancel()' 10;$cancelSent=$true}
+                } catch { Write-KoseiLog "drop id=$id CDP cancellation cleanup could not be confirmed: $($_.Exception.Message)" 'WARN' }
+            }
+            if($url -and $ownJobId){
+                try {
                     $deadline=(Get-Date).AddSeconds(30)
+                    $job=$null
                     do{
                         $job=Invoke-DropHttp ('/api/review/jobs/'+$ownJobId)
+                        if(!$cancelSent -and $job.mode -in @('queued','running')){
+                            try{$null=Invoke-DropHttp '/api/review/cancel' 'POST' '{}';$cancelSent=$true}catch{}
+                        }
                         $checkpointPending=$job.mode -eq 'cancelled' -and !$job.recovery_checkpoint_ready -and !$job.recovery_acknowledged
                         if($job.mode -notin @('queued','running') -and !$checkpointPending){break}
                         Start-Sleep -Milliseconds 200
                     }while((Get-Date)-lt $deadline)
-                    if($ownedServer -and $job.mode -eq 'cancelled' -and $job.result_retained -and $job.recovery_checkpoint_ready){
-                        $stateJson=$job|ConvertTo-Json -Depth 30 -Compress
-                        $ack=Invoke-DropApp ('window.__koseiAutomation.acknowledgeCancelled('+$stateJson+')') 15
-                        $shutdownBody=@{shutdown_intent_job_id=$ack.job_id;shutdown_intent_chain_id=$ack.chain_id}|ConvertTo-Json -Compress
+                    if($ownedServer -and $job -and $job.mode -eq 'cancelled' -and $job.result_retained -and $job.recovery_checkpoint_ready){
+                        $ack=$null
+                        if($pageWs){
+                            try{
+                                $stateJson=$job|ConvertTo-Json -Depth 30 -Compress
+                                $ack=Invoke-DropApp ('window.__koseiAutomation.acknowledgeCancelled('+$stateJson+')') 15
+                            }catch{ Write-KoseiLog "drop id=$id CDP cancel ack failed; trying HTTP fallback: $($_.Exception.Message)" 'WARN' }
+                        }
+                        if(!$ack){
+                            $chainId=[string]$job.recovery_chain_id
+                            $ackBody=@{chain_id=$chainId;discard_cancelled_only=$true}|ConvertTo-Json -Compress
+                            $ack=Invoke-DropHttp ('/api/review/jobs/'+$ownJobId+'/ack') 'POST' $ackBody
+                        }
+                        if($ack){
+                            $ackJobId=if([string]$ack.job_id){[string]$ack.job_id}else{$ownJobId}
+                            $ackChainId=if([string]$ack.chain_id){[string]$ack.chain_id}else{[string]$job.recovery_chain_id}
+                            $shutdownBody=@{shutdown_intent_job_id=$ackJobId;shutdown_intent_chain_id=$ackChainId}|ConvertTo-Json -Compress
+                        }
                     }
-                }
-            } catch { Write-KoseiLog "drop id=$id cancellation cleanup could not be confirmed: $($_.Exception.Message)" 'WARN' }
+                } catch { Write-KoseiLog "drop id=$id cancellation cleanup could not be confirmed: $($_.Exception.Message)" 'WARN' }
+            }
         }
         if($targetId){try{$null=Invoke-KoseiCdpMethod -WebSocketUrl $browserWs -Method 'Target.closeTarget' -Params @{targetId=$targetId} -TimeoutSeconds 10}catch{}}
         # 結果フォルダへ保存し終えたら、アプリが再接続用に保持している結果は要らない。
@@ -247,9 +299,19 @@ function Invoke-KoseiDropReview {
         }
         if($ownedServer -and $url){try{$null=Invoke-DropHttp '/__shutdown' 'POST' $shutdownBody}catch{
             $reason=[string]$_.ErrorDetails.Message;if(!$reason){$reason=[string]$_.Exception.Message}
-            Write-KoseiLog "drop id=$id server retained (shutdown rejected): $reason" 'WARN'
+            $statusCode=0;try{$statusCode=[int]$_.Exception.Response.StatusCode}catch{}
+            $isConflict=($statusCode -eq 409) -or ($reason -match '\b409\b|Conflict')
+            if($isConflict){
+                Write-KoseiLog "drop id=$id server retained (shutdown rejected): $reason" 'WARN'
+            } else {
+                Write-KoseiLog "drop id=$id owned server shutdown failed: $reason" 'WARN'
+                if($process -and $process.Id -gt 0 -and !$process.HasExited){
+                    try{Stop-Process -Id $process.Id -ErrorAction Stop}catch{Write-KoseiLog "drop id=$id fallback stop-process failed: $($_.Exception.Message)" 'WARN'}
+                }
+            }
         }}
-        if($ownedServer -and !$url -and $process -and !$process.HasExited){try{Stop-Process -Id $process.Id -ErrorAction Stop}catch{}}
+        if($ownedServer -and !$url -and $process -and $process.Id -gt 0 -and !$process.HasExited){try{Stop-Process -Id $process.Id -ErrorAction Stop}catch{}}
+        if($process -and (($process -is [IDisposable]) -or ($null -ne $process.PSObject.Methods['Dispose']))){try{$process.Dispose()}catch{}}
         if($success -and $session){
             $expected=Join-Path (Get-KoseiSubDir 'drop') $id
             if([IO.Path]::GetFullPath($session) -eq [IO.Path]::GetFullPath($expected) -and $id -match '^[0-9a-f]{32}$'){Remove-Item -LiteralPath $session -Recurse -Force}

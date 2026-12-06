@@ -36,10 +36,13 @@ try {
             '/_app/src/DesktopUi.ps1',
             '/_app/src/SendToShortcut.ps1',
             '/_app/config/runtime-html-policy.json',
+            '/_app/js/cancel-review-ux.js',
             '/_app/js/finding-quality.mjs',
             '/_app/js/heading-index.mjs',
             '/_app/src/RuntimeHtmlPolicy.ps1',
-            '/_app/src/ReviewJob.ps1'
+            '/_app/src/RuntimeReviewFixes.ps1',
+            '/_app/src/ReviewJob.ps1',
+            '/_app/pdfjs/build/pdf.worker.compat.mjs'
         )) {
             if (-not @($names | Where-Object { $_.EndsWith($need, [System.StringComparison]::Ordinal) }).Count) {
                 throw "required entry missing: $need"
@@ -81,7 +84,7 @@ try {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $package -Version deploy -SkipVerify -OutputDirectory $out -DeployTo $share
     if ($LASTEXITCODE -ne 0) { throw "Package-Release.ps1 -DeployTo failed: $LASTEXITCODE" }
     if ([IO.File]::ReadAllText((Join-Path $share '_app\config\settings.json')) -ne '{"admin":true}') { throw 'DeployTo overwrote the admin settings' }
-    foreach ($need in @('PDF校正アシスト_初回セットアップ.cmd', '_app\Launch-KoseiAssist.ps1', '_app\index.html')) {
+    foreach ($need in @('PDF校正アシスト_初回セットアップ.cmd', '_app\Launch-KoseiAssist.ps1', '_app\index.html', '_app\js\cancel-review-ux.js', '_app\src\RuntimeReviewFixes.ps1')) {
         if (-not (Test-Path -LiteralPath (Join-Path $share $need) -PathType Leaf)) { throw "DeployTo missing: $need" }
     }
     $null = Read-KoseiReleaseManifest -Source (Join-Path $share '_app')
