@@ -1470,6 +1470,17 @@ $script:KoseiCopilotWarmupWaitTimeoutSeconds = 120
 # 準備ゲートでサインイン要と確定するまでの持続時間（秒）。SSO のリダイレクト通過を誤って止めないため。
 $script:KoseiSigninConfirmSeconds = 8
 
+# サインイン要の持続を測る。準備ゲートとウォームアップで同じ判定を使う。
+#   $Watch: 前回の戻り値（初回は $null）。サインイン要でなくなったら $null に戻す。
+# 戻り値: @{ watch=次回へ渡す値; pending=猶予中（まだ確定しない）; confirmed=猶予を超えて続いた }
+function Update-KoseiSigninWatch {
+    param([AllowNull()]$Watch, [bool]$SigninRequired)
+    if (-not $SigninRequired) { return [pscustomobject]@{ watch=$null; pending=$false; confirmed=$false } }
+    if ($null -eq $Watch) { $Watch = [System.Diagnostics.Stopwatch]::StartNew() }
+    $confirmed = ($Watch.Elapsed.TotalSeconds -ge [double]$script:KoseiSigninConfirmSeconds)
+    return [pscustomobject]@{ watch=$Watch; pending=(-not $confirmed); confirmed=$confirmed }
+}
+
 function Get-KoseiCopilotScreenState {
     param(
         [Parameter(Mandatory=$true)][string]$WsUrl,
@@ -1606,13 +1617,18 @@ function Wait-KoseiCopilotScreenReady {
         # ⚠️ 自動サインイン（SSO）はサインインページ（login.microsoftonline.com / login.live.com）を数秒通って戻る。
         #    個人用 Copilot は /chat/ へ入れ直すたびに /login?es=SSR → login.* → 元のページを通る（実測 約2.7秒）。
         #    一瞬の通過で止めないよう、サインイン要の状態が続いたときだけ確定する（セキュリティ確認と同じ考え方）。
-        if ($last.signin_required -eq $true) {
-            if ($null -eq $signinSince) { $signinSince = [System.Diagnostics.Stopwatch]::StartNew() }
-        } else { $signinSince = $null }
-        if ($null -ne $signinSince -and $signinSince.Elapsed.TotalSeconds -ge [double]$script:KoseiSigninConfirmSeconds) {
+        $signin = Update-KoseiSigninWatch -Watch $signinSince -SigninRequired ($last.signin_required -eq $true)
+        $signinSince = $signin.watch
+        if ($signin.confirmed) {
             $diag = Format-KoseiCopilotScreenDiagnostic -State $last
             Write-KoseiLog ('準備ゲート不通過 reason=signin-required elapsedMs=' + [int]$sw.ElapsedMilliseconds + ' ' + $diag) 'ERROR'
             return [pscustomobject]@{ ok=$false; cancelled=$false; signin_required=$true; state=$last; message='Copilotへのサインインが必要です。[Copilot画面を表示]からサインインして、再実行してください。' }
+        }
+        # ⚠️ 猶予中は待つだけ。下の「ホームから新しいチャットへ」（ボタンが無ければ Page.navigate で /chat/ へ入れ直す）や
+        #    ウィンドウ状態リセットへ落とすと、SSO のリダイレクト途中（login.microsoftonline.com 等）を強制遷移で潰す。
+        if ($signin.pending) {
+            Start-Sleep -Milliseconds 500
+            continue
         }
         if([string]$last.surface -eq 'home' -and -not $homeTransitionAttempted){
             $homeTransitionAttempted=$true
@@ -1707,11 +1723,17 @@ function Invoke-KoseiFreshChat {
     #    「新しいチャット」と名乗る /chat へのリンクだけを候補にする。ボイス・一時的なチャット・履歴・検索・共有は除く。
     #    見つからなければ Page.navigate（下）で入れ直す。
     # already_fresh: すでに /chat（会話IDなし）で、会話・添付・入力が空の新規画面なら押さずにそのまま使う。
+    # untrusted_origin: 信頼オリジン外（サインインページ・別サイト）のタブでは何も押さない。
+    #    そのページの「新しいチャット」らしき要素は Copilot のものではない。
     $js = @'
 (() => {
   const inputSels = __INPUT_SELS__;
+  const allowedOrigins = __ALLOWED_ORIGINS__;
 /*__KOSEI_DOM__*/
   const origin = String(location.origin||'');
+  if (allowedOrigins.indexOf(origin) < 0) {
+    return JSON.stringify({ clicked: false, untrustedOrigin: true, label: 'untrusted_origin', origin, candidates: [] });
+  }
   let path = ''; try { path = String(location.pathname||''); } catch (x) {}
   const exclude = /その他|履歴|検索|ライブラリ|削除|共有|delete|remove|share|more|history|search|library|一時的|フィードバック|temporary|ephemeral|feedback|ボイス|voice|音声|マイク|microphone|dictat|ディクテーション|折りたた|展開|collapse|expand/i;
   // 空の新規画面か（会話・添付・入力・一時的なチャットの有効化がない /chat）。
@@ -1750,7 +1772,7 @@ function Invoke-KoseiFreshChat {
   return JSON.stringify({ clicked: false, origin, candidates:[] });
 })()
 '@
-    $js = (Expand-KoseiPageJs -Template $js).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
+    $js = (Expand-KoseiPageJs -Template $js).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings)).Replace('__ALLOWED_ORIGINS__', (Get-KoseiTrustedCopilotOriginsJson -Settings $Settings))
     # ⚠️ 前の回答の描画直後などでページがふさがり、クリックの式が応答タイムアウトになることがある。
     #    ここで投げるとパケットが送信前にエラーになる（実機で「CDP応答タイムアウト：Runtime.evaluate」）。
     #    「新しいチャット」は遅れてクリックされても、下の Page.navigate と重なっても行き着く先は同じ
@@ -1767,6 +1789,12 @@ function Invoke-KoseiFreshChat {
     if ($result.alreadyFresh -eq $true) {
         Write-KoseiLog '新規チャット: すでに空の新しいチャット画面のためクリックしません（already_fresh）' 'INFO'
         return $result
+    }
+    if ($result.untrustedOrigin -eq $true) {
+        # クリックも Page.navigate もしない。サインイン途中（SSO のリダイレクト）を潰さず、準備は呼び出し側のゲートに任せる。
+        Write-KoseiLog ('新規チャット: 信頼外のオリジンのためクリックしません origin=' + [string]$result.origin) 'WARN'
+        return [pscustomobject]@{ clicked=$false; ok=$false; untrustedOrigin=$true; reason='untrusted_origin'; label='untrusted_origin'; origin=[string]$result.origin; candidates=@()
+            message=('新しいチャットを開けませんでした。Copilot以外のページが表示されています（origin=' + [string]$result.origin + '）。') }
     }
     if (-not $result.clicked) {
         # ボタンが見つからない場合はCopilot URLへ再ナビゲート
@@ -1995,12 +2023,29 @@ function Get-KoseiAttachmentSnapshot {
   // 現行M365の .fai-BebopLiteChatInput__attachments は複数チップを包むだけの
   // aggregate wrapper。これを1アイテムとして数えると一対一照合がタイムアウトするため、
   // semantic item の子を持つ wrapper は候補から除外する。
+  // 複数形・List の入れ物（fai-BebopLiteChatInput__attachments / fai-AttachmentList など）は、
+  // 子チップが無い空のときもチップではない（実測 2026-12: 添付0件の /chat に空の __attachments が残り、
+  // [class*="Attachment" i] の fallback で名前なし1件と数えて毎パケット「残留添付を削除」していた）。
+  const aggregateClassRe = /(?:attachments|attachment-?list)$/i;
   const isAggregateWrapper = x => {
     if (!x || !x.matches) return false;
     try { if (x.matches(semanticItemSel)) return false; } catch {}
+    try { if (String(x.getAttribute('class') || '').split(/\s+/).some(c => aggregateClassRe.test(c))) return true; } catch {}
     try { return !!x.querySelector(semanticItemSel); } catch { return false; }
   };
   const isItemCandidate = x => !!x && !isAggregateWrapper(x);
+  // 汎用 fallback（クラス名の部分一致など）では、子要素・文字・名前の入りうる属性（title / aria-* / data-*）の
+  // どれも無い空ノードをチップにしない。
+  const isEmptyNode = x => {
+    try {
+      if (x.children && x.children.length) return false;
+      if (clean(x.textContent)) return false;
+      for (const attr of x.getAttributeNames()) {
+        if ((attr === 'title' || attr.startsWith('aria-') || attr.startsWith('data-')) && clean(x.getAttribute(attr))) return false;
+      }
+      return true;
+    } catch { return false; }
+  };
   // querySelectorAll() は root 自身を含めない。現行M365では semantic list selector が
   // 個々の添付チップ自身に一致することがあるため、root も同じ判定経路に含める。
   const queryIncludingRoot = (root, selector) => {
@@ -2037,10 +2082,10 @@ function Get-KoseiAttachmentSnapshot {
   const appendVisibleNodes = (selector, seen) => {
     if (!selector) return 0;
     let found = [];
-    try { found = queryIncludingRoot(scope, selector).filter(x => strict(x) && isItemCandidate(x)); } catch {}
+    try { found = queryIncludingRoot(scope, selector).filter(x => strict(x) && isItemCandidate(x) && !isEmptyNode(x)); } catch {}
     if (!found.length) {
       try {
-        found = queryIncludingRoot(scope, selector).filter(x => loose(x) && isItemCandidate(x));
+        found = queryIncludingRoot(scope, selector).filter(x => loose(x) && isItemCandidate(x) && !isEmptyNode(x));
         if (found.length) laxUsed = true;
       } catch {}
     }
@@ -3453,7 +3498,8 @@ function Test-KoseiReviewAnswerSchema {
     # #154: read_error:null は「エラーなし」と同じに扱う。
     if ($names -contains 'read_error' -and $null -ne $Object.read_error -and $Object.read_error -isnot [string]) { return & $fail 'read_errorが文字列ではありません' }
 
-    $expected = @($ExpectedPages | Sort-Object -Unique)
+    # 0 以下は実在しないページ（PS 5.1 で target_pages 省略が @(0) に化けた名残）。期待ページに含めない。
+    $expected = @($ExpectedPages | Where-Object { $_ -gt 0 } | Sort-Object -Unique)
     $checkedFields = @('pages_checked','checked_pages','checked_page_summaries')
     foreach ($field in $checkedFields) {
         if ($names -notcontains $field) { continue }
@@ -3866,7 +3912,7 @@ function Get-KoseiReviewCompleteness {
         $readErrorIsNote = $readError -and ($findingsCount -gt 0)
         $checkedAll = ($names -contains 'checked_pages_all') -and ($obj.checked_pages_all -eq $true) -and (-not $readError -or $readErrorIsNote)
     } catch {}
-    $expected = @($ExpectedPages | Sort-Object -Unique)
+    $expected = @($ExpectedPages | Where-Object { $_ -gt 0 } | Sort-Object -Unique)
     if ($checkedAll) { $checked = $expected }
     $covered = if ($expected.Count) { @($expected | Where-Object { $checked -contains $_ }).Count } else { $checked.Count }
     $coverage = if ($expected.Count) { $covered / [double]$expected.Count } else { 1.0 }
@@ -4284,9 +4330,14 @@ function Invoke-KoseiCopilotWarmup {
         $page=Get-KoseiCopilotPage -Settings $Settings
         if(!$ReuseExisting){$null=Set-KoseiEdgeWindowMinimized -Settings $Settings -Page $page -Reason 'startup'}
         Publish-Warmup 'preparing' 'Copilot画面の準備待ち'
+        # ⚠️ サインイン済みでも自動 SSO はログイン画面を数秒通る（実測 約1.7秒）。準備ゲートと同じ猶予
+        #    （$script:KoseiSigninConfirmSeconds）を超えて続いたときだけ signin_required にする。猶予中は preparing のまま。
+        $signinState=@{watch=$null}
         $ok=Wait-KoseiCopilotInputReady -WsUrl ([string]$page.webSocketDebuggerUrl) -Settings $Settings -TimeoutSeconds $TimeoutSeconds -ShouldCancel $ShouldCancel -OnWaiting {
             param([string]$Url)
-            if($Url -like '*login*' -or $PromptOnMissingInput){Publish-Warmup 'signin_required' 'Edgeでサインインしてください'}
+            $signin=Update-KoseiSigninWatch -Watch $signinState.watch -SigninRequired ($Url -like '*login*' -or $PromptOnMissingInput)
+            $signinState.watch=$signin.watch
+            if($signin.confirmed){Publish-Warmup 'signin_required' 'Edgeでサインインしてください'}
         }
         if($ok){Publish-Warmup 'ready';return @{state='ready';detail=''}}
         $detail='チャット入力欄を検出できませんでした。Edgeでサインインしてください。'

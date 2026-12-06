@@ -105,6 +105,37 @@ try {
     if (Test-Path -LiteralPath $saveRoot) { Remove-Item -LiteralPath $saveRoot -Recurse -Force }
 }
 
+# target_pages の正規化: PS 5.1 では $null | ForEach-Object { [int]$_ } が @(0) を返す。
+# 省略・null・0・負値・数値でない文字列は対象ページにしない（正の整数だけを採る。ReviewJob と同じ）。
+# 保存先はこのブロックの中だけの最小スタブで一時フォルダへ向ける（Paths.ps1 は RuntimeReviewFixes の別名を
+# script スコープへ張るので、ここでは読まない。後続の検査の前提を変えない）。
+& {
+$pagesRoot = Join-Path ([IO.Path]::GetTempPath()) ('kosei-target-pages-' + [guid]::NewGuid().ToString('N'))
+function Get-KoseiSubDir { param([string]$Name) $d = Join-Path $pagesRoot $Name; New-Item -ItemType Directory -Path $d -Force | Out-Null; return $d }
+function New-KoseiSafeFileName { param([string]$FileName) return [IO.Path]::GetFileName($FileName) }
+try {
+    $pagesBody = [pscustomobject]@{
+        attach_mode='text'
+        packets=@(
+            [pscustomobject]@{ packet_id='omitted'; prompt='p'; text='t' },
+            [pscustomobject]@{ packet_id='null'; prompt='p'; text='t'; target_pages=$null },
+            [pscustomobject]@{ packet_id='zero'; prompt='p'; text='t'; target_pages=@(0) },
+            [pscustomobject]@{ packet_id='negative'; prompt='p'; text='t'; target_pages=@(-1, -2) },
+            [pscustomobject]@{ packet_id='mixed'; prompt='p'; text='t'; target_pages=@('2', 'x', 0, 3, '', -4, '5') }
+        )
+    }
+    $pagesSaved = @(Save-KoseiIncomingJob -Body $pagesBody -Settings ([pscustomobject]@{ max_prompt_chars=10000 }))
+    $byId = @{}; foreach ($s in $pagesSaved) { $byId[[string]$s.packet_id] = @($s.target_pages) }
+    foreach ($id in @('omitted', 'null', 'zero', 'negative')) {
+        if ($byId[$id].Count -ne 0) { throw ("target_pages {0} became [{1}] (expected empty)" -f $id, ($byId[$id] -join ',')) }
+    }
+    if (($byId['mixed'] -join ',') -ne '2,3,5') { throw ('target_pages mixed became [' + ($byId['mixed'] -join ',') + '] (expected 2,3,5)') }
+    if (@($byId['mixed'] | Where-Object { $_ -isnot [int] }).Count) { throw 'target_pages are not normalized to int' }
+} finally {
+    if (Test-Path -LiteralPath $pagesRoot) { Remove-Item -LiteralPath $pagesRoot -Recurse -Force }
+}
+}
+
 # Route-level lifecycle behavior is exercised without opening a listener.  The
 # response writer is replaced only in this test so page-close/heartbeat state
 # transitions can be observed directly.

@@ -203,6 +203,65 @@ foreach ($case in @('websocket','evaluate','missing-target','transient')) {
     $gate = Wait-KoseiCopilotScreenReady -WsUrl 'ws://t/w' -Settings $settings -TimeoutSeconds 10
     Assert-Case (-not $gate.ok -and $gate.signin_required -and $sw.Elapsed.TotalSeconds -ge 1 -and $sw.Elapsed.TotalSeconds -lt 9) ("persistent sign-in is confirmed after the confirm window (" + [Math]::Round($sw.Elapsed.TotalSeconds, 1) + "s)")
 }
+# --- 準備ゲート: サインイン要の猶予中は「ホームから新しいチャットへ」（Page.navigate で /chat/）やウィンドウ状態リセットへ落とさない ---
+& {
+    . (Join-Path $src 'CopilotClient.ps1')
+    . (Join-Path $src 'Settings.ps1')
+    $settings = Get-KoseiDefaultSettings
+    function Write-KoseiLog {}
+    function Start-Sleep {}
+    $script:fresh = 0; $script:resets = 0
+    function Reset-KoseiEdgeWindowStateForDetection { $script:resets++ }
+    function Invoke-KoseiFreshChat { $script:fresh++ }
+    # 猶予中: 個人 Copilot の /login?es=SSR（信頼オリジン・surface=home）→ login.* → 戻る、の通過。
+    $script:KoseiSigninConfirmSeconds = 3600
+    $script:polls = 0
+    function Get-KoseiCopilotScreenState {
+        $script:polls++
+        if ($script:polls -eq 1) { return [pscustomobject]@{ ready=$false; signin_required=$true; url='https://copilot.microsoft.com/login?es=SSR'; surface='home'; editorExists=$false } }
+        if ($script:polls -le 4) { return [pscustomobject]@{ ready=$false; signin_required=$true; url='https://login.microsoftonline.com/common/oauth2/authorize'; surface='unknown'; editorExists=$false } }
+        return [pscustomobject]@{ ready=$true; signin_required=$false; surface='chat'; editorExists=$true }
+    }
+    $gate = Wait-KoseiCopilotScreenReady -WsUrl 'ws://t/w' -Settings $settings -TimeoutSeconds 10
+    Assert-Case ($gate.ok -and $script:fresh -eq 0 -and $script:resets -eq 0) "sign-in grace waits without forcing navigation or window reset (fresh=$($script:fresh) resets=$($script:resets))"
+    # 猶予超過: 強制遷移せずサインイン要として返す。
+    $script:KoseiSigninConfirmSeconds = 0
+    $script:polls = 0
+    function Get-KoseiCopilotScreenState { $script:polls++; [pscustomobject]@{ ready=$false; signin_required=$true; url='https://login.live.com/oauth20_authorize.srf'; surface='home'; editorExists=$false } }
+    $gate = Wait-KoseiCopilotScreenReady -WsUrl 'ws://t/w' -Settings $settings -TimeoutSeconds 10
+    Assert-Case (-not $gate.ok -and $gate.signin_required -and $script:fresh -eq 0 -and $script:polls -eq 1) "sign-in beyond the grace is reported without forcing navigation (polls=$($script:polls) fresh=$($script:fresh))"
+    # サインイン要でないホーム画面は従来どおり新しいチャットへ遷移する。
+    $script:KoseiSigninConfirmSeconds = 8
+    $script:polls = 0
+    function Get-KoseiCopilotScreenState {
+        $script:polls++
+        if ($script:polls -le 2) { return [pscustomobject]@{ ready=$false; signin_required=$false; surface='home'; editorExists=$true } }
+        return [pscustomobject]@{ ready=$true; signin_required=$false; surface='chat'; editorExists=$true }
+    }
+    $gate = Wait-KoseiCopilotScreenReady -WsUrl 'ws://t/w' -Settings $settings -TimeoutSeconds 10
+    Assert-Case ($gate.ok -and $script:fresh -eq 1) "signed-in home still transitions to a new chat once (fresh=$($script:fresh))"
+}
+
+# --- 新規チャット: 信頼外オリジンでは Page.navigate へ倒さず untrusted_origin で失敗を返す（HardReset は設定URLへ復帰） ---
+& {
+    . (Join-Path $src 'CopilotClient.ps1')
+    . (Join-Path $src 'Settings.ps1')
+    $settings = Get-KoseiDefaultSettings
+    function Write-KoseiLog {}
+    function Start-Sleep {}
+    $script:navUrls = New-Object System.Collections.Generic.List[string]
+    function Invoke-KoseiCdpNavigate { param($WebSocketUrl, $Url, $TimeoutSeconds) $script:navUrls.Add([string]$Url) }
+    function Wait-KoseiCopilotInputReady { $true }
+    function Invoke-KoseiCdpEval {
+        param($WebSocketUrl, $Expression, $TimeoutSeconds)
+        if ($Expression -eq '(() => location.origin)()') { return 'https://login.microsoftonline.com' }
+        return '{"clicked":false,"untrustedOrigin":true,"label":"untrusted_origin","origin":"https://login.microsoftonline.com","candidates":[]}'
+    }
+    $r = Invoke-KoseiFreshChat -WsUrl 'ws://t/w' -Settings $settings
+    Assert-Case (-not $r.ok -and -not $r.clicked -and $r.untrustedOrigin -eq $true -and $r.reason -eq 'untrusted_origin' -and $script:navUrls.Count -eq 0) "fresh chat refuses untrusted origin without Page.navigate (navs=$($script:navUrls.Count))"
+    $hr = Invoke-KoseiFreshChat -WsUrl 'ws://t/w' -Settings $settings -HardReset
+    Assert-Case ($hr.hardReset -eq $true -and $script:navUrls.Count -eq 1 -and $script:navUrls[0] -eq [string]$settings.copilot_url) "fresh chat HardReset still navigates back to configured URL ($($script:navUrls -join ','))"
+}
 
 # --- 2026-12 画面仕様対応: ページ内JSの組み立て（共通部品・信頼オリジン）に置き換え漏れが無い ---
 & {

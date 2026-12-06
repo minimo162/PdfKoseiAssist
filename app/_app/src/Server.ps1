@@ -407,7 +407,9 @@ function Save-KoseiIncomingJob {
             prompt_path  = $promptPath
             pdf_path     = $pdfPath
             text_path    = $textPath
-            target_pages = @($p.target_pages | ForEach-Object { [int]$_ })
+            # PS 5.1 では $null | ForEach-Object { [int]$_ } が @(0) を返す（target_pages 省略で page 0 が対象になり、
+            # 正しい checked_pages:[1] が「対象外page」で拒否された）。ReviewJob と同じく正の整数だけを採る。
+            target_pages = @($p.target_pages | ForEach-Object { $n=0; if ([int]::TryParse([string]$_,[ref]$n) -and $n -gt 0) { $n } })
             kind         = $kind
             has_ref      = [bool]$p.has_ref
             profile      = $profile

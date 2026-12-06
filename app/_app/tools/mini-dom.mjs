@@ -8,7 +8,7 @@
 //   - querySelector(All) / matches / closest / contains
 //     セレクタ: 型・*・#id・.class・[attr] [attr=v] [attr^=v] [attr*=v] [attr$=v]（i フラグ可）・
 //               :not(...)・:first-child、子孫（空白）・子（>）結合子、カンマ区切り
-//   - innerText / textContent / value / disabled / readOnly / isContentEditable / title / id
+//   - innerText / textContent / value / disabled / readOnly / isContentEditable / title / id / getAttributeNames / outerHTML
 //   - getBoundingClientRect（style="display:none" / visibility:hidden の要素と祖先は 0×0）
 //   - click()（data-onclick は無し。テスト側で el.onclick を差し込む）
 // 未対応のセレクタは SyntaxError を投げる（実ブラウザと同じく、呼び出し側の try/catch で吸収される）。
@@ -162,6 +162,14 @@ class MiniElement extends MiniNode {
   setAttribute(n, v) { this.attrs.set(String(n).toLowerCase(), String(v)); }
   removeAttribute(n) { this.attrs.delete(String(n).toLowerCase()); }
   hasAttribute(n) { return this.attrs.has(String(n).toLowerCase()); }
+  getAttributeNames() { return Array.from(this.attrs.keys()); }
+  get outerHTML() {
+    const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const attrs = Array.from(this.attrs, ([k, v]) => ` ${k}="${esc(v)}"`).join('');
+    if (VOID.has(this.localName)) return `<${this.localName}${attrs}>`;
+    const inner = this.childNodes.map(n => n.nodeType === 3 ? esc(n.data) : n.outerHTML).join('');
+    return `<${this.localName}${attrs}>${inner}</${this.localName}>`;
+  }
   get id() { return this.getAttribute('id') || ''; }
   get className() { return this.getAttribute('class') || ''; }
   get title() { return this.getAttribute('title') || ''; }

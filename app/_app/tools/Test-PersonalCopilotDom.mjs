@@ -47,6 +47,7 @@ foreach ($kind in @('personal','work')) {
     $o.fresh = Get-First { Invoke-KoseiFreshChat -WsUrl 'ws://t' -Settings $s }
     $o.send = Get-First { Invoke-KoseiClickSend -WsUrl 'ws://t' -Settings $s }
     $o.retry = Get-First { Invoke-KoseiSameChatRetry -WsUrl 'ws://t' -Settings $s }
+    $o.attachSnap = Get-First { Get-KoseiAttachmentSnapshot -WsUrl 'ws://t' -Settings $s -ExpectedNames @('packet.pdf') }
     $o.origins = Get-KoseiTrustedCopilotOriginsJson -Settings $s
     $o.chooser = (Expand-KoseiPageJs -Template $script:KoseiFileChooserClickJs).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $s))
     $o.attachReady = (Expand-KoseiPageJs -Template $script:KoseiAttachReadinessJs).Replace('__FILE_SELS__', (ConvertTo-KoseiJsonStringArray -Values @([string](Get-KoseiSelector -Settings $s -Name 'file_input'), [string](Get-KoseiSelector -Settings $s -Name 'file_input_fallback'))))
@@ -61,7 +62,7 @@ $json = ConvertTo-Json -InputObject $out -Depth 5 -Compress
 const encoded = Buffer.from(capturePs, 'utf16le').toString('base64');
 const raw = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 const JS = JSON.parse(Buffer.from(raw.trim(), 'base64').toString('utf8'));
-for (const k of ['screen', 'fresh', 'send', 'retry', 'chooser', 'attachReady']) {
+for (const k of ['screen', 'fresh', 'send', 'retry', 'chooser', 'attachReady', 'attachSnap']) {
   for (const kind of ['personal', 'work']) {
     assert.ok(JS[kind][k] && JS[kind][k].includes('kosei-dom:begin'), `${kind}.${k} expression captured`);
     assert.ok(!/__[A-Z][A-Z_]+__/.test(JS[kind][k]), `${kind}.${k} placeholders substituted`);
@@ -310,6 +311,70 @@ await test('fresh: 添付が残っている /chat は already_fresh にしない
   const doc = personalPage({ composer: { attachments: '<div focusgroup="toolbar inline wrap" aria-label="添付ファイル" class="fx-AttachmentList"><div id="x" aria-label="sample.pdf" data-overflow-item="true" class="fx-Attachment"></div></div>' } });
   const r = runJson(JS.personal.fresh, doc);
   assert.notEqual(r.alreadyFresh, true);
+});
+
+await test('fresh: 信頼外のオリジン（サインインページ・設定と別グループ）では何も押さず untrusted_origin を返す', () => {
+  const login = createDocument({
+    url: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=x', title: 'サインイン',
+    html: '<main><a href="/chat" aria-label="新しいチャット">新しいチャット</a><button type="button" data-testid="new-chat-button">New chat</button></main>'
+  });
+  for (const kind of ['personal', 'work']) {
+    const r = runJson(JS[kind].fresh, login);
+    assert.equal(r.untrustedOrigin, true, kind);
+    assert.equal(r.clicked, false, kind);
+    assert.notEqual(r.alreadyFresh, true, kind);
+  }
+  assert.equal(login.clickLog.length, 0);
+  // 職場設定のまま個人 Copilot の会話に着地しても、個人側の「新しいチャット」は押さない。
+  const personal = personalPage({ url: PERSONAL_CONV, messages: messageHtml({ user: 'テスト', reply: 'OK' }) });
+  const w = runJson(JS.work.fresh, personal);
+  assert.equal(w.untrustedOrigin, true);
+  assert.equal(personal.clickLog.length, 0);
+});
+
+await test('fresh: 信頼オリジン（copilot.cloud.microsoft / 個人 copilot.com）では従来どおり新しいチャットを押す', () => {
+  const work = personalPage({ url: 'https://copilot.cloud.microsoft/chat/conversation/x?redirfrom=mcmToCcm', messages: messageHtml({ user: 'テスト', reply: 'OK' }) });
+  const w = runJson(JS.work.fresh, work);
+  assert.notEqual(w.untrustedOrigin, true);
+  assert.equal(w.clicked, true);
+  assert.equal(work.clickLog[0].getAttribute('aria-label'), '新しいチャット');
+  const personal = personalPage({ url: PERSONAL_CONV, messages: messageHtml({ user: 'テスト', reply: 'OK' }) });
+  const p = runJson(JS.personal.fresh, personal);
+  assert.equal(p.clicked, true);
+});
+
+// =====================================================================
+// 添付スナップショット（Get-KoseiAttachmentSnapshot・期待名つき）
+// =====================================================================
+await test('attach: 添付0件の /chat に残る空の fai-BebopLiteChatInput__attachments を残留添付1件と数えない', () => {
+  // 実 DOM（2026-12 実測）: 高さ0・aria-label なし・子要素なし・テキストなし。
+  const doc = personalPage({ url: 'https://copilot.cloud.microsoft/chat/' });
+  const wrapper = doc.querySelector('.fai-BebopLiteChatInput__attachments');
+  wrapper.setAttribute('class', 'fai-BebopLiteChatInput__attachments r9m1ed1 ___112abrh f1ng84yb f11gcy0p');
+  for (const kind of ['personal', 'work']) {
+    const s = runJson(JS[kind].attachSnap, doc);
+    assert.equal(s.count, 0, `${kind}: ${JSON.stringify(s.items)} via ${s.usedItemSelector}`);
+  }
+  // 読み込み中のスケルトンだけが入った入れ物も添付ではない。
+  const sk = runJson(JS.work.attachSnap, personalPage({ url: 'https://copilot.cloud.microsoft/chat/', composer: { skeleton: true } }));
+  assert.equal(sk.count, 0, JSON.stringify(sk.items));
+});
+
+await test('attach: 実チップ（focusgroup の添付ファイル配下の data-overflow-item[aria-label]）は従来どおり1件として名前つきで検出する', () => {
+  const chips = '<div focusgroup="toolbar inline wrap" aria-label="添付ファイル" class="fx-AttachmentList"><div id="c1" aria-label="packet.pdf" data-overflow-item="true" class="fx-Attachment"><button type="button" aria-label="添付ファイル packet.pdf を削除する"></button></div></div>';
+  for (const url of ['https://copilot.cloud.microsoft/chat/', PERSONAL_CHAT]) {
+    const s = runJson(JS.work.attachSnap, personalPage({ url, composer: { attachments: chips } }));
+    assert.equal(s.count, 1, `${url}: ${JSON.stringify(s.items)}`);
+    assert.ok(s.items[0].names.includes('packet.pdf'), JSON.stringify(s.items));
+    assert.match(s.usedItemSelector, /data-overflow-item/);
+  }
+});
+
+await test('attach: 入れ物の中の名前つきチップ（クラス名だけの汎用 fallback）は検出し、空の兄弟ノードは数えない', () => {
+  const attachments = '<div class="x-AttachmentChip"><span>packet.pdf</span></div><div class="x-AttachmentChip"></div>';
+  const s = runJson(JS.work.attachSnap, personalPage({ url: 'https://copilot.cloud.microsoft/chat/', composer: { attachments } }));
+  assert.equal(s.count, 1, JSON.stringify(s.items));
+  assert.ok(s.items[0].names.includes('packet.pdf'), JSON.stringify(s.items));
 });
 
 // =====================================================================
