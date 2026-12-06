@@ -93,6 +93,12 @@ try {
     $fourth=Resolve-KoseiLaunchRoot -Here $base -Base $base
     Assert-Version $fourth '95.9' 'New version was not used after the app stopped'
 
+    # 設定を共有フォルダで書き換えたときは、手元の写しも安全に置き換わる（.new を残さない）。
+    [IO.File]::WriteAllText((Join-Path $share 'config/settings.json'),'{"server_ports":[60002]}')
+    $null=Resolve-KoseiLaunchRoot -Here $base -Base $base
+    if([IO.File]::ReadAllText((Join-Path $fourth.Root 'config/settings.json')) -ne '{"server_ports":[60002]}'){throw 'Updated shared settings were not replaced'}
+    if([IO.File]::Exists((Join-Path $fourth.Root 'config/settings.json.new'))){throw 'Temporary settings.json.new remained'}
+
     # 設定を共有フォルダから消したら、手元の写しも消す（既定値に戻す）。
     [IO.File]::Delete((Join-Path $share 'config/settings.json'))
     $null=Resolve-KoseiLaunchRoot -Here $base -Base $base

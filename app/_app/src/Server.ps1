@@ -67,6 +67,95 @@ function Send-KoseiJson {
     Send-KoseiText -Response $Response -StatusCode $StatusCode -Text $json -ContentType 'application/json; charset=utf-8'
 }
 
+function Get-KoseiRequestHeaderInfo {
+    param([Parameter(Mandatory=$true)]$Request, [Parameter(Mandatory=$true)][string]$Name)
+    $present = $false
+    $value = ''
+    if ($null -ne $Request -and $null -ne $Request.Headers) {
+        if ($Request.Headers -is [System.Collections.IDictionary]) {
+            foreach ($k in $Request.Headers.Keys) {
+                if ([string]::Equals([string]$k, $Name, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $raw = $Request.Headers[$k]
+                    if ($null -ne $raw) {
+                        $present = $true
+                        $value = [string]$raw
+                    }
+                    break
+                }
+            }
+        } else {
+            $raw = $Request.Headers[$Name]
+            if ($null -ne $raw) {
+                $present = $true
+                $value = [string]$raw
+            }
+        }
+    }
+    return [pscustomobject]@{ Present = $present; Value = $value }
+}
+
+function Test-KoseiAllowedHostHeader {
+    param([Parameter(Mandatory=$true)]$Request, [Parameter(Mandatory=$true)][Uri]$ServerUri)
+    $hostInfo = Get-KoseiRequestHeaderInfo -Request $Request -Name 'Host'
+    if (-not $hostInfo.Present) {
+        # Real HttpListenerRequest must always carry a valid Host header (DNS rebinding protection).
+        if ($Request -is [System.Net.HttpListenerRequest]) { return $false }
+        # Synthetic mock requests in tests may omit Host; validate Url authority when present.
+        if ($null -ne $Request.PSObject.Properties['Url'] -and $null -ne $Request.Url) {
+            $urlHost = [string]$Request.Url.Host
+            $urlPort = [int]$Request.Url.Port
+            if (@('127.0.0.1', 'localhost', '::1') -notcontains $urlHost.ToLowerInvariant()) { return $false }
+            if ($urlPort -ne $ServerUri.Port) { return $false }
+        }
+        return $true
+    }
+    if ([string]::IsNullOrWhiteSpace($hostInfo.Value)) { return $false }
+    $trimmed = $hostInfo.Value.Trim().ToLowerInvariant()
+    $port = $ServerUri.Port
+    $allowed = @("127.0.0.1:$port", "localhost:$port", "[::1]:$port")
+    if ($port -eq 80) { $allowed += @('127.0.0.1', 'localhost', '[::1]') }
+    return ($allowed -contains $trimmed)
+}
+
+function Test-KoseiAllowedSecFetchSite {
+    param([Parameter(Mandatory=$true)]$Request)
+    $sfs = Get-KoseiRequestHeaderInfo -Request $Request -Name 'Sec-Fetch-Site'
+    if (-not $sfs.Present) { return $true }
+    $val = $sfs.Value.Trim().ToLowerInvariant()
+    return (@('same-origin', 'none') -contains $val)
+}
+
+function Test-KoseiSameOriginUri {
+    param([Parameter(Mandatory=$true)][AllowEmptyString()][string]$Origin, [Parameter(Mandatory=$true)][Uri]$ServerUri)
+    if ([string]::IsNullOrWhiteSpace($Origin) -or $Origin -eq 'null') { return $false }
+    try {
+        $originUri = [Uri]$Origin
+        if ($originUri.Scheme -ne $ServerUri.Scheme -or $originUri.Host -ne $ServerUri.Host -or
+            $originUri.Port -ne $ServerUri.Port -or $originUri.UserInfo -or
+            $originUri.AbsolutePath -ne '/' -or $originUri.Query -or $originUri.Fragment) { return $false }
+        return $true
+    } catch { return $false }
+}
+
+function Test-KoseiLocalMutationRequest {
+    param([Parameter(Mandatory=$true)]$Request, [Parameter(Mandatory=$true)]$ServerState)
+    try {
+        if ($null -eq $Request.RemoteEndPoint -or -not [System.Net.IPAddress]::IsLoopback($Request.RemoteEndPoint.Address)) { return $false }
+    } catch { return $false }
+    $serverUri = $null
+    try {
+        if ($null -eq $ServerState -or [string]::IsNullOrWhiteSpace([string]$ServerState.Url)) { return $false }
+        $serverUri = [Uri]$ServerState.Url
+    } catch { return $false }
+    if (-not (Test-KoseiAllowedHostHeader -Request $Request -ServerUri $serverUri)) { return $false }
+    if (-not (Test-KoseiAllowedSecFetchSite -Request $Request)) { return $false }
+    $originInfo = Get-KoseiRequestHeaderInfo -Request $Request -Name 'Origin'
+    if ($originInfo.Present) {
+        if (-not (Test-KoseiSameOriginUri -Origin $originInfo.Value -ServerUri $serverUri)) { return $false }
+    }
+    return $true
+}
+
 function Test-KoseiLocalShutdownRequest {
     param([Parameter(Mandatory=$true)]$Request, [Parameter(Mandatory=$true)]$ServerState)
     # The server is intentionally loopback-only.  Keep the check explicit so a
@@ -83,6 +172,8 @@ function Test-KoseiLocalShutdownRequest {
     if ([string]::IsNullOrWhiteSpace($origin) -or $origin -eq 'null') { return $false }
     try {
         $serverUri = [Uri]$ServerState.Url
+        if (-not (Test-KoseiAllowedHostHeader -Request $Request -ServerUri $serverUri)) { return $false }
+        if (-not (Test-KoseiAllowedSecFetchSite -Request $Request)) { return $false }
         $originUri = [Uri]$origin
         if ($originUri.Scheme -ne $serverUri.Scheme -or $originUri.Host -ne $serverUri.Host -or
             $originUri.Port -ne $serverUri.Port -or $originUri.UserInfo -or
@@ -91,30 +182,94 @@ function Test-KoseiLocalShutdownRequest {
     } catch { return $false }
 }
 
+function New-KoseiBodyTooLargeException {
+    param([int64]$MaxBytes)
+    $ex = [System.InvalidOperationException]::new(("リクエストが大きすぎます（上限 {0} bytes）。" -f $MaxBytes))
+    $ex.Data['KoseiHttpStatusCode'] = 413
+    return $ex
+}
+
+function Get-KoseiExceptionHttpStatusCode {
+    param($ErrorRecord, [int]$Default = 400)
+    $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } else { $ErrorRecord }
+    while ($null -ne $ex) {
+        try {
+            if ($null -ne $ex.Data -and $ex.Data.Contains('KoseiHttpStatusCode')) {
+                $code = [int]$ex.Data['KoseiHttpStatusCode']
+                if ($code -ge 400 -and $code -le 599) { return $code }
+            }
+        } catch {}
+        $ex = $ex.InnerException
+    }
+    return $Default
+}
+
+function Test-KoseiRequestHasBody {
+    param($Request)
+    if ($null -eq $Request) { return $false }
+    if ($Request.ContentLength64 -gt 0) { return $true }
+    if ($null -ne $Request.PSObject.Properties['HasEntityBody'] -and [bool]$Request.HasEntityBody) { return $true }
+    return $false
+}
+
 function Read-KoseiRequestBodyText {
-    param($Request, [int]$MaxBytes = 209715200)  # 200MB（base64込みのパケットPDFを許容）
-    if ($Request.ContentLength64 -gt $MaxBytes) { throw ("リクエストが大きすぎます（上限 {0} bytes）。" -f $MaxBytes) }
-    $reader = New-Object System.IO.StreamReader($Request.InputStream, [System.Text.Encoding]::UTF8)
-    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    param($Request, [int64]$MaxBytes = 209715200)  # 200MB（base64込みのパケットPDFを許容）
+    if ($Request.ContentLength64 -gt $MaxBytes) { throw (New-KoseiBodyTooLargeException -MaxBytes $MaxBytes) }
+    $stream = $Request.InputStream
+    if ($null -eq $stream) { return '' }
+    $memory = New-Object System.IO.MemoryStream
+    try {
+        $buffer = New-Object byte[] 65536
+        [int64]$total = 0
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $total += $read
+            if ($total -gt $MaxBytes) { throw (New-KoseiBodyTooLargeException -MaxBytes $MaxBytes) }
+            $memory.Write($buffer, 0, $read)
+        }
+        if ($total -eq 0) { return '' }
+        $memory.Position = 0
+        $reader = New-Object System.IO.StreamReader($memory, [System.Text.Encoding]::UTF8, $true)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally {
+        $memory.Dispose()
+    }
+}
+
+function Test-KoseiAllowedStaticRelativePath {
+    param([Parameter(Mandatory=$true)][string]$RelativePath)
+    $rel = $RelativePath.Replace('\', '/').TrimStart('/')
+    if ([string]::IsNullOrWhiteSpace($rel)) { return $false }
+    if ($rel -ieq 'index.html' -or $rel -ieq 'VERSION') { return $true }
+    if ($rel -match '^js/[A-Za-z0-9_.-]+\.(?:mjs|js)$') { return $true }
+    if ($rel -match '^pdfjs/build/[A-Za-z0-9_.-]+\.(?:mjs|js)$') { return $true }
+    if ($rel -match '^pdfjs/cmaps/[A-Za-z0-9_.-]+\.bcmap$') { return $true }
+    if ($rel -match '^pdfjs/wasm/[A-Za-z0-9_.-]+\.(?:wasm|js)$') { return $true }
+    if ($rel -match '^pdflib/[A-Za-z0-9_.-]+\.(?:mjs|js)$') { return $true }
+    # 開発用ベンチマーク（Run-Benchmark.ps1 / Try-FullReview.ps1）が読む PDF 素材のみ許可（配布物には含まれない）
+    if ($rel -match '^docs/benchmarks/(?:fixtures|real)/[A-Za-z0-9_.-]+\.pdf$') { return $true }
+    return $false
 }
 
 function Resolve-KoseiStaticPath {
     param([Parameter(Mandatory=$true)][string]$UrlPath)
     $root = Get-KoseiRoot
-    $decoded = $UrlPath
-    try { $decoded = [System.Uri]::UnescapeDataString($UrlPath.Split('?')[0]) } catch { return $null }
+    $rawPath = $UrlPath.Split('?')[0]
+    $decoded = $rawPath
+    try { $decoded = [System.Uri]::UnescapeDataString($rawPath) } catch { return $null }
+    if ($decoded -match '[\x00-\x1f]') { return $null }
     if ([string]::IsNullOrWhiteSpace($decoded) -or $decoded -eq '/') { $decoded = '/index.html' }
     $relative = $decoded.TrimStart('/', '\')
     if ([string]::IsNullOrWhiteSpace($relative)) { $relative = 'index.html' }
-    # src/ config/ tools/ は配信しない
-    $firstSeg = ($relative -split '[\\/]')[0].ToLowerInvariant()
-    if (@('src','config','tools') -contains $firstSeg) { return $null }
+    $segments = @($relative -split '[\\/]')
+    if ($segments -contains '..' -or $segments -contains '.') { return $null }
     $candidate = $null
     try { $candidate = [System.IO.Path]::GetFullPath((Join-Path $root $relative)) } catch { return $null }
     $rootFull = [System.IO.Path]::GetFullPath($root)
     if (-not $rootFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $rootFull += [System.IO.Path]::DirectorySeparatorChar }
-    if ($candidate.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) { return $candidate }
-    return $null
+    if (-not $candidate.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $canonicalRel = $candidate.Substring($rootFull.Length).Replace('\', '/')
+    if (-not (Test-KoseiAllowedStaticRelativePath -RelativePath $canonicalRel)) { return $null }
+    return $candidate
 }
 
 # ---------------------------------------------------------------------
@@ -397,6 +552,56 @@ function Acknowledge-KoseiCancelledShutdownCheckpoint {
 
 . (Join-Path $PSScriptRoot 'DropApi.ps1')
 
+if ($null -eq $script:KoseiServerBackgroundHandles) { $script:KoseiServerBackgroundHandles = New-Object System.Collections.ArrayList }
+
+function Clear-KoseiServerBackgroundHandles {
+    param([switch]$ForceStop)
+    foreach ($entry in @($script:KoseiServerBackgroundHandles.ToArray())) {
+        if ($entry.Disposed) {
+            $null = $script:KoseiServerBackgroundHandles.Remove($entry)
+            continue
+        }
+        if ($entry.Async -and $entry.Async.IsCompleted) {
+            try { $null = $entry.PowerShell.EndInvoke($entry.Async) } catch {
+                try { Write-KoseiLog ('バックグラウンド処理終了時エラー: ' + $_.Exception.Message) 'WARN' } catch {}
+            }
+            try { $entry.PowerShell.Dispose() } catch {}
+            $entry.Disposed = $true
+            $null = $script:KoseiServerBackgroundHandles.Remove($entry)
+        } elseif ($ForceStop) {
+            try { $entry.PowerShell.Stop() } catch {}
+            try { $entry.PowerShell.Dispose() } catch {}
+            $entry.Disposed = $true
+            $null = $script:KoseiServerBackgroundHandles.Remove($entry)
+        }
+    }
+}
+
+function Start-KoseiOpenCopilotAsync {
+    param([Parameter(Mandatory=$true)]$Settings)
+    Clear-KoseiServerBackgroundHandles
+    $running = @($script:KoseiServerBackgroundHandles.ToArray() | Where-Object { $_.Kind -eq 'open-copilot' -and -not $_.Disposed -and $_.Async -and -not $_.Async.IsCompleted })
+    if ($running.Count -gt 0) { return }
+    $root = Get-KoseiRoot
+    $ps = [powershell]::Create()
+    $null = $ps.AddScript({
+        param([string]$Root)
+        $ErrorActionPreference = 'Stop'
+        try {
+            . (Join-Path (Join-Path $Root 'src') 'Paths.ps1')
+            Set-KoseiRoot -Root $Root
+            . (Join-Path (Join-Path $Root 'src') 'Settings.ps1')
+            . (Join-Path (Join-Path $Root 'src') 'CopilotClient.ps1')
+            $s = Get-KoseiSettings
+            $null = Show-KoseiCopilotEdgeWindow -Settings $s
+        } catch {
+            try { Write-KoseiLog ('Copilot画面の表示に失敗しました: ' + $_.Exception.Message) 'WARN' } catch {}
+        }
+    }).AddArgument($root)
+    $async = $ps.BeginInvoke()
+    $null = $script:KoseiServerBackgroundHandles.Add([pscustomobject]@{ Kind = 'open-copilot'; PowerShell = $ps; Async = $async; Disposed = $false })
+}
+
 function Invoke-KoseiRoute {
     param($Context, $Settings, $ServerState)
     $request = $Context.Request
@@ -404,11 +609,26 @@ function Invoke-KoseiRoute {
     $method = $request.HttpMethod.ToUpperInvariant()
     $path = $request.Url.AbsolutePath
 
-    if ($path.StartsWith('/api/drop/')) { Invoke-KoseiDropRoute $request $response $Settings $ServerState; return }
+    if ($path.StartsWith('/api/drop/')) {
+        $dropHostOk = $false
+        try {
+            $dropServerUri = [Uri]$ServerState.Url
+            $dropHostOk = ($null -ne $request.RemoteEndPoint -and [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address) -and
+                (Test-KoseiAllowedHostHeader -Request $request -ServerUri $dropServerUri) -and
+                (Test-KoseiAllowedSecFetchSite -Request $request))
+        } catch { $dropHostOk = $false }
+        if (-not $dropHostOk) {
+            Send-KoseiJson -Response $response -StatusCode 403 -Object @{ error = 'Origin rejected' }
+            return
+        }
+        Invoke-KoseiDropRoute $request $response $Settings $ServerState
+        return
+    }
 
     # --- ライフサイクル（旧サーバー互換） ---
-    if ($path -eq '/__health') { Send-KoseiJson -Response $response -StatusCode 200 -Object @{ ok = $true; version = (Get-KoseiAppVersion) }; return }
+    if ($path -eq '/__health') { Send-KoseiJson -Response $response -StatusCode 200 -Object @{ ok = $true; app = 'pdf-kosei-assist'; version = (Get-KoseiAppVersion) }; return }
     if ($path -eq '/__heartbeat') {
+        if (-not (Test-KoseiLocalMutationRequest -Request $request -ServerState $ServerState)) { Send-KoseiJson -Response $response -StatusCode 403 -Object @{ ok = $false; error = 'この端末の正規オリジンからの要求だけを受け付けます。' }; return }
         $ServerState.HasBrowserHeartbeat = $true
         $ServerState.LastHeartbeat = Get-Date
         $ServerState.CloseAt = $null
@@ -418,10 +638,11 @@ function Invoke-KoseiRoute {
         Send-KoseiBytes -Response $response -StatusCode 204 -ContentType 'text/plain' -Body $null
         return
     }
+    # 猶予はハートビート間隔(6秒)より長くする。2秒だと、タブを2つ開いていて片方を閉じただけで
+    # 残ったタブのハートビートが届く前に停止してしまう（生きているタブごとアプリが落ちる）。
+    # ハートビートを1回受ければ CloseAt は解除されるので、本当に全部閉じたときだけ止まる。
     if ($path -eq '/__page-closed') {
-        # 猶予はハートビート間隔(6秒)より長くする。2秒だと、タブを2つ開いていて片方を閉じただけで
-        # 残ったタブのハートビートが届く前に停止してしまう（生きているタブごとアプリが落ちる）。
-        # ハートビートを1回受ければ CloseAt は解除されるので、本当に全部閉じたときだけ止まる。
+        if (-not (Test-KoseiLocalMutationRequest -Request $request -ServerState $ServerState)) { Send-KoseiJson -Response $response -StatusCode 403 -Object @{ ok = $false; error = 'この端末の正規オリジンからの要求だけを受け付けます。' }; return }
         $ServerState.CloseRequested = $true
         $ServerState.CloseAt = (Get-Date).AddSeconds(10)
         # A running review owns the process until it reaches a terminal state.
@@ -447,9 +668,16 @@ function Invoke-KoseiRoute {
             return
         }
         $shutdownBody = $null
-        if ($request.ContentLength64 -gt 0) {
-            try { $shutdownBody = (Read-KoseiRequestBodyText -Request $request -MaxBytes 65536) | ConvertFrom-Json }
-            catch { Send-KoseiJson -Response $response -StatusCode 400 -Object @{ ok = $false; error = '終了要求のJSONが不正です。' }; return }
+        if (Test-KoseiRequestHasBody -Request $request) {
+            try {
+                $shutdownText = Read-KoseiRequestBodyText -Request $request -MaxBytes 65536
+                if (-not [string]::IsNullOrWhiteSpace($shutdownText)) { $shutdownBody = $shutdownText | ConvertFrom-Json }
+            } catch {
+                $status = Get-KoseiExceptionHttpStatusCode -ErrorRecord $_ -Default 400
+                $msg = if ($status -eq 413) { $_.Exception.Message } else { '終了要求のJSONが不正です。' }
+                Send-KoseiJson -Response $response -StatusCode $status -Object @{ ok = $false; error = $msg }
+                return
+            }
         }
         # Never abandon a server-owned review or a retained recovery result.
         # The UI cancels first when the user explicitly confirms; this second
@@ -508,6 +736,12 @@ function Invoke-KoseiRoute {
 
     # --- API ---
     try {
+        if ($method -ne 'GET' -and $method -ne 'HEAD') {
+            if (-not (Test-KoseiLocalMutationRequest -Request $request -ServerState $ServerState)) {
+                Send-KoseiJson -Response $response -StatusCode 403 -Object @{ ok = $false; error = 'この端末の正規オリジンからの要求だけを受け付けます。' }
+                return
+            }
+        }
         if ($method -eq 'GET' -and $path -eq '/api/ready-state') {
             $warmup = Read-KoseiWarmupStatus
             # settings.json が壊れていると既定値で動き続けてしまう。画面に出せるよう同梱する。
@@ -521,8 +755,8 @@ function Invoke-KoseiRoute {
             return
         }
         if ($method -eq 'POST' -and $path -eq '/api/open-copilot') {
-            $null=Show-KoseiCopilotEdgeWindow -Settings $Settings
-            Send-KoseiJson -Response $response -StatusCode 200 -Object @{ ok = $true }
+            Start-KoseiOpenCopilotAsync -Settings $Settings
+            Send-KoseiJson -Response $response -StatusCode 200 -Object @{ ok = $true; async = $true }
             return
         }
         if ($method -eq 'POST' -and $path -eq '/api/show-copilot') {
@@ -537,24 +771,15 @@ function Invoke-KoseiRoute {
                 Send-KoseiJson -Response $response -StatusCode 409 -Object @{ error = '別の校正ジョブが実行中です。' }
                 return
             }
-            # 起動直後のウォームアップが進行中なら、ジョブを投入する前に最大120秒待つ。
-            # signin_required/error は全パケットを無駄に失敗させず、ここで原因を返す。
-            $warmupDeadline = (Get-Date).AddSeconds(120)
+            # signin_required/error は即時に返す。preparing の完了待ちは単一スレッドの
+            # HTTPハンドラを止めないよう、ジョブのバックグラウンドRunspace側で行う。
             $warmup = Read-KoseiWarmupStatus
-            while ([string]$warmup.state -eq 'preparing' -and (Get-Date) -lt $warmupDeadline) {
-                Start-Sleep -Milliseconds 500
-                $warmup = Read-KoseiWarmupStatus
-            }
             if ([string]$warmup.state -eq 'signin_required') {
                 Send-KoseiJson -Response $response -StatusCode 428 -Object @{ error = 'Copilotへのサインインが必要です。[Copilot画面を表示]からサインインして、再実行してください。'; code = 'copilot_signin_required' }
                 return
             }
             if ([string]$warmup.state -eq 'error') {
                 Send-KoseiJson -Response $response -StatusCode 503 -Object @{ error = 'Copilot画面が準備できませんでした。[Copilot画面を表示]で状態を確認して、再実行してください。'; code = 'copilot_not_ready' }
-                return
-            }
-            if ([string]$warmup.state -eq 'preparing') {
-                Send-KoseiJson -Response $response -StatusCode 503 -Object @{ error = 'Copilot画面の準備が120秒以内に完了しませんでした。[Copilot画面を表示]で状態を確認してください。'; code = 'copilot_warmup_timeout' }
                 return
             }
             $bodyText = Read-KoseiRequestBodyText -Request $request
@@ -634,7 +859,10 @@ function Invoke-KoseiRoute {
         }
         if ($method -eq 'POST' -and $path -eq '/api/review/recoverable/ack') {
             $ackBody = $null
-            if ($request.ContentLength64 -gt 0) { $ackBody = (Read-KoseiRequestBodyText -Request $request -MaxBytes 65536) | ConvertFrom-Json }
+            if (Test-KoseiRequestHasBody -Request $request) {
+                $ackText = Read-KoseiRequestBodyText -Request $request -MaxBytes 65536
+                if (-not [string]::IsNullOrWhiteSpace($ackText)) { $ackBody = $ackText | ConvertFrom-Json }
+            }
             $ackRecoverable = if (-not ($ackBody -and $ackBody.PSObject.Properties.Name -contains 'job_id')) { Get-KoseiRecoverableJobState } else { $null }
             $ackJobId = if ($ackBody -and $ackBody.PSObject.Properties.Name -contains 'job_id') { [string]$ackBody.job_id } elseif ($ackRecoverable) { [string]$ackRecoverable.id } else { '' }
             $ackChainId = if ($ackBody -and $ackBody.PSObject.Properties.Name -contains 'chain_id') { [string]$ackBody.chain_id } else { '' }
@@ -648,7 +876,10 @@ function Invoke-KoseiRoute {
         }
         if ($method -eq 'POST' -and $path -match '^/api/review/jobs/([0-9a-f]{32})/ack$') {
             $ackBody = $null
-            if ($request.ContentLength64 -gt 0) { $ackBody = (Read-KoseiRequestBodyText -Request $request -MaxBytes 65536) | ConvertFrom-Json }
+            if (Test-KoseiRequestHasBody -Request $request) {
+                $ackText = Read-KoseiRequestBodyText -Request $request -MaxBytes 65536
+                if (-not [string]::IsNullOrWhiteSpace($ackText)) { $ackBody = $ackText | ConvertFrom-Json }
+            }
             $ackJobId = [string]$Matches[1]
             $ackChainId = if ($ackBody -and $ackBody.PSObject.Properties.Name -contains 'chain_id') { [string]$ackBody.chain_id } else { '' }
             $discardCancelledOnly = [bool]($ackBody -and $ackBody.PSObject.Properties.Name -contains 'discard_cancelled_only' -and $ackBody.discard_cancelled_only -eq $true)
@@ -695,7 +926,8 @@ function Invoke-KoseiRoute {
             }
             Send-KoseiJson -Response $response -StatusCode 200 -Object @{ ok = $true; purged = $true; job_id = $jobId }
             return
-        }        if ($method -eq 'POST' -and $path -eq '/api/review/cancel') {
+        }
+        if ($method -eq 'POST' -and $path -eq '/api/review/cancel') {
             $active = Get-KoseiActiveJobState
             if ($null -eq $active) { Send-KoseiJson -Response $response -StatusCode 404 -Object @{ error = '実行中のジョブがありません。' }; return }
             $null = Stop-KoseiJob -JobId ([string]$active.id)
@@ -711,8 +943,9 @@ function Invoke-KoseiRoute {
             return
         }
     } catch {
+        $errorStatus = Get-KoseiExceptionHttpStatusCode -ErrorRecord $_ -Default 400
         Write-KoseiLog ("APIエラー " + $method + ' ' + $path + ': ' + $_.Exception.Message) 'ERROR'
-        Send-KoseiJson -Response $response -StatusCode 400 -Object @{ error = $_.Exception.Message }
+        Send-KoseiJson -Response $response -StatusCode $errorStatus -Object @{ error = $_.Exception.Message }
         return
     }
 
@@ -734,7 +967,14 @@ function Invoke-KoseiRoute {
 # サーバー本体
 # ---------------------------------------------------------------------
 function Start-KoseiServer {
-    param([Parameter(Mandatory=$true)]$Settings, [switch]$NoAutoShutdown)
+    param(
+        [Parameter(Mandatory=$true)]$Settings,
+        [switch]$NoAutoShutdown,
+        [object[]]$BackgroundHandles = @()
+    )
+    foreach ($bgHandle in @($BackgroundHandles)) {
+        if ($null -ne $bgHandle) { $null = $script:KoseiServerBackgroundHandles.Add($bgHandle) }
+    }
     $listener = $null
     $boundUrl = ''
     foreach ($port in @($Settings.server_ports)) {
@@ -782,6 +1022,8 @@ function Start-KoseiServer {
             $task = $listener.GetContextAsync()
             while (-not $task.Wait(200)) {
                 if ($serverState.ShouldStop) { break }
+                Clear-KoseiServerBackgroundHandles
+                if (Get-Command Update-KoseiJobHandles -ErrorAction SilentlyContinue) { Update-KoseiJobHandles }
                 if (Get-Command Try-KoseiResumeInterruptedJob -ErrorAction SilentlyContinue) { $null = Try-KoseiResumeInterruptedJob -Settings $Settings }
                 if (Get-Command Invoke-KoseiRetainedRecoverySweep -ErrorAction SilentlyContinue) { $null = Invoke-KoseiRetainedRecoverySweep -Settings $Settings }
                 if (-not $NoAutoShutdown) {
@@ -839,6 +1081,7 @@ function Start-KoseiServer {
             }
         }
     } finally {
+        try { Clear-KoseiServerBackgroundHandles -ForceStop } catch {}
         try { $listener.Stop(); $listener.Close() } catch {}
         try { Remove-Item -LiteralPath $urlFile -Force -ErrorAction SilentlyContinue } catch {}
         try { Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue } catch {}

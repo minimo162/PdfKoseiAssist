@@ -809,9 +809,15 @@ try {
     $lifecycleServerState = @{
         HasBrowserHeartbeat=$false; LastHeartbeat=(Get-Date); CloseAt=$null; CloseRequested=$false
         DeferredClose=$false; DeferredCloseAt=$null; ShouldStop=$false; StartedAt=(Get-Date)
+        Url='http://127.0.0.1:8098/'
     }
     $pageClosedContext = [pscustomobject]@{
-        Request=[pscustomobject]@{ HttpMethod='POST'; Url=[uri]'http://127.0.0.1/__page-closed' }
+        Request=[pscustomobject]@{
+            HttpMethod='POST'
+            Url=[uri]'http://127.0.0.1:8098/__page-closed'
+            RemoteEndPoint=[Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 12345)
+            Headers=@{ Host='127.0.0.1:8098'; Origin='http://127.0.0.1:8098'; 'Sec-Fetch-Site'='same-origin' }
+        }
         Response=[pscustomobject]@{}
     }
     Invoke-KoseiRoute -Context $pageClosedContext -Settings @{} -ServerState $lifecycleServerState
@@ -827,7 +833,12 @@ try {
     # A later heartbeat is the explicit signal that another tab remains alive;
     # it clears the deferred close request before the finite lease is used.
     $heartbeatContext = [pscustomobject]@{
-        Request=[pscustomobject]@{ HttpMethod='GET'; Url=[uri]'http://127.0.0.1/__heartbeat' }
+        Request=[pscustomobject]@{
+            HttpMethod='GET'
+            Url=[uri]'http://127.0.0.1:8098/__heartbeat'
+            RemoteEndPoint=[Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 12345)
+            Headers=@{ Host='127.0.0.1:8098'; 'Sec-Fetch-Site'='same-origin' }
+        }
         Response=[pscustomobject]@{}
     }
     Invoke-KoseiRoute -Context $heartbeatContext -Settings @{} -ServerState $lifecycleServerState
