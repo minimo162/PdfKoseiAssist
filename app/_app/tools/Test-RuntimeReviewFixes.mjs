@@ -27,7 +27,9 @@ const psArray = name => {
 };
 const selectors = psArray('KoseiAssistantMessageSelectors');
 const bodySelectors = psArray('KoseiAssistantBodySelectors');
-if (!readerMatch || !preludeMatch || !selectors || !bodySelectors) {
+const userScopeMatch = client.match(/\$script:KoseiUserMessageScope = '((?:[^']|'')*)'/);
+const userScope = userScopeMatch ? userScopeMatch[1].replace(/''/g, "'") : null;
+if (!readerMatch || !preludeMatch || !selectors || !bodySelectors || !userScope) {
   console.error('Get-KoseiLatestResponseText の埋め込みJS／共通部品／セレクタ定義が見つかりません');
   process.exit(1);
 }
@@ -35,7 +37,8 @@ const prelude = preludeMatch[1];
 const readerJs = readerMatch[1]
   .replace('/*__KOSEI_DOM__*/', prelude)
   .replace('__ASSISTANT_SELECTORS__', JSON.stringify(selectors))
-  .replace('__ASSISTANT_BODY_SELECTORS__', JSON.stringify(bodySelectors));
+  .replace('__ASSISTANT_BODY_SELECTORS__', JSON.stringify(bodySelectors))
+  .replace('__USER_MESSAGE_SCOPE__', JSON.stringify(userScope));
 
 function fakeNode({ innerText = '', textContent = '', selectorIndex = 0, id = '', bodies = null, bodySelector = '' }) {
   const contained = new Set();
@@ -139,10 +142,15 @@ try {
     '[role="article"][data-author="assistant"], [role="article"][aria-label*="Copilot" i]',
     '[data-message-author-role="assistant"]'
   ]);
-  for (const sel of ['.fai-CopilotMessage', '[data-testid="copilot-message-div"]', '[data-testid="copilot-message-reply-div"]', '.fai-CopilotMessage__content', '[data-testid="chatOutput"]']) {
+  for (const sel of ['.fai-CopilotMessage', '[data-testid="copilot-message-div"]', '[data-testid="copilot-message-reply-div"]', '.fai-CopilotMessage__content']) {
     assert.ok(selectors.includes(sel), sel);
   }
-  assert.deepEqual(bodySelectors, ['[data-testid="markdown-reply"]', '.fai-CopilotMessage__content', '[data-testid="chatOutput"]']);
+  // [data-testid="chatOutput"] はユーザー発話の要素（実測 2026-12）。回答セレクタに入れない。
+  assert.ok(!selectors.includes('[data-testid="chatOutput"]'), 'chatOutput must not be an assistant selector');
+  assert.ok(!bodySelectors.includes('[data-testid="chatOutput"]'), 'chatOutput must not be an assistant body selector');
+  assert.deepEqual(bodySelectors, ['[data-testid="markdown-reply"]', '.fai-CopilotMessage__content']);
+  assert.match(userScope, /chatQuestion/);
+  assert.match(userScope, /\.fai-UserMessage/);
   ok('回答セレクタ: 既存の5つを先頭に残し、新しいM365要素をフォールバックに足す');
 } catch (error) {
   fail('回答セレクタ: 既存の5つを先頭に残し、新しいM365要素をフォールバックに足す', error.stack);

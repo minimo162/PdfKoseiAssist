@@ -179,6 +179,31 @@ foreach ($case in @('websocket','evaluate','missing-target','transient')) {
     Assert-KoseiPromptSendAllowed -WsUrl 'ws://test/worker-2' -Settings $settings
     Assert-Case $true 'trusted sign-in return permits prompt'
 }
+# --- 準備ゲート: SSO のサインインページ通過（一瞬の signin_required）では止めず、続いたときだけ確定する ---
+& {
+    . (Join-Path $src 'CopilotClient.ps1')
+    . (Join-Path $src 'Settings.ps1')
+    $settings = Get-KoseiDefaultSettings
+    function Write-KoseiLog {}
+    function Start-Sleep {}
+    function Reset-KoseiEdgeWindowStateForDetection {}
+    function Invoke-KoseiFreshChat {}
+    $script:polls = 0
+    function Get-KoseiCopilotScreenState {
+        $script:polls++
+        if ($script:polls -le 3) { return [pscustomobject]@{ ready=$false; signin_required=$true; url='https://login.live.com/oauth20_authorize.srf'; surface='unknown'; editorExists=$false } }
+        return [pscustomobject]@{ ready=$true; signin_required=$false; surface='chat'; editorExists=$true }
+    }
+    $gate = Wait-KoseiCopilotScreenReady -WsUrl 'ws://t/w' -Settings $settings -TimeoutSeconds 10
+    Assert-Case ($gate.ok -and -not $gate.signin_required -and $script:polls -eq 4) "transient sign-in redirect (SSO) does not stop the gate ($($script:polls))"
+    $script:KoseiSigninConfirmSeconds = 1
+    $script:polls = 0
+    function Get-KoseiCopilotScreenState { $script:polls++; [pscustomobject]@{ ready=$false; signin_required=$true; url='https://copilot.com/ja-jp/'; surface='home'; editorExists=$false } }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $gate = Wait-KoseiCopilotScreenReady -WsUrl 'ws://t/w' -Settings $settings -TimeoutSeconds 10
+    Assert-Case (-not $gate.ok -and $gate.signin_required -and $sw.Elapsed.TotalSeconds -ge 1 -and $sw.Elapsed.TotalSeconds -lt 9) ("persistent sign-in is confirmed after the confirm window (" + [Math]::Round($sw.Elapsed.TotalSeconds, 1) + "s)")
+}
+
 # --- 2026-12 画面仕様対応: ページ内JSの組み立て（共通部品・信頼オリジン）に置き換え漏れが無い ---
 & {
     . (Join-Path $src 'CopilotClient.ps1')

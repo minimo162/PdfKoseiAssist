@@ -40,11 +40,13 @@ const psArray = name => {
   return a ? [...a[1].matchAll(/^\s*'((?:[^']|'')*)',?\s*$/gm)].map(x => x[1].replace(/''/g, "'")) : null;
 };
 const SELECTORS = psArray("KoseiAssistantMessageSelectors"), BODY_SELECTORS = psArray("KoseiAssistantBodySelectors");
-if (!prelude || !SELECTORS || !BODY_SELECTORS) { console.error("共通部品／セレクタ定義が見つかりません"); process.exit(1); }
+const USER_SCOPE = ((ps.match(/\$script:KoseiUserMessageScope = '((?:[^']|'')*)'/) || [])[1] || "").replace(/''/g, "'");
+if (!prelude || !SELECTORS || !BODY_SELECTORS || !USER_SCOPE) { console.error("共通部品／セレクタ定義が見つかりません"); process.exit(1); }
 const EXTRACT_JS = m[1]
   .replace("/*__KOSEI_DOM__*/", prelude)
   .replace("__ASSISTANT_SELECTORS__", JSON.stringify(SELECTORS))
-  .replace("__ASSISTANT_BODY_SELECTORS__", JSON.stringify(BODY_SELECTORS));
+  .replace("__ASSISTANT_BODY_SELECTORS__", JSON.stringify(BODY_SELECTORS))
+  .replace("__USER_MESSAGE_SCOPE__", JSON.stringify(USER_SCOPE));
 
 const QUOTE = "(Note) *2 Depreciation includes amortization of intangible assets";
 

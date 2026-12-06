@@ -7,6 +7,9 @@
         # リダイレクトされ得るが、この2つは同じ信頼グループとして扱う（CopilotClient.ps1 の
         # $script:KoseiCopilotTrustedOriginGroups）。既存の settings.json との互換のため既定値は据え置く。
         copilot_url          = 'https://m365.cloud.microsoft/chat/'
+        # 個人用 Copilot を使うときは 'https://copilot.microsoft.com/'（copilot.com へリダイレクトされる）を指定する。
+        # 職場（m365/copilot.cloud.microsoft）と個人（copilot.microsoft.com/copilot.com）は別の信頼グループで、
+        # 設定した側のグループ内だけを信頼する（グループをまたぐ遷移では添付・送信しない）。
         # 追加で信頼する Copilot のオリジン（https のみ。例 'https://copilot.cloud.microsoft'）。通常は空でよい。
         # パス・クエリ・ワイルドカードを含む値は無視する。
         trusted_copilot_origins = @()
@@ -74,13 +77,15 @@
             # data-overflow-item + aria-label で表す。旧 .fai-* セレクタも後段で維持する。
             # 日本語 aria-label は完全一致を先頭に残し、部分一致（*="添付"）をフォールバックに置く。
             attachment_list_any = @('[focusgroup^="toolbar"][aria-label="添付ファイル"]', '[focusgroup^="toolbar"][aria-label*="添付"]', '[focusgroup^="toolbar"][aria-label*="attach" i]', 'div[role="toolbar"][aria-label="添付ファイル"]', '[role="toolbar"][aria-label*="添付"]', '[role="toolbar"][aria-label*="attach" i]', '.fai-AttachmentList')
-            attachment_item_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment', '.fai-Attachment', '[class*="Attachment"][data-overflow-item]')
+            attachment_item_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment', '.fai-Attachment', '.fx-Attachment', '[class*="Attachment"][data-overflow-item]')
             attachment_name_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment__content > span:first-child', '.fai-Attachment__content span')
             upload_done_pattern = '完了しました|upload(ed)?\s*(complete|finished)'
             upload_fail_pattern = '失敗|エラー|failed|error'
             model_switcher      = '#gptModeSwitcher'
             # 先頭3つが実機で動いている既存のもの。後ろはフォールバック（コンポーザー親の contenteditable、textarea 型 UI）。
-            chat_input_any      = @('#m365-chat-editor-target-element', '[data-lexical-editor="true"][contenteditable]', '[role="textbox"][contenteditable]', '#m365-chat-input-shared-container [contenteditable="true"]', '#m365-chat-input-shared-container textarea', 'textarea[aria-label*="Copilot" i]', 'textarea[aria-label*="メッセージ"]', 'textarea[aria-label*="message" i]')
+            # ⚠️ 未サインインのランディング（copilot.com/ja-jp/ 等）に一瞬出る textarea#unauth-prompt-input
+            #    （aria-label「Copilot に質問する」）は入力欄ではない。セレクタでも除き、ページ内JS（kFindInput）でも除く。
+            chat_input_any      = @('#m365-chat-editor-target-element', '[data-lexical-editor="true"][contenteditable]', '[role="textbox"][contenteditable]', '#m365-chat-input-shared-container [contenteditable="true"]', '#m365-chat-input-shared-container textarea', 'textarea[aria-label*="Copilot" i]:not(#unauth-prompt-input)', 'textarea[aria-label*="メッセージ"]:not(#unauth-prompt-input)', 'textarea[aria-label*="message" i]:not(#unauth-prompt-input)')
         }
     }
 }

@@ -188,9 +188,53 @@ try {
     Assert-True 'origin: explicit :443 is the standard port' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $m365 -ActualOrigin 'https://copilot.cloud.microsoft:443')
     foreach ($bad in @('http://copilot.cloud.microsoft', 'https://copilot.cloud.microsoft:444', 'https://evil.copilot.cloud.microsoft',
         'https://copilot.cloud.microsoft.example.invalid', 'https://copilotXcloud.microsoft', 'https://login.microsoftonline.com',
-        'https://user@copilot.cloud.microsoft', 'https://copilot.microsoft.com', 'https://example.invalid', '', 'null')) {
+        'https://user@copilot.cloud.microsoft', 'https://copilot.microsoft.com', 'https://copilot.com', 'https://www.copilot.com', 'https://example.invalid', '', 'null')) {
         Assert-True "origin: rejects $bad" (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $m365 -ActualOrigin $bad))
     }
+    # 職場設定（copilot.cloud.microsoft 側から設定した場合も）は個人用 Copilot を拒否する（グループをまたがない）。
+    foreach ($bad in @('https://copilot.microsoft.com', 'https://copilot.com')) {
+        Assert-True "origin: configured copilot.cloud.microsoft rejects personal $bad" (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $copilotUrl -ActualOrigin $bad))
+    }
+
+    # --- 個人用 Copilot の信頼グループ（copilot.microsoft.com ⇔ copilot.com。職場グループとは独立） ---
+    $personal = 'https://copilot.microsoft.com/'
+    Assert-True 'personal: configured copilot.microsoft.com accepts itself' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $personal -ActualOrigin 'https://copilot.microsoft.com')
+    Assert-True 'personal: configured copilot.microsoft.com accepts the 301 target copilot.com' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $personal -ActualOrigin 'https://copilot.com')
+    Assert-True 'personal: final landing URL with query (es=UnauthClick) is compared by origin only' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $personal -ActualOrigin 'https://copilot.com/chat?fromcode=abc&refOrigin=Other&es=UnauthClick')
+    Assert-True 'personal: configured copilot.com accepts copilot.microsoft.com (pair is symmetric)' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://copilot.com/chat/' -ActualOrigin 'https://copilot.microsoft.com')
+    foreach ($bad in @('https://m365.cloud.microsoft', 'https://copilot.cloud.microsoft', 'http://copilot.com', 'https://copilot.com:444',
+        'https://evil.copilot.com', 'https://www.copilot.com', 'https://copilot.com.example.invalid', 'https://copilotXcom', 'https://login.live.com',
+        'https://login.microsoftonline.com', 'https://user@copilot.com', 'https://copilot.microsoft.com.example.invalid', '', 'null')) {
+        Assert-True "personal: rejects $bad" (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $personal -ActualOrigin $bad))
+    }
+    $personalSettings = [pscustomobject]@{ cdp_port = 9444; copilot_url = $personal; browser_display_mode = 'foreground' }
+    $personalJson = Get-KoseiTrustedCopilotOriginsJson -Settings $personalSettings
+    Assert-True "personal: page JS receives only the personal pair ($personalJson)" ($personalJson -eq '["https://copilot.microsoft.com","https://copilot.com"]')
+    Assert-True 'personal: discovery trusts copilot.com tabs but not work tabs' (
+        (Test-KoseiTrustedCopilotUrl -Url 'https://copilot.com/chat/conversation/abc?es=UnauthClick' -Settings $personalSettings) -and
+        -not (Test-KoseiTrustedCopilotUrl -Url 'https://copilot.cloud.microsoft/chat/' -Settings $personalSettings) -and
+        -not (Test-KoseiTrustedCopilotUrl -Url 'https://copilot.com/chat/' -Settings $settings))
+    Assert-True 'personal: fresh chat on copilot.com uses /chat/ on the current personal origin' ((Resolve-KoseiFreshChatUrl -Settings $personalSettings -CurrentOrigin 'https://copilot.com') -eq 'https://copilot.com/chat/')
+    Assert-True 'personal: fresh chat never moves across groups (work origin falls back to configured personal URL)' ((Resolve-KoseiFreshChatUrl -Settings $personalSettings -CurrentOrigin 'https://copilot.cloud.microsoft') -eq $personal)
+    Assert-True 'work: fresh chat never moves across groups (personal origin falls back to configured work URL)' ((Resolve-KoseiFreshChatUrl -Settings $settings -CurrentOrigin 'https://copilot.com') -eq $m365)
+    # trusted_copilot_origins で明示的に足した場合だけ追加で信頼する（既定ではまたがない）。
+    $withExplicit = [pscustomobject]@{ cdp_port = 9444; copilot_url = $m365; browser_display_mode = 'foreground'; trusted_copilot_origins = @('https://copilot.com') }
+    Assert-True 'work: explicit trusted_copilot_origins is the only way to add a personal origin' (
+        (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $m365 -ActualOrigin 'https://copilot.com' -AdditionalOrigins @(Get-KoseiConfiguredTrustedOrigins -Settings $withExplicit)) -and
+        -not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $m365 -ActualOrigin 'https://copilot.microsoft.com' -AdditionalOrigins @(Get-KoseiConfiguredTrustedOrigins -Settings $withExplicit)))
+    # 送信・添付の直前確認（ページの実オリジンで判定）も、またがる遷移を止める。
+    $originalReadEval = ${function:Invoke-KoseiCdpReadEval}
+    function Invoke-KoseiCdpReadEval { param($WebSocketUrl, $Expression, $TimeoutSeconds, $Label) return $script:fakeOrigin }
+    $script:fakeOrigin = 'https://copilot.com'
+    Assert-True 'send guard: personal settings accept copilot.com' ((Assert-KoseiTrustedCopilotOrigin -WsUrl 'ws://t' -Settings $personalSettings) -eq 'https://copilot.com')
+    $crossBlocked = $false
+    try { $null = Assert-KoseiTrustedCopilotOrigin -WsUrl 'ws://t' -Settings $settings } catch { $crossBlocked = $true }
+    Assert-True 'send guard: work settings refuse to send to personal copilot.com' $crossBlocked
+    $script:fakeOrigin = 'https://copilot.cloud.microsoft'
+    $crossBlocked = $false
+    try { $null = Assert-KoseiTrustedCopilotOrigin -WsUrl 'ws://t' -Settings $personalSettings } catch { $crossBlocked = $true }
+    Assert-True 'send guard: personal settings refuse to send to work copilot.cloud.microsoft' $crossBlocked
+    Set-Item -Path Function:\Invoke-KoseiCdpReadEval -Value $originalReadEval
     # 設定URLがペア外なら、従来どおり単一オリジンの完全一致だけ（ペアを勝手に足さない）。
     Assert-True 'origin: non-paired configured URL keeps exact single-origin matching' (
         (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://contoso.example/chat/' -ActualOrigin 'https://contoso.example') -and
