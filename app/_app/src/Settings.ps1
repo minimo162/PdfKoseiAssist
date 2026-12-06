@@ -3,7 +3,16 @@
         # 既定は 'masked-text'（本文だけを送り、金額・数値を ⟦#ABC⟧ に伏せる。PDFは添付しない）。
         # 実機検証・ベンチマークはこの構成で行っている（issue #181）。
         copilot_attach_mode  = 'masked-text'  # 'pdf' | 'text' | 'masked-text'
+        # M365 Copilot は copilot.cloud.microsoft へ移行中（MC1462915）。m365.cloud.microsoft/chat/ は新URLへ
+        # リダイレクトされ得るが、この2つは同じ信頼グループとして扱う（CopilotClient.ps1 の
+        # $script:KoseiCopilotTrustedOriginGroups）。既存の settings.json との互換のため既定値は据え置く。
         copilot_url          = 'https://m365.cloud.microsoft/chat/'
+        # 個人用 Copilot を使うときは 'https://copilot.microsoft.com/'（copilot.com へリダイレクトされる）を指定する。
+        # 職場（m365/copilot.cloud.microsoft）と個人（copilot.microsoft.com/copilot.com）は別の信頼グループで、
+        # 設定した側のグループ内だけを信頼する（グループをまたぐ遷移では添付・送信しない）。
+        # 追加で信頼する Copilot のオリジン（https のみ。例 'https://copilot.cloud.microsoft'）。通常は空でよい。
+        # パス・クエリ・ワイルドカードを含む値は無視する。
+        trusted_copilot_origins = @()
         cdp_port             = 9444
         request_timeout      = 600             # Copilot回答待機（秒/パケット）
         max_prompt_chars     = 60000
@@ -21,7 +30,8 @@
         # という取りこぼしが起きた。何が起きているか見えない不利益も大きい。
         # 邪魔なときだけ 'minimized' に戻す。
         browser_display_mode = 'foreground'  # 'minimized' | 'foreground'
-        poll_interval_ms     = 2000
+        # 回答待機中に画面を読む間隔（250〜5000ms に丸める）。以前は未使用で、待機は1秒固定だった。
+        poll_interval_ms     = 1000
         response_end_marker  = 'KOSEI_END'
         drop_open_report = $true
         drop_report_max_bytes = 1073741824L
@@ -65,13 +75,17 @@
             file_input_fallback = 'input[type="file"][accept*="pdf"]'
             # M365 の現行DOMは opaque class を使い、添付リストを focusgroup、各チップを
             # data-overflow-item + aria-label で表す。旧 .fai-* セレクタも後段で維持する。
-            attachment_list_any = @('[focusgroup^="toolbar"][aria-label="添付ファイル"]', '[focusgroup^="toolbar"][aria-label*="attach" i]', 'div[role="toolbar"][aria-label="添付ファイル"]', '[role="toolbar"][aria-label*="attach" i]', '.fai-AttachmentList')
-            attachment_item_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment', '.fai-Attachment', '[class*="Attachment"][data-overflow-item]')
+            # 日本語 aria-label は完全一致を先頭に残し、部分一致（*="添付"）をフォールバックに置く。
+            attachment_list_any = @('[focusgroup^="toolbar"][aria-label="添付ファイル"]', '[focusgroup^="toolbar"][aria-label*="添付"]', '[focusgroup^="toolbar"][aria-label*="attach" i]', 'div[role="toolbar"][aria-label="添付ファイル"]', '[role="toolbar"][aria-label*="添付"]', '[role="toolbar"][aria-label*="attach" i]', '.fai-AttachmentList')
+            attachment_item_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment', '.fai-Attachment', '.fx-Attachment', '[class*="Attachment"][data-overflow-item]')
             attachment_name_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment__content > span:first-child', '.fai-Attachment__content span')
             upload_done_pattern = '完了しました|upload(ed)?\s*(complete|finished)'
             upload_fail_pattern = '失敗|エラー|failed|error'
             model_switcher      = '#gptModeSwitcher'
-            chat_input_any      = @('#m365-chat-editor-target-element', '[data-lexical-editor="true"][contenteditable]', '[role="textbox"][contenteditable]')
+            # 先頭3つが実機で動いている既存のもの。後ろはフォールバック（コンポーザー親の contenteditable、textarea 型 UI）。
+            # ⚠️ 未サインインのランディング（copilot.com/ja-jp/ 等）に一瞬出る textarea#unauth-prompt-input
+            #    （aria-label「Copilot に質問する」）は入力欄ではない。セレクタでも除き、ページ内JS（kFindInput）でも除く。
+            chat_input_any      = @('#m365-chat-editor-target-element', '[data-lexical-editor="true"][contenteditable]', '[role="textbox"][contenteditable]', '#m365-chat-input-shared-container [contenteditable="true"]', '#m365-chat-input-shared-container textarea', 'textarea[aria-label*="Copilot" i]:not(#unauth-prompt-input)', 'textarea[aria-label*="メッセージ"]:not(#unauth-prompt-input)', 'textarea[aria-label*="message" i]:not(#unauth-prompt-input)')
         }
     }
 }
@@ -116,6 +130,9 @@ function Get-KoseiSettings {
     }
     # 以前の既定値がそのまま残っている settings.json は、現在の既定（空＝モデル選択なし）へ読み替える。
     if (@('GPT 5.6 Think deeper,Opus,Think Deeper', 'GPT 最新,Opus,Think Deeper') -contains [string]$defaults.copilot_model) { $defaults.copilot_model = (Get-KoseiDefaultSettings).copilot_model }
+    # 以前の settings.template.json には未使用の poll_interval_ms=2000 が入っていた。
+    # それを引き継いだ既存 settings.json で応答監視が 1秒→2秒へ変わらないよう、旧既定値 2000 は 1000 へ読み替える。
+    if ($loaded -and [int]$defaults.poll_interval_ms -eq 2000) { $defaults.poll_interval_ms = (Get-KoseiDefaultSettings).poll_interval_ms }
     if ($env:PDF_KOSEI_DROP_MODE -eq '1') { $defaults.browser_display_mode = 'offscreen' }
     return [pscustomobject]$defaults
 }

@@ -119,7 +119,9 @@ function New-KoseiDropStatusForm {
     # 画面の中央に出すと、サインイン用に開く Edge に重なる。右下の隅に置く。
     $area=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $form.StartPosition='Manual';$form.Location=New-Object Drawing.Point([Math]::Max([int]$area.Left,[int]($area.Right-$form.Width-16)),[Math]::Max([int]$area.Top,[int]($area.Bottom-$form.Height-16)))
-    $heading=New-Object Windows.Forms.Label;$heading.Text='英文PDFを校正しています';$heading.Font=New-Object Drawing.Font($form.Font.FontFamily,11,[Drawing.FontStyle]::Bold);$heading.SetBounds(16,12,428,24)
+    $headingText=if($Shared -and $Shared.StatusHeading){[string]$Shared.StatusHeading}else{'PDFを校正しています'}
+    $headingFont=New-Object Drawing.Font($form.Font.FontFamily,11,[Drawing.FontStyle]::Bold)
+    $heading=New-Object Windows.Forms.Label;$heading.Text=$headingText;$heading.Font=$headingFont;$heading.SetBounds(16,12,428,24)
     $target=New-Object Windows.Forms.Label;$target.Text='対象：確認しています';$target.AutoEllipsis=$true;$target.SetBounds(16,42,428,20)
     $current=New-Object Windows.Forms.Label;$current.Text='現在：準備中';$current.AutoEllipsis=$true;$current.SetBounds(16,64,428,20)
     $hint=New-Object Windows.Forms.Label;$hint.Text='この画面を閉じても校正は続きます。終わると結果が開きます。'+"`n"+'もう一度見るときは、画面右下のアイコンを右クリック →「進み具合を表示」。';$hint.ForeColor=[Drawing.SystemColors]::GrayText;$hint.SetBounds(16,92,428,44)
@@ -127,8 +129,9 @@ function New-KoseiDropStatusForm {
     $cancel=New-Object Windows.Forms.Button;$cancel.Text='校正を中止';$cancel.SetBounds(324,152,120,32)
     $close.Add_Click({$form.Hide()}.GetNewClosure())
     $form.Add_FormClosing({param($sender,$event) if(!$Shared.Finished){$event.Cancel=$true;$sender.Hide()}}.GetNewClosure())
+    $form.Add_Disposed({try{$headingFont.Dispose()}catch{}}.GetNewClosure())
     $form.Controls.AddRange(@($heading,$target,$current,$hint,$close,$cancel));$form.AcceptButton=$close
-    return @{Form=$form;Target=$target;Current=$current;Cancel=$cancel;Close=$close}
+    return @{Form=$form;Heading=$heading;Target=$target;Current=$current;Cancel=$cancel;Close=$close}
 }
 
 function ConvertTo-KoseiTrayText {
@@ -148,15 +151,19 @@ function New-KoseiTrayContext {
     $show=$menu.Items.Add('Copilot画面を表示')
     $cancel=$menu.Items.Add('中止')
     # GetNewClosure の中からは、グローバル以外の関数を名前で呼べない（入口が & で入れ子に呼ばれるため）。参照を取っておく。
-    $dialog=${function:Show-KoseiDesktopDialog};$confirm=$script:KoseiCancelConfirm
+    $dialog=${function:Show-KoseiDesktopDialog};$confirm=$script:KoseiCancelConfirm;$asking=@{Active=$false}
     $progressItem.Add_Click({$Shared.ShowStatusWindow=$true}.GetNewClosure())
     $show.Add_Click({$Shared.ShowCopilot=$true}.GetNewClosure())
     $cancel.Add_Click({
-        if((& $dialog $confirm 'YesNo' 'Question') -eq 'Yes'){
-            $Shared.CancelRequested=$true
-            $cancel.Enabled=$false
-            $Shared.Status='中止しています'
-        }
+        if($asking.Active -or $Shared.CancelRequested -or $Shared.Finished){return}
+        $asking.Active=$true
+        try {
+            if((& $dialog $confirm 'YesNo' 'Question') -eq 'Yes' -and !$Shared.Finished){
+                $Shared.CancelRequested=$true
+                $cancel.Enabled=$false
+                $Shared.Status='中止しています'
+            }
+        } finally { $asking.Active=$false }
     }.GetNewClosure())
     $tray=New-Object Windows.Forms.NotifyIcon
     $tray.Icon=[Drawing.SystemIcons]::Application
@@ -190,16 +197,17 @@ function Invoke-KoseiDesktopWorker {
         $progressLabel=New-Object Windows.Forms.Label;$progressLabel.SetBounds(20,20,460,80)
         $progressCancel=New-Object Windows.Forms.Button;$progressCancel.Text='キャンセル';$progressCancel.SetBounds(360,110,120,28)
         $progressCancel.Add_Click({$Shared.CancelRequested=$true;$progressCancel.Enabled=$false}.GetNewClosure())
-        $progress.Add_FormClosing({param($sender,$event) if(!$Shared.Finished){$event.Cancel=$true;$Shared.CancelRequested=$true}}.GetNewClosure())
+        $progress.Add_FormClosing({param($sender,$event) if(!$Shared.Finished){$event.Cancel=$true;$Shared.CancelRequested=$true;$progressCancel.Enabled=$false}}.GetNewClosure())
         $progress.Controls.AddRange(@($progressLabel,$progressCancel));$progress.Show()
     }
     # Tick は GetNewClosure で作るので、使う関数は参照で渡す（New-KoseiTrayContext と同じ理由）。
     $trayText=${function:ConvertTo-KoseiTrayText};$dialog=${function:Show-KoseiDesktopDialog};$toast=${function:Show-KoseiToastNotification};$roleChoice=${function:Show-KoseiDropRoleChoice}
     $workerShell=[powershell]::Create()
+    $async=$null
     $timer=New-Object Windows.Forms.Timer
     # 通知（トレイの吹き出し）は、アイコンを片付けると Windows に届く前に取り下げられる（差出人を「PDF校正アシスト」に
     # してから、完了の通知だけが出なくなった）。最後の通知を出したら、少し待ってからアイコンを片付ける。
-    $state=@{Busy=$false;Notification='';Ended=$false;NotifiedAt=[DateTime]::MinValue;ExitAt=[DateTime]::MinValue}
+    $state=@{Busy=$false;LastStatus=$null;Notification='';NotificationSeq=0;Ended=$false;NotifiedAt=[DateTime]::MinValue;ExitAt=[DateTime]::MinValue}
     try {
         $null=$workerShell.AddScript($Worker.ToString())
         foreach($argument in $WorkerArguments){$null=$workerShell.AddArgument($argument)}
@@ -213,17 +221,28 @@ function Invoke-KoseiDesktopWorker {
             }
             $state.Busy=$true
             try {
-                $ui.Tray.Text=& $trayText ([string]$Shared.Status)
-                $ui.StatusItem.Text='状況：'+[string]$Shared.Status
-                if($progressLabel){$progressLabel.Text=[string]$Shared.Status}
+                $currentStatus=[string]$Shared.Status
+                if($currentStatus -ne $state.LastStatus){
+                    $state.LastStatus=$currentStatus
+                    $ui.Tray.Text=& $trayText $currentStatus
+                    $ui.StatusItem.Text='状況：'+$currentStatus
+                    if($progressLabel){$progressLabel.Text=$currentStatus}
+                }
                 if($statusUi){
-                    $statusUi.Current.Text='現在：'+[string]$Shared.Status
-                    if($Shared.TargetName){$statusUi.Target.Text='対象：'+[string]$Shared.TargetName}
+                    if($Shared.StatusHeading -and $statusUi.Heading.Text -ne [string]$Shared.StatusHeading){$statusUi.Heading.Text=[string]$Shared.StatusHeading}
+                    $currentLine='現在：'+$currentStatus
+                    if($statusUi.Current.Text -ne $currentLine){$statusUi.Current.Text=$currentLine}
+                    if($Shared.TargetName){
+                        $targetLine='対象：'+[string]$Shared.TargetName
+                        if($statusUi.Target.Text -ne $targetLine){$statusUi.Target.Text=$targetLine}
+                    }
                     if($Shared.CancelRequested){$statusUi.Cancel.Enabled=$false}
                     if($Shared.ShowStatusWindow){$Shared.ShowStatusWindow=$false;$statusUi.Form.Show();$statusUi.Form.WindowState='Normal';$statusUi.Form.Activate()}
                 }
-                if($Shared.Notification -and $Shared.Notification -ne $state.Notification){
+                $notifSeq=[int]$Shared.NotificationSeq
+                if($Shared.Notification -and ($Shared.Notification -ne $state.Notification -or $notifSeq -ne $state.NotificationSeq)){
                     $state.Notification=[string]$Shared.Notification
+                    $state.NotificationSeq=$notifSeq
                     $shown=$false
                     if($Shared.NotificationAppId){$shown=& $toast -AppId ([string]$Shared.NotificationAppId) -Message $state.Notification -Transient}
                     if(!$shown){$ui.Tray.ShowBalloonTip(5000,'PDF校正アシスト',$state.Notification,[Windows.Forms.ToolTipIcon]::Info);$state.NotifiedAt=[DateTime]::UtcNow}
@@ -237,6 +256,7 @@ function Invoke-KoseiDesktopWorker {
                     try{$null=$workerShell.EndInvoke($async)}catch{$Shared.Error=$_.Exception.Message;$Shared.ExitCode=1}
                     if($workerShell.HadErrors -and !$Shared.Error){$Shared.Error=[string]$workerShell.Streams.Error[0];$Shared.ExitCode=1}
                     $Shared.Finished=$true
+                    if($progress){$progress.Hide()}
                     if($statusUi){$statusUi.Form.Hide()}
                     if($Shared.CompletionNotice -and !$Shared.Error){
                         $shown=$false;$title=if($Shared.CompletionTitle){[string]$Shared.CompletionTitle}else{'PDF校正アシスト'}
@@ -251,19 +271,33 @@ function Invoke-KoseiDesktopWorker {
                     $state.ExitAt=$(if($linger -gt [DateTime]::UtcNow){$linger}else{[DateTime]::UtcNow})
                 }
             } catch {
-                $Shared.Error=$_.Exception.Message;$Shared.ExitCode=1;$Shared.CancelRequested=$true
+                if(!$Shared.Error){$Shared.Error=$_.Exception.Message}
+                $Shared.ExitCode=1;$Shared.CancelRequested=$true
                 $timer.Stop();$ui.Context.ExitThread()
             } finally {$state.Busy=$false}
         }.GetNewClosure())
         $timer.Start()
         [Windows.Forms.Application]::Run($ui.Context)
     } finally {
-        $timer.Stop();$timer.Dispose()
-        $ui.Tray.Visible=$false;$ui.Tray.Dispose();$ui.Menu.Dispose();$ui.Context.Dispose()
-        if($progress){$Shared.Finished=$true;$progress.Close();$progress.Dispose()}
-        if($statusUi){$Shared.Finished=$true;$statusUi.Form.Close();$statusUi.Form.Dispose()}
-        if(!$state.Ended){$Shared.CancelRequested=$true;$workerShell.Stop()}
-        $workerShell.Dispose()
+        try{$timer.Stop();$timer.Dispose()}catch{}
+        try{$ui.Tray.Visible=$false;$ui.Tray.Dispose()}catch{}
+        try{$ui.Menu.Dispose()}catch{}
+        try{$ui.Context.Dispose()}catch{}
+        if($progress){$Shared.Finished=$true;try{$progress.Close();$progress.Dispose()}catch{}}
+        if($statusUi){$Shared.Finished=$true;try{$statusUi.Form.Close();$statusUi.Form.Dispose()}catch{}}
+        if(!$state.Ended){
+            $Shared.CancelRequested=$true
+            if($async -and !$async.IsCompleted){
+                $graceMs=if($Shared.Contains('ShutdownWaitMs')){[int]$Shared.ShutdownWaitMs}else{10000}
+                try{$null=$async.AsyncWaitHandle.WaitOne($graceMs)}catch{}
+            }
+            if($async -and $async.IsCompleted){
+                try{$null=$workerShell.EndInvoke($async)}catch{}
+            } elseif($async) {
+                try{$workerShell.Stop()}catch{}
+            }
+        }
+        try{$workerShell.Dispose()}catch{}
     }
 }
 

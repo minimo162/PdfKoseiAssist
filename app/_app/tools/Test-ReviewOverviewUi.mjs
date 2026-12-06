@@ -16,6 +16,8 @@ const checks = [
   ["パケット入力hashを表示する", "input_hash"],
   ["パケット保留にして続行できる", "保留にして続行"],
   ["パケット選択をキーボード操作できる", "data-review-packet-select"],
+  ["行の中の再試行ボタンの Enter/Space を行が奪わない", "if (event.target !== row) return;"],
+  ["キーボードで選んだパケット行へフォーカスを戻す", "if (nextRow) nextRow.focus({ preventScroll: true });"],
   ["指摘詳細比較パネルを持つ", 'id="reviewDetailPanel"'],
   ["対象と比較資料の引用欄を持つ", "reviewTargetEvidence"],
   ["比較資料欠落を明示する", "欠落候補として要確認"],

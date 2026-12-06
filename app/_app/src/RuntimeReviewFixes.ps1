@@ -45,85 +45,18 @@ function Get-KoseiRuntimeChainId {
     return $value.ToLowerInvariant()
 }
 
+# 回答取得の実装は CopilotClient.ps1 の Get-KoseiLatestResponseText に一本化した（2026-12）。
+# 以前はここに別実装（DOM順・最外側優先）があり、CopilotClient 側の同名関数は Alias に隠れて
+# 本番では一度も使われていなかった。セレクタを片方だけ直して本番に効かない事故を防ぐため、
+# ここは Alias の受け口として残し、Function provider 上の基準関数へそのまま委譲する。
+# 応答JSONが壊れていたときは、基準関数側が「最新応答snapshotのJSON解析に失敗しました」を WARN で記録する。
 function Get-KoseiLatestResponseTextRuntime {
     param([Parameter(Mandatory=$true)][string]$WsUrl)
-    $js = @'
-(() => {
-  const selectors = [
-    '[data-testid="markdown-reply"]',
-    '[data-content="ai-message"]',
-    '[class*="ai-message" i]',
-    '[role="article"][data-author="assistant"], [role="article"][aria-label*="Copilot" i]',
-    '[data-message-author-role="assistant"]'
-  ];
-
-  // セレクターごとに「最初に見つかったもの」を返すと、旧DOMに残った前回答が
-  // 新しい回答より優先される。全セレクターを一度に検索してDOM順に並べ、
-  // 後ろから最初の中身付き要素を採用する。
-  const allNodes = [...document.querySelectorAll(selectors.join(','))];
-  // 同じ回答の外側コンテナと内側要素が両方selectorへ一致する場合、内側の断片を
-  // 「より新しい回答」と誤認しない。包含関係の最外側だけを候補にする。
-  const rootNodes = allNodes.filter(node =>
-    !allNodes.some(other => other !== node && typeof other.contains === 'function' && other.contains(node))
-  );
-  const nodes = rootNodes.length ? rootNodes : allNodes;
-  let skippedEmpty = 0;
-  for (let k = nodes.length - 1; k >= 0; k--) {
-    const node = nodes[k];
-    const rendered = (node.innerText || '').trim();
-    const text = rendered || (node.textContent || '').trim();
-    if (!text) {
-      skippedEmpty++;
-      continue;
+    $original = Get-Command -Name Get-KoseiLatestResponseText -CommandType Function -ErrorAction SilentlyContinue
+    if ($null -eq $original) {
+        throw 'Get-KoseiLatestResponseText（CopilotClient.ps1）が読み込まれていません。'
     }
-
-    let selectorIndex = 0;
-    for (let i = 0; i < selectors.length; i++) {
-      try {
-        if (node.matches(selectors[i])) {
-          selectorIndex = i + 1;
-          break;
-        }
-      } catch (_) {}
-    }
-    const domKey =
-      node.getAttribute('data-message-id') ||
-      node.getAttribute('id') ||
-      node.getAttribute('data-testid') ||
-      '';
-
-    return JSON.stringify({
-      text,
-      selectorIndex,
-      fallback: rendered ? '' : 'textContent',
-      skippedEmpty,
-      candidateCount: nodes.length,
-      rawCandidateCount: allNodes.length,
-      assistantDomKey: domKey
-    });
-  }
-
-  return JSON.stringify({
-    text: '',
-    selectorIndex: 0,
-    fallback: '',
-    skippedEmpty,
-    candidateCount: nodes.length,
-    rawCandidateCount: allNodes.length,
-    assistantDomKey: ''
-  });
-})()
-'@
-    $result = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 20
-    if ($null -eq $result) {
-        return [pscustomobject]@{ text=''; selectorIndex=0; fallback=''; skippedEmpty=0; candidateCount=0; assistantDomKey='' }
-    }
-    try {
-        return ($result | ConvertFrom-Json)
-    } catch {
-        Write-KoseiLog ('最新応答snapshotのJSON解析に失敗しました: ' + $_.Exception.Message) 'WARN'
-        return [pscustomobject]@{ text=''; selectorIndex=0; fallback=''; skippedEmpty=0; candidateCount=0; assistantDomKey='' }
-    }
+    return (& $original -WsUrl $WsUrl)
 }
 
 function Stop-KoseiJobRuntime {
@@ -307,7 +240,7 @@ function Add-KoseiCancelUxScriptRuntime {
     param([Parameter(Mandatory=$true)][AllowEmptyString()][string]$Html)
     if ([string]::IsNullOrEmpty($Html)) { return $Html }
     $sourceMarker = 'const { PDFDocument, rgb, degrees } = PDFLib;'
-    $scriptPath = '/js/cancel-review-ux.js?v=77'
+    $scriptPath = '/js/cancel-review-ux.js?v=78'
     if ($Html.IndexOf($sourceMarker, [System.StringComparison]::Ordinal) -lt 0 -or
         $Html.IndexOf($scriptPath, [System.StringComparison]::Ordinal) -ge 0) {
         return $Html

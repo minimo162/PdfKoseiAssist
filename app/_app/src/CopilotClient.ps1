@@ -315,7 +315,7 @@ function Write-KoseiCopilotSessionDescriptor {
     try {
         [System.IO.File]::WriteAllText($temp, ($descriptor | ConvertTo-Json -Depth 6 -Compress), $utf8)
         if ([System.IO.File]::Exists($path)) {
-            try { [System.IO.File]::Replace($temp, $path, $null) }
+            try { [System.IO.File]::Replace($temp, $path, [NullString]::Value) }
             catch { Move-Item -LiteralPath $temp -Destination $path -Force }
         } else {
             [System.IO.File]::Move($temp, $path)
@@ -349,7 +349,7 @@ function Register-KoseiExistingCopilotTarget {
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             $candidates = @(Get-KoseiCdpTargets -Port ([int]$Settings.cdp_port) | Where-Object {
                 $_ -and (Test-KoseiCopilotTargetPage -Target $_ -Settings $Settings) -and
-                (($host1 -and ([string]$_.url) -like ("*" + $host1 + "*")) -or ([string]$_.url) -like '*copilot*')
+                ((Test-KoseiTrustedCopilotUrl -Url ([string]$_.url) -Settings $Settings) -or ($host1 -and ([string]$_.url) -like ("*" + $host1 + "*")) -or ([string]$_.url) -like '*copilot*')
             })
             if ($candidates.Count -gt 0) { break }
             if ([DateTime]::UtcNow -ge $adoptDeadline) { break }
@@ -357,7 +357,9 @@ function Register-KoseiExistingCopilotTarget {
         }
         if ($candidates.Count -eq 0) { return $null }
         $exact = @($candidates | Where-Object { [string]$_.url -eq $url })
-        $target = $(if ($exact.Count -gt 0) { $exact[0] } else { $candidates[0] })
+        # 移行先（copilot.cloud.microsoft）へリダイレクト済みのタブも、信頼オリジンなら完全一致の次に優先する。
+        $trustedHost = @($candidates | Where-Object { Test-KoseiTrustedCopilotUrl -Url ([string]$_.url) -Settings $Settings })
+        $target = $(if ($exact.Count -gt 0) { $exact[0] } elseif ($trustedHost.Count -gt 0) { $trustedHost[0] } else { $candidates[0] })
         $targetId = [string]$target.id
         if ([string]::IsNullOrWhiteSpace($targetId)) { return $null }
         $null = Write-KoseiCopilotSessionDescriptor -Settings $Settings -TargetId $targetId -LaunchId $launchContext.id
@@ -405,6 +407,12 @@ function Select-KoseiCopilotTarget {
     # their historical Copilot-first discovery: a persisted descriptor must
     # never make about:blank or an unrelated HTTPS page outrank a real
     # Copilot/configured-host target.
+    # 信頼オリジン（設定URLと移行ペア m365/copilot.cloud.microsoft）のホスト完全一致を最優先にする。
+    $pages = @($all | Where-Object {
+        $_ -and (Test-KoseiCopilotTargetPage -Target $_ -Settings $Settings) -and
+        (Test-KoseiTrustedCopilotUrl -Url ([string]$_.url) -Settings $Settings)
+    })
+    if ($pages.Count -gt 0) { return $pages[0] }
     $pages = @($all | Where-Object {
         $_ -and (Test-KoseiCopilotTargetPage -Target $_ -Settings $Settings) -and
         (($host1 -and ([string]$_.url) -like ("*" + $host1 + "*")) -or ([string]$_.url) -like '*copilot*')
@@ -420,7 +428,7 @@ function Select-KoseiCopilotTarget {
         $owned = @($all | Where-Object { [string]$_.id -eq [string]$descriptor.target_id })
         if ($owned.Count -gt 0 -and (Test-KoseiCopilotTargetPage -Target $owned[0] -Settings $Settings)) {
             $ownedUrl = [string]$owned[0].url
-            $ownedIsSafe = ($host1 -and $ownedUrl -like ("*" + $host1 + "*")) -or ($ownedUrl -like '*copilot*')
+            $ownedIsSafe = (Test-KoseiTrustedCopilotUrl -Url $ownedUrl -Settings $Settings) -or ($host1 -and $ownedUrl -like ("*" + $host1 + "*")) -or ($ownedUrl -like '*copilot*')
             if ($ownedIsSafe) { return $owned[0] }
         }
         if (Get-Command Write-KoseiLog -ErrorAction SilentlyContinue) {
@@ -532,7 +540,8 @@ function Close-KoseiStaleCopilotWindows {
         if ($null -eq $t -or [string]$t.type -ne 'page' -or [string]$t.id -eq $KeepTargetId) { continue }
         $u = [string]$t.url
         if (Test-KoseiLocalPageUrl -Url $u) { continue }
-        $isCopilot = ($host1 -and $u -like ('*' + $host1 + '*')) -or ($u -like '*copilot*') -or ($u -like '*login.microsoftonline.com*')
+        # 個人用 Copilot のサインインは login.live.com を経由する（実測 2026-12）。途中で止まった窓も閉じる。
+        $isCopilot = (Test-KoseiTrustedCopilotUrl -Url $u -Settings $Settings) -or ($host1 -and $u -like ('*' + $host1 + '*')) -or ($u -like '*copilot*') -or ($u -like '*login.microsoftonline.com*') -or ($u -like '*://login.live.com/*')
         if (-not $isCopilot) { continue }
         try { $null = Invoke-RestMethod -UseBasicParsing -Uri ("http://127.0.0.1:{0}/json/close/{1}" -f $port, [string]$t.id) -TimeoutSec 5; $closed++ } catch {}
     }
@@ -945,11 +954,12 @@ function Send-KoseiCdpRequest {
     $payload = @{ id = $reqId; method = $Method; params = $Params } | ConvertTo-Json -Depth 30 -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
     $seg = [ArraySegment[byte]]::new($bytes)
-    $sendCts = [System.Threading.CancellationTokenSource]::new()
-    $sendCts.CancelAfter([TimeSpan]::FromSeconds(15))
+    # 状態確認を先に行う。切断済みソケットで CancellationTokenSource を作ってから投げると、Dispose されずに漏れる。
     if ([string]$WebSocket.State -ne 'Open') {
         throw (New-KoseiFailureException -Kind 'cdp_transport' -Message ("CDP WebSocketが使えない状態です（state=" + [string]$WebSocket.State + "）: " + $Method))
     }
+    $sendCts = [System.Threading.CancellationTokenSource]::new()
+    $sendCts.CancelAfter([TimeSpan]::FromSeconds(15))
     try { $null = $WebSocket.SendAsync($seg, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $sendCts.Token).GetAwaiter().GetResult() }
     catch { throw (New-KoseiFailureException -Kind 'cdp_transport' -Message ("CDP WebSocket送信失敗: " + $Method + ": " + $_.Exception.Message) -InnerException $_.Exception) }
     finally { $sendCts.Dispose() }
@@ -1199,13 +1209,99 @@ function Get-KoseiCanonicalHttpsOrigin {
     return ('https://{0}:{1}' -f $hostName, [int]$uri.Port)
 }
 
+# M365 Copilot Web のプライマリURLは m365.cloud.microsoft → copilot.cloud.microsoft へ移行中
+# （Message Center MC1462915）。m365.cloud.microsoft/chat/ は新URLへリダイレクトされ得るので、
+# この2オリジンは「同じ信頼グループ」として扱う。前方一致・部分一致・サブドメインは許可しない。
+# https・標準ポート(443)の完全一致だけ。設定URLがこのグループ外なら従来どおり単一オリジン一致。
+#
+# 個人用 Copilot（copilot.microsoft.com）は copilot.com へ 301 リダイレクトされる（実測 2026-12）。
+# この2オリジンは**職場グループとは別の**信頼グループにする。グループ内の相互リダイレクトだけを信頼し、
+# グループをまたぐ遷移（職場設定で個人 Copilot へ着地／個人設定で職場 M365 へ着地）は信頼しない。
+# 職場の資料を個人アカウントの Copilot へ送らない（逆も同じ）ための境界。
+$script:KoseiCopilotTrustedOriginGroups = @(
+    ,@('https://m365.cloud.microsoft:443', 'https://copilot.cloud.microsoft:443')
+    ,@('https://copilot.microsoft.com:443', 'https://copilot.com:443')
+)
+
+# 設定 trusted_copilot_origins（任意）を検証して正規形の配列にする。
+# https のオリジンだけを受け付ける（パス・クエリ・フラグメント・ユーザー情報つきは捨てる）。
+function Get-KoseiConfiguredTrustedOrigins {
+    param([AllowNull()]$Settings)
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Settings) { return @() }
+    $raw = $null
+    try { $raw = $Settings.trusted_copilot_origins } catch {}
+    foreach ($value in @($raw)) {
+        $text = [string]$value
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        $ok = $false
+        try {
+            $uri = [Uri]$text.Trim()
+            $ok = $uri.IsAbsoluteUri -and [string]$uri.Scheme -eq 'https' -and [string]::IsNullOrEmpty([string]$uri.UserInfo) -and
+                (@('', '/') -contains [string]$uri.AbsolutePath) -and [string]::IsNullOrEmpty([string]$uri.Query) -and
+                [string]::IsNullOrEmpty([string]$uri.Fragment) -and -not $text.Contains('*')
+        } catch { $ok = $false }
+        if (-not $ok) {
+            if (Get-Command Write-KoseiLog -ErrorAction SilentlyContinue) { Write-KoseiLog ("設定 trusted_copilot_origins の値 '$text' は https オリジンではないため無視します。") 'WARN' }
+            continue
+        }
+        $canonical = Get-KoseiCanonicalHttpsOrigin -Url $text.Trim()
+        if (-not $out.Contains($canonical)) { $out.Add($canonical) }
+    }
+    return @($out.ToArray())
+}
+
+# 設定URLから信頼するオリジン（正規形 https://host:port）の一覧を返す。
+function Get-KoseiTrustedCopilotOrigins {
+    param(
+        [Parameter(Mandatory=$true)][string]$ConfiguredUrl,
+        [AllowEmptyCollection()][string[]]$AdditionalOrigins = @()
+    )
+    $list = New-Object System.Collections.Generic.List[string]
+    $configured = ''
+    try { $configured = Get-KoseiCanonicalHttpsOrigin -Url $ConfiguredUrl } catch { return @() }
+    $list.Add($configured)
+    foreach ($group in $script:KoseiCopilotTrustedOriginGroups) {
+        if (@($group) -contains $configured) {
+            foreach ($member in @($group)) { if (-not $list.Contains([string]$member)) { $list.Add([string]$member) } }
+        }
+    }
+    foreach ($extra in @($AdditionalOrigins)) {
+        if ([string]::IsNullOrWhiteSpace([string]$extra)) { continue }
+        try { $c = Get-KoseiCanonicalHttpsOrigin -Url ([string]$extra) } catch { continue }
+        if (-not $list.Contains($c)) { $list.Add($c) }
+    }
+    return @($list.ToArray())
+}
+
+# ページ内JSの location.origin と同じ表記（既定ポートは省略）で返す。JSON配列文字列。
+function Get-KoseiTrustedCopilotOriginsJson {
+    param([Parameter(Mandatory=$true)]$Settings)
+    $origins = @(Get-KoseiTrustedCopilotOrigins -ConfiguredUrl ([string]$Settings.copilot_url) -AdditionalOrigins @(Get-KoseiConfiguredTrustedOrigins -Settings $Settings))
+    $browser = @($origins | ForEach-Object { ([string]$_) -replace ':443$', '' })
+    return (ConvertTo-KoseiJsonStringArray -Values $browser)
+}
+
+# URL のホストが信頼オリジン（https・標準ポート）のどれかと完全一致するか。ターゲット探索用。
+function Test-KoseiTrustedCopilotUrl {
+    param([AllowNull()][string]$Url, [Parameter(Mandatory=$true)]$Settings)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    $origin = ''
+    try { $origin = Get-KoseiCanonicalHttpsOrigin -Url $Url } catch { return $false }
+    $trusted = @(Get-KoseiTrustedCopilotOrigins -ConfiguredUrl ([string]$Settings.copilot_url) -AdditionalOrigins @(Get-KoseiConfiguredTrustedOrigins -Settings $Settings))
+    return ($trusted -contains $origin)
+}
+
 function Test-KoseiTrustedCopilotOrigin {
     param(
         [Parameter(Mandatory=$true)][string]$ConfiguredUrl,
-        [Parameter(Mandatory=$true)][string]$ActualOrigin
+        [Parameter(Mandatory=$true)][AllowEmptyString()][string]$ActualOrigin,
+        [AllowEmptyCollection()][string[]]$AdditionalOrigins = @()
     )
     try {
-        return (Get-KoseiCanonicalHttpsOrigin -Url $ConfiguredUrl) -eq (Get-KoseiCanonicalHttpsOrigin -Url $ActualOrigin)
+        $actual = Get-KoseiCanonicalHttpsOrigin -Url $ActualOrigin
+        # 実オリジンにパス等が付いていても、比較はオリジン部分だけで行う（従来どおり）。
+        return (@(Get-KoseiTrustedCopilotOrigins -ConfiguredUrl $ConfiguredUrl -AdditionalOrigins $AdditionalOrigins) -contains $actual)
     } catch {
         return $false
     }
@@ -1218,7 +1314,7 @@ function Assert-KoseiTrustedCopilotOrigin {
     )
     $actualOrigin = [string](Invoke-KoseiCdpReadEval -WebSocketUrl $WsUrl -Expression '(() => location.origin)()' -TimeoutSeconds 15 -Label 'origin')
     $configuredUrl = [string]$Settings.copilot_url
-    if (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $configuredUrl -ActualOrigin $actualOrigin)) {
+    if (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $configuredUrl -ActualOrigin $actualOrigin -AdditionalOrigins @(Get-KoseiConfiguredTrustedOrigins -Settings $Settings))) {
         throw ("送信を中止しました。Copilotの送信先が設定と一致しません（expected={0}, actual={1}）。" -f $configuredUrl, $actualOrigin)
     }
     return $actualOrigin
@@ -1238,7 +1334,7 @@ function Assert-KoseiTrustedCopilotOriginOnSocket {
     }
     $actualOrigin = [string]$response.result.result.value
     $configuredUrl = [string]$Settings.copilot_url
-    if (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $configuredUrl -ActualOrigin $actualOrigin)) {
+    if (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $configuredUrl -ActualOrigin $actualOrigin -AdditionalOrigins @(Get-KoseiConfiguredTrustedOrigins -Settings $Settings))) {
         throw ("添付を中止しました。Copilotの送信先が添付直前に変わりました（expected={0}, actual={1}）。" -f $configuredUrl, $actualOrigin)
     }
     return $actualOrigin
@@ -1273,6 +1369,62 @@ function ConvertTo-KoseiJsString {
     return (ConvertTo-Json ([string]$Value))
 }
 
+# ページ内JSの共通部品。テンプレート中の /*__KOSEI_DOM__*/ を Expand-KoseiPageJs で置き換えて使う。
+#
+#  kRoots  … document と、そこから辿れる same-origin iframe（再帰）・open Shadow DOM の根。
+#            走査ノード数に上限を置く（巨大なチャット履歴で毎回の評価が重くならないように）。
+#  kAll    … 全ての根で querySelectorAll した結果（重複なし・根の順）。
+#  kFirst  … 全ての根で最初に見つかった要素。
+#  visible … 共通の可視判定（最小化中は実寸0でも style が見えていれば true）。
+#  kShown  … visible に加えて [hidden]/[aria-hidden="true"]/[inert] の祖先を除く（ダイアログ・ボタン用）。
+#            ⚠️ 回答本文の読み取りには使わない。生成中の markdown-reply は aria-hidden="true" になる。
+#  kIsStopLabel … 「停止」ボタンの文言判定（Stop generating / 応答の生成を停止 なども拾う。共有停止・録音停止などは除く）。
+#  kFindInput / kEditable / kComposer … 入力欄と、その入力欄を含むコンポーザー（送信・添付ボタンの探索範囲）。
+#            kFindInput は未サインインのランディングの textarea#unauth-prompt-input を入力欄として採らない。
+#  kIsTextEntry / kIsRealButton … 入力欄（textarea・role=textbox・contenteditable）はボタンではない。ボタン探索は
+#            button / role=button に限り、入力欄を包む要素（div[tabindex] のラッパー等）も除く。
+#  kIsSendButton … 実際の送信ボタン（.fai-SendButton・aria-label 送信/Send 等）。停止ボタン（生成を停止する）は除く。
+#  kAttachButtonState … 添付ボタンの状態。'placeholder'（入力欄直後の仮ボタン chat-input-attach-button「追加」）/
+#            'loading'（PlusMenuButtonLoading・aria-busy）/ 'ready'（PlusMenuButton「ソースの追加と管理」等）/ 'disabled' / ''（添付ボタンでない）。
+#  kBlockingDialog … 可視のセキュリティ確認／CAPTCHA 系ダイアログ（自動突破はしない）。
+$script:KoseiPageJsPrelude = @'
+/* kosei-dom:begin */
+  const kRoots=(()=>{const out=[],seen=new Set();let budget=30000;const walk=(root,depth)=>{if(!root||seen.has(root)||depth>8)return;seen.add(root);out.push(root);let all=[];try{all=root.querySelectorAll('*');}catch(x){return;}for(const el of all){if(--budget<0)return;try{if(el&&el.shadowRoot)walk(el.shadowRoot,depth+1);}catch(x){}const tag=String((el&&el.tagName)||'').toUpperCase();if(tag==='IFRAME'||tag==='FRAME'){try{const d=el.contentDocument;if(d)walk(d,depth+1);}catch(x){}}}};walk(document,0);return out;})();
+  const kAll=sel=>{const r=[],seen=new Set();for(const root of kRoots){let found=[];try{found=root.querySelectorAll(sel);}catch(x){continue;}for(const e of found){if(!seen.has(e)){seen.add(e);r.push(e);}}}return r;};
+  const kFirst=sel=>{for(const root of kRoots){try{const e=root.querySelector(sel);if(e)return e;}catch(x){}}return null;};
+  const kDocs=kRoots.filter(r=>r&&r.nodeType===9);
+  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
+  const kShown=e=>{if(!visible(e))return false;try{if(e.closest&&e.closest('[hidden],[aria-hidden="true"],[inert]'))return false;}catch(x){}return true;};
+  const kLabelOf=e=>{if(!e||!e.getAttribute)return '';return String(e.getAttribute('aria-label')||e.getAttribute('title')||e.innerText||e.textContent||'').replace(/\s+/g,' ').trim();};
+  const kIsStopLabel=l=>{const s=String(l||'').replace(/\s+/g,' ').trim();if(!s||s.length>60)return false;if(/共有|shar(?:e|ing)|録音|録画|record|音声|voice|マイク|microphone|読み上げ|read\s*aloud|speak|dictat|ディクテーション/i.test(s))return false;return /\bstop\b|停止|中止/i.test(s);};
+  const kStopButtons=()=>kAll('button,[role="button"]').filter(b=>!b.disabled&&b.getAttribute('aria-disabled')!=='true'&&kShown(b)&&[b.getAttribute('aria-label'),b.getAttribute('title'),b.innerText||b.textContent].some(kIsStopLabel));
+  const kEditable=e=>{if(!e)return false;if(e.disabled||e.readOnly)return false;if(e.getAttribute('aria-disabled')==='true'||e.getAttribute('aria-readonly')==='true')return false;const tag=String(e.tagName||'').toUpperCase();return tag==='TEXTAREA'||tag==='INPUT'||e.isContentEditable===true||String(e.getAttribute('contenteditable')||'').toLowerCase()==='true'||e.getAttribute('contenteditable')==='';};
+  const kIsUnauthInput=e=>{try{return /^unauth/i.test(String(e.id||''));}catch(x){return false;}};
+  const kFindInput=sels=>{for(const s of sels){let found=[];try{found=kAll(s);}catch(x){}for(const el of found){if(kIsUnauthInput(el))continue;if(visible(el))return {s,el};}}return null;};
+  const kIsTextEntry=e=>{if(!e)return false;const tag=String(e.tagName||'').toUpperCase();if(tag==='TEXTAREA'||tag==='INPUT')return true;if(String(e.getAttribute&&e.getAttribute('role')||'').toLowerCase()==='textbox')return true;if(e.isContentEditable===true)return true;const ce=e.getAttribute?e.getAttribute('contenteditable'):null;return ce!==null&&String(ce).toLowerCase()!=='false';};
+  const kIsRealButton=(e,input)=>{if(!e||kIsTextEntry(e))return false;const tag=String(e.tagName||'').toUpperCase();if(tag!=='BUTTON'&&String(e.getAttribute('role')||'').toLowerCase()!=='button')return false;try{if(input&&e!==input&&typeof e.contains==='function'&&e.contains(input))return false;}catch(x){}return true;};
+  const kSendSelectors=['.fai-SendButton[type="submit"]','.fai-SendButton','button[data-testid*="send" i]','button[aria-label="送信"]','button[aria-label="Send"]','button[aria-label="Send message to Copilot"]','button[type="submit"][aria-label*="送信"]','button[type="submit"][aria-label*="send" i]'];
+  const kIsSendButton=(e,input)=>{if(!kIsRealButton(e,input))return false;const label=kLabelOf(e);if(kIsStopLabel(label))return false;let bySel=false;for(const s of kSendSelectors){try{if(e.matches(s)){bySel=true;break;}}catch(x){}}return bySel||/^(?:送信|send|send message(?: to copilot)?)$/i.test(String(e.getAttribute('aria-label')||e.title||e.textContent||'').trim());};
+  const kAttachButtonState=e=>{if(!e||!e.getAttribute)return '';const tid=String(e.getAttribute('data-testid')||'');const l=String(e.getAttribute('aria-label')||e.title||'').trim();const known=/^(?:PlusMenuButton|PlusMenuButtonLoading|chat-input-attach-button)$/.test(tid);if(!known&&/削除|取り除|remove|delete|dismiss/i.test(l))return '';if(!known&&!(/添付|attach|ファイルを追加|add file|upload|アップロード|コンテンツを追加|add content|ソースの追加|add (?:a )?sources?/i.test(l)||/^(?:追加|add)$/i.test(l)))return '';if(tid==='PlusMenuButtonLoading'||e.getAttribute('aria-busy')==='true'||(known&&(e.disabled||e.getAttribute('aria-disabled')==='true')))return 'loading';if(tid==='chat-input-attach-button')return 'placeholder';if(e.disabled||e.getAttribute('aria-disabled')==='true')return 'disabled';return 'ready';};
+  const kComposer=input=>{if(!input)return null;for(const s of ['#m365-chat-input-shared-container','[data-testid*="chat-input" i]','form']){try{const c=input.closest(s);if(c)return c;}catch(x){}}let e=input;for(let i=0;i<8&&e&&e.parentElement;i++){e=e.parentElement;try{if(e.querySelector('button,input[type="file"]'))return e;}catch(x){}}return input.parentElement||null;};
+  const kBlockingDialog=()=>{for(const d of kAll('[role="dialog"],[role="alertdialog"],dialog[open]')){if(!kShown(d))continue;const label=String((d.getAttribute('aria-label')||'')+' '+String(d.innerText||d.textContent||'').slice(0,400)).replace(/\s+/g,' ').trim();if(/security\s*check|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|captcha|are\s+you\s+a\s+robot|not\s+a\s+robot|unusual\s+activity|セキュリティ\s*(?:チェック|確認)|ロボットではない|人間であることを確認|本人確認が必要|不審なアクティビティ/i.test(label))return {kind:'security_check_required',label:label.slice(0,120)};}return null;};
+/* kosei-dom:end */
+'@
+
+function Expand-KoseiPageJs {
+    param([Parameter(Mandatory=$true)][string]$Template)
+    return $Template.Replace('/*__KOSEI_DOM__*/', $script:KoseiPageJsPrelude)
+}
+
+# 停止ボタン文言の判定（ページ内 kIsStopLabel と同じ規則）。単体テストと診断用。
+function Test-KoseiStopButtonLabel {
+    param([AllowNull()][string]$Label)
+    $s = ([string]$Label -replace '\s+', ' ').Trim()
+    if ([string]::IsNullOrEmpty($s) -or $s.Length -gt 60) { return $false }
+    if ($s -match '(?i)共有|shar(?:e|ing)|録音|録画|record|音声|voice|マイク|microphone|読み上げ|read\s*aloud|speak|dictat|ディクテーション') { return $false }
+    return ($s -match '(?i)\bstop\b|停止|中止')
+}
+
 function Get-KoseiChatInputSelectorsJson {
     param([Parameter(Mandatory=$true)]$Settings)
     $sels = @([string[]](Get-KoseiSelector -Settings $Settings -Name 'chat_input_any'))
@@ -1290,16 +1442,13 @@ function Wait-KoseiCopilotInputReady {
     $tpl = @'
 (() => {
   const sels = __INPUT_SELS__;
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const docs=[document]; for(const f of document.querySelectorAll('iframe')){try{if(f.contentDocument)docs.push(f.contentDocument);}catch(e){}}
-  for (const d of docs) for (const s of sels) {
-    const el = d.querySelector(s);
-    if (visible(el)) return JSON.stringify({ ready: true, sel: s, url: location.href });
-  }
+/*__KOSEI_DOM__*/
+  const hit = kFindInput(sels);
+  if (hit) return JSON.stringify({ ready: true, sel: hit.s, url: location.href });
   return JSON.stringify({ ready: false, url: location.href, title: document.title });
 })()
 '@
-    $js = $tpl.Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
+    $js = (Expand-KoseiPageJs -Template $tpl).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
     $deadline = (Get-Date).AddSeconds([Math]::Max(10, $TimeoutSeconds))
     while ((Get-Date) -lt $deadline) {
         if($ShouldCancel -and (& $ShouldCancel)){throw '準備を中止しました。'}
@@ -1318,6 +1467,19 @@ function Wait-KoseiCopilotInputReady {
 
 $script:KoseiCopilotPacketReadyTimeoutSeconds = 60
 $script:KoseiCopilotWarmupWaitTimeoutSeconds = 120
+# 準備ゲートでサインイン要と確定するまでの持続時間（秒）。SSO のリダイレクト通過を誤って止めないため。
+$script:KoseiSigninConfirmSeconds = 8
+
+# サインイン要の持続を測る。準備ゲートとウォームアップで同じ判定を使う。
+#   $Watch: 前回の戻り値（初回は $null）。サインイン要でなくなったら $null に戻す。
+# 戻り値: @{ watch=次回へ渡す値; pending=猶予中（まだ確定しない）; confirmed=猶予を超えて続いた }
+function Update-KoseiSigninWatch {
+    param([AllowNull()]$Watch, [bool]$SigninRequired)
+    if (-not $SigninRequired) { return [pscustomobject]@{ watch=$null; pending=$false; confirmed=$false } }
+    if ($null -eq $Watch) { $Watch = [System.Diagnostics.Stopwatch]::StartNew() }
+    $confirmed = ($Watch.Elapsed.TotalSeconds -ge [double]$script:KoseiSigninConfirmSeconds)
+    return [pscustomobject]@{ watch=$Watch; pending=(-not $confirmed); confirmed=$confirmed }
+}
 
 function Get-KoseiCopilotScreenState {
     param(
@@ -1326,34 +1488,78 @@ function Get-KoseiCopilotScreenState {
     )
     $fileSels=@([string](Get-KoseiSelector -Settings $Settings -Name 'file_input'),[string](Get-KoseiSelector -Settings $Settings -Name 'file_input_fallback'))|Where-Object{$_}
     $fileSelsJson=ConvertTo-Json -InputObject @($fileSels) -Compress
+    # ⚠️ 準備判定（2026-12 改訂）:
+    #   以前は「タイトルに chat/チャット」かつ「有効な送信ボタン or 添付要素」を要求していた。
+    #   新しい M365 Copilot は入力が空の間は送信ボタンを出さない／disabled にするのが正常挙動で、
+    #   タイトルも変わり得る（copilot.cloud.microsoft への移行）。そのため入力欄が見えて編集可能なら、
+    #     (a) URL が /chat 系、または信頼オリジン上である
+    #     (b) コンポーザー内に送信ボタン（disabled 含む）・添付ボタン・file input のどれかがある
+    #   のどちらかを満たせば ready とする。
     $tpl = @'
 (() => {
   const sels = __INPUT_SELS__;
   const fileSels = __FILE_SELS__;
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const docs=[document], frameInfo=[]; for(const f of document.querySelectorAll('iframe')){let same=false;try{if(f.contentDocument){docs.push(f.contentDocument);same=true;}}catch(e){}frameInfo.push({src:String(f.src||'').slice(0,60),sameOrigin:same});}
-  let input=null; for(const d of docs){input=sels.map(s=>({s,el:d.querySelector(s)})).find(x=>visible(x.el));if(input)break;}
-  const buttons = docs.flatMap(d=>Array.from(d.querySelectorAll('button,a,[role="button"],[tabindex]'))).filter(visible);
-  const sendButton=buttons.find(el=>/^(送信|send)$|送信|send/i.test((el.getAttribute('aria-label')||el.title||el.textContent||'').trim())&&!el.disabled&&el.getAttribute('aria-disabled')!=='true');
-  let attachElement=null;for(const d of docs){for(const s of fileSels){const e=d.querySelector(s);if(e){attachElement=e;break;}}if(attachElement)break;}
-  let modelSwitcher=null;for(const d of docs){modelSwitcher=d.querySelector('#gptModeSwitcher');if(modelSwitcher)break;}
-  const attachButton=buttons.find(el=>/添付|attach|ファイルを追加|add file/i.test((el.getAttribute('aria-label')||el.title||el.textContent||'').trim()));
-  const signIn = buttons.find(el => /sign\s*in|log\s*in|サインイン|ログイン/i.test((el.innerText || el.textContent || el.getAttribute('aria-label') || el.title || '').trim()));
+  const allowedOrigins = __ALLOWED_ORIGINS__;
+/*__KOSEI_DOM__*/
+  const frameInfo=[]; for(const f of kAll('iframe')){let same=false;try{same=!!f.contentDocument;}catch(e){}frameInfo.push({src:String(f.src||'').slice(0,60),sameOrigin:same});if(frameInfo.length>=8)break;}
+  const input=kFindInput(sels);
+  const inputEl=input?input.el:null;
+  // ⚠️ ボタン探索に [tabindex] を含めない。入力欄（role=textbox, aria-label「Copilot にメッセージを送信する」）や
+  //    ページ全体のラッパー（div[tabindex="-1"]）が「送信」に誤一致し、送信ボタンが無い空欄でも sendExists=true になった（実測 2026-12）。
+  const buttons = kAll('button,[role="button"]').filter(el=>visible(el)&&kIsRealButton(el,inputEl));
+  const sendButton=buttons.find(el=>kIsSendButton(el,inputEl)&&!el.disabled&&el.getAttribute('aria-disabled')!=='true');
+  let attachElement=null;for(const s of fileSels){const e=kFirst(s);if(e){attachElement=e;break;}}
+  const modelSwitcher=kFirst('#gptModeSwitcher');
+  const attachStates=buttons.map(el=>kAttachButtonState(el)).filter(Boolean);
+  const attachButton=buttons.find(el=>!!kAttachButtonState(el));
+  const attachLoading=attachStates.indexOf('loading')>=0||attachStates.indexOf('placeholder')>=0;
+  const composer=input?kComposer(input.el):null;
+  let composerSend=false,composerAttach=false,composerFile=false;
+  if(composer){
+    try{composerSend=Array.from(composer.querySelectorAll('button,[role="button"]')).some(el=>kIsRealButton(el,inputEl)&&(kIsSendButton(el,inputEl)||(()=>{try{return el.matches('.fai-SendButton');}catch(x){return false;}})()));}catch(x){}
+    try{composerAttach=Array.from(composer.querySelectorAll('button,[role="button"]')).some(el=>kIsRealButton(el,inputEl)&&(!!kAttachButtonState(el)||/添付|attach|ファイル|file|upload|アップロード|コンテンツを追加|add content/i.test((el.getAttribute('aria-label')||el.title||'').trim())));}catch(x){}
+    try{composerFile=!!composer.querySelector('input[type="file"]');}catch(x){}
+  }
+  const signIn = kAll('button,a,[role="button"]').filter(visible).find(el => !kIsTextEntry(el) && /sign\s*in|log\s*in|サインイン|ログイン/i.test((el.innerText || el.textContent || el.getAttribute('aria-label') || el.title || '').trim()));
   const url = String(location.href || '');
   const title = String(document.title || '');
-  const surface=(/\/conversation\//i.test(url)||/チャット|chat/i.test(title))?'chat':(/copilot/i.test(title)?'home':'unknown');
+  let path=''; try{path=String(location.pathname||'');}catch(x){}
+  const onChatPath=/^\/chat(?:\/|$)/i.test(path)||/\/conversation\//i.test(path);
+  const onTrustedOrigin=allowedOrigins.indexOf(String(location.origin||''))>=0;
+  const surface=(onChatPath||/\/conversation\//i.test(url)||/チャット|chat/i.test(title))?'chat':(/copilot/i.test(title)||onTrustedOrigin?'home':'unknown');
   const bodyPreview = String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-  const signinRequired = /(?:login|signin|sign-in|auth)/i.test(url) || (!input && !!signIn);
-  const editor=document.querySelector('#m365-chat-editor-target-element'), er=editor?editor.getBoundingClientRect():null;
-  let shadowHosts=0; for(const el of Array.from(document.querySelectorAll('*')).slice(0,5000)){if(el.shadowRoot)shadowHosts++;}
-  const composerReady=!!input&&!!(sendButton||attachElement||attachButton)&&surface==='chat';
-  return JSON.stringify({ ready: composerReady, inputVisible:!!input, sendExists:!!sendButton, attachExists:!!attachElement, attachButtonExists:!!attachButton, modelSwitcherExists:!!modelSwitcher, surface,
+  let host=''; try{host=String(location.hostname||'').toLowerCase();}catch(x){}
+  const authHost=/^(?:login\.microsoftonline\.com|login\.microsoft\.com|login\.live\.com|login\.windows\.net|account\.live\.com|account\.microsoft\.com|aadcdn\.msauth\.net)$/.test(host);
+  // 信頼オリジン上の URL は ?auth=2 / ?es=UnauthClick / login_hint= のようなクエリを持つので、
+  // URL の login/auth 判定は信頼オリジン外だけに使い、しかも URL 全体の部分一致ではなく
+  // パスのセグメントとクエリの「名前」を語単位で見る（UnauthClick の auth・クエリ値には反応しない）。
+  const authWordRe=/^(?:login|logon|logout|signin|signon|sign|auth|oauth|oauth2|oauth20|authorize|saml|saml2|sso|adfs|wsfed)$/i;
+  const hasAuthWord=s=>String(s||'').split(/[^a-z0-9]+/i).some(w=>authWordRe.test(w)||/^sign-?in$/i.test(w));
+  let authUrl=false;
+  try{
+    const segs=String(location.pathname||'').split('/').filter(Boolean);
+    authUrl=segs.some(s=>hasAuthWord(s.replace(/sign-in/ig,'signin')));
+    if(!authUrl){const names=[];try{new URLSearchParams(String(location.search||'')).forEach((v,k)=>names.push(k));}catch(x){}authUrl=names.some(n=>hasAuthWord(n));}
+  }catch(x){}
+  const inputEditable=!!input&&kEditable(input.el);
+  // 信頼オリジン上で編集できる入力欄が見えていれば、サインイン済み（未サインインのランディングの
+  // textarea#unauth-prompt-input は kFindInput が入力欄として採らない）。
+  const signinRequired = authHost || (!onTrustedOrigin && authUrl) || (!input && !!signIn);
+  const blocking=kBlockingDialog();
+  const editor=kFirst('#m365-chat-editor-target-element'), er=editor?editor.getBoundingClientRect():null;
+  const shadowHosts=kRoots.filter(r=>r&&r.nodeType===11).length;
+  const composerControls=!!(composerSend||composerAttach||composerFile);
+  const legacyReady=!!input&&!!(sendButton||attachElement||attachButton)&&surface==='chat';
+  const composerReady=!blocking&&(legacyReady||(inputEditable&&(onChatPath||onTrustedOrigin||composerControls)));
+  return JSON.stringify({ ready: composerReady, inputVisible:!!input, inputEditable, sendExists:!!sendButton, attachExists:!!attachElement, attachButtonExists:!!attachButton, modelSwitcherExists:!!modelSwitcher, surface,
+    composerSend, composerAttach, composerFile, attachLoading, onChatPath, onTrustedOrigin,
+    blocking: blocking?blocking.kind:'', blockingLabel: blocking?blocking.label:'',
     selector: input ? input.s : '', signin_required: signinRequired, url, title, bodyPreview,
-    buttons:document.querySelectorAll('button').length, editorExists:!!editor, editorRect:er?{w:Math.round(er.width),h:Math.round(er.height)}:null,
-    iframes:frameInfo.length, iframeInfo:frameInfo, shadowHosts:shadowHosts });
+    buttons:kAll('button').length, editorExists:!!editor, editorRect:er?{w:Math.round(er.width),h:Math.round(er.height)}:null,
+    iframes:frameInfo.length, iframeInfo:frameInfo, shadowHosts:shadowHosts, roots:kRoots.length });
 })()
 '@
-    $js = $tpl.Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings)).Replace('__FILE_SELS__',$fileSelsJson)
+    $js = (Expand-KoseiPageJs -Template $tpl).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings)).Replace('__FILE_SELS__',$fileSelsJson).Replace('__ALLOWED_ORIGINS__', (Get-KoseiTrustedCopilotOriginsJson -Settings $Settings))
     try {
         $raw = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 15
         return ($raw | ConvertFrom-Json)
@@ -1370,7 +1576,16 @@ function Format-KoseiCopilotScreenDiagnostic {
     $preview = ([string]$State.bodyPreview -replace '[\r\n]+',' ')
     if ($preview.Length -gt 200) { $preview = $preview.Substring(0, 200) }
     $frames='';try{$frames=($State.iframeInfo|ConvertTo-Json -Compress -Depth 4)}catch{}
-    return ('surface={0} url={1} title={2} bodyPreview={3} buttons={4} inputVisible={5} sendExists={6} attachExists={7} attachButtonExists={8} modelSwitcherExists={9} editorExists={10} editorRect={11} iframes={12} iframeInfo={13} shadowHosts={14}' -f [string]$State.surface,[string]$State.url,[string]$State.title,$preview,[string]$State.buttons,[string]$State.inputVisible,[string]$State.sendExists,[string]$State.attachExists,[string]$State.attachButtonExists,[string]$State.modelSwitcherExists,[string]$State.editorExists,($State.editorRect|ConvertTo-Json -Compress),[string]$State.iframes,$frames,[string]$State.shadowHosts)
+    return ('surface={0} url={1} title={2} bodyPreview={3} buttons={4} inputVisible={5} sendExists={6} attachExists={7} attachButtonExists={8} modelSwitcherExists={9} editorExists={10} editorRect={11} iframes={12} iframeInfo={13} shadowHosts={14} inputEditable={15} composerSend={16} composerAttach={17} composerFile={18} onChatPath={19} onTrustedOrigin={20} blocking={21} roots={22}' -f [string]$State.surface,[string]$State.url,[string]$State.title,$preview,[string]$State.buttons,[string]$State.inputVisible,[string]$State.sendExists,[string]$State.attachExists,[string]$State.attachButtonExists,[string]$State.modelSwitcherExists,[string]$State.editorExists,($State.editorRect|ConvertTo-Json -Compress),[string]$State.iframes,$frames,[string]$State.shadowHosts,[string]$State.inputEditable,[string]$State.composerSend,[string]$State.composerAttach,[string]$State.composerFile,[string]$State.onChatPath,[string]$State.onTrustedOrigin,[string]$State.blocking,[string]$State.roots)
+}
+
+# 自動では進められない画面状態の利用者向け案内。
+function Get-KoseiBlockingStateMessage {
+    param([string]$Kind)
+    switch ($Kind) {
+        'security_check_required' { return 'Copilotでセキュリティ確認（ロボットでないことの確認など）が表示されています。[Copilot画面を表示]から確認を済ませて、再実行してください。' }
+        default { return ('Copilot画面が操作できない状態です（' + $Kind + '）。[Copilot画面を表示]で状態を確認して、再実行してください。') }
+    }
 }
 
 function Wait-KoseiCopilotScreenReady {
@@ -1381,7 +1596,7 @@ function Wait-KoseiCopilotScreenReady {
         [scriptblock]$ShouldCancel = $null
     )
     $deadline = (Get-Date).AddSeconds([Math]::Max(10, $TimeoutSeconds))
-    $last = $null; $sw=[System.Diagnostics.Stopwatch]::StartNew(); $allDeadCount=0; $homeTransitionAttempted=$false
+    $last = $null; $sw=[System.Diagnostics.Stopwatch]::StartNew(); $allDeadCount=0; $homeTransitionAttempted=$false; $blockingCount=0; $signinSince=$null
     while ((Get-Date) -lt $deadline) {
         if ($ShouldCancel -and (& $ShouldCancel)) {
             return [pscustomobject]@{ ok=$false; cancelled=$true; signin_required=$false; state=$last; message='処理を中止しました。' }
@@ -1391,10 +1606,29 @@ function Wait-KoseiCopilotScreenReady {
             Write-KoseiLog ("準備ゲート通過 elapsedMs="+[int]$sw.ElapsedMilliseconds) 'INFO'
             return [pscustomobject]@{ ok=$true; cancelled=$false; signin_required=$false; state=$last; message='' }
         }
-        if ($last.signin_required -eq $true) {
+        # セキュリティ確認／CAPTCHA は自動で突破しない。一瞬だけ出る表示を誤検知しないよう3回連続で確定する。
+        if (-not [string]::IsNullOrWhiteSpace([string]$last.blocking)) { $blockingCount++ } else { $blockingCount = 0 }
+        if ($blockingCount -ge 3) {
+            $diag = Format-KoseiCopilotScreenDiagnostic -State $last
+            Write-KoseiLog ('準備ゲート不通過 reason=' + [string]$last.blocking + ' label=' + [string]$last.blockingLabel + ' elapsedMs=' + [int]$sw.ElapsedMilliseconds + ' ' + $diag) 'ERROR'
+            return [pscustomobject]@{ ok=$false; cancelled=$false; signin_required=$false; blocked=[string]$last.blocking; state=$last
+                message=(Get-KoseiBlockingStateMessage -Kind ([string]$last.blocking)) }
+        }
+        # ⚠️ 自動サインイン（SSO）はサインインページ（login.microsoftonline.com / login.live.com）を数秒通って戻る。
+        #    個人用 Copilot は /chat/ へ入れ直すたびに /login?es=SSR → login.* → 元のページを通る（実測 約2.7秒）。
+        #    一瞬の通過で止めないよう、サインイン要の状態が続いたときだけ確定する（セキュリティ確認と同じ考え方）。
+        $signin = Update-KoseiSigninWatch -Watch $signinSince -SigninRequired ($last.signin_required -eq $true)
+        $signinSince = $signin.watch
+        if ($signin.confirmed) {
             $diag = Format-KoseiCopilotScreenDiagnostic -State $last
             Write-KoseiLog ('準備ゲート不通過 reason=signin-required elapsedMs=' + [int]$sw.ElapsedMilliseconds + ' ' + $diag) 'ERROR'
             return [pscustomobject]@{ ok=$false; cancelled=$false; signin_required=$true; state=$last; message='Copilotへのサインインが必要です。[Copilot画面を表示]からサインインして、再実行してください。' }
+        }
+        # ⚠️ 猶予中は待つだけ。下の「ホームから新しいチャットへ」（ボタンが無ければ Page.navigate で /chat/ へ入れ直す）や
+        #    ウィンドウ状態リセットへ落とすと、SSO のリダイレクト途中（login.microsoftonline.com 等）を強制遷移で潰す。
+        if ($signin.pending) {
+            Start-Sleep -Milliseconds 500
+            continue
         }
         if([string]$last.surface -eq 'home' -and -not $homeTransitionAttempted){
             $homeTransitionAttempted=$true
@@ -1407,6 +1641,11 @@ function Wait-KoseiCopilotScreenReady {
     }
     if ($null -eq $last) { $last = Get-KoseiCopilotScreenState -WsUrl $WsUrl -Settings $Settings }
     $diag = Format-KoseiCopilotScreenDiagnostic -State $last
+    # 期限までサインイン要のまま（確定待ちの途中で期限が来た）なら、「準備できない」ではなくサインインを案内する。
+    if ($null -ne $signinSince -and $last.signin_required -eq $true) {
+        Write-KoseiLog ('準備ゲート不通過 reason=signin-required elapsedMs=' + [int]$sw.ElapsedMilliseconds + ' ' + $diag) 'ERROR'
+        return [pscustomobject]@{ ok=$false; cancelled=$false; signin_required=$true; state=$last; message='Copilotへのサインインが必要です。[Copilot画面を表示]からサインインして、再実行してください。' }
+    }
     # ⚠️ 最後まで画面を読めなかったのが接続（CDP応答タイムアウト・切断）のせいなら、「画面が準備できない」ではない。
     #    以前はここで「Copilot画面が準備できませんでした」を返し、ReviewJob はそれを画面の致命的失敗として
     #    ジョブごと止めていた（#233 の CDP 復旧＝窓の作り直しが一度も走らない）。止まったページ（閉じられない
@@ -1424,7 +1663,8 @@ function Get-KoseiMainText {
     param([Parameter(Mandatory=$true)][string]$WsUrl)
     # innerText はレイアウト結果を読む。タブが非アクティブ（別タブが手前）や最小化中は
     # レイアウトが更新されず空になることがあるため、textContent へ落とす。
-    $js = "(() => { const e = document.querySelector('main') || document.body; return (e && (e.innerText || e.textContent)) || ''; })()"
+    # 本体の document で読めなければ、same-origin iframe（再帰）の main/body も見る（チャットが iframe 内へ移った場合の保険）。
+    $js = "(() => { const e = document.querySelector('main') || document.body; const own = (e && (e.innerText || e.textContent)) || ''; if (own.trim()) return own; const seen = new Set(); const walk = (d, depth) => { if (!d || seen.has(d) || depth > 4) return ''; seen.add(d); for (const f of d.querySelectorAll('iframe,frame')) { let cd = null; try { cd = f.contentDocument; } catch (x) {} if (!cd) continue; const m = cd.querySelector('main') || cd.body; const t = (m && (m.innerText || m.textContent)) || ''; if (t.trim()) return t; const deeper = walk(cd, depth + 1); if (deeper) return deeper; } return ''; }; return walk(document, 0) || own; })()"
     $text = Invoke-KoseiCdpReadEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 20 -Label 'main-text'
     if ($null -eq $text) { return '' }
     return [string]$text
@@ -1437,39 +1677,102 @@ function Get-KoseiMainText {
 #    添付が進まなくなった窓では、チャットを変えても同じ壊れたJSが担当するので直らない。
 #    実測 2026-08-07: 同じパケットを3回取り直して3回とも同じ80秒タイムアウトになった。
 #    -HardReset を付けると Page.navigate でページごと入れ直す（JSの状態が消える）。
+# 新規チャットへ入れ直す URL。現在のページが信頼オリジン（例: 移行先 copilot.cloud.microsoft）なら
+# そのオリジンに設定URLのパスを付けて使う（m365 側へ戻して余計なリダイレクトを挟まない）。
+# 現在のオリジンが不明・信頼外なら設定URLそのもの。
+function Resolve-KoseiFreshChatUrl {
+    param([Parameter(Mandatory=$true)]$Settings, [AllowEmptyString()][string]$CurrentOrigin = '')
+    $configured = [string]$Settings.copilot_url
+    if ([string]::IsNullOrWhiteSpace($CurrentOrigin)) { return $configured }
+    if (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl $configured -ActualOrigin $CurrentOrigin -AdditionalOrigins @(Get-KoseiConfiguredTrustedOrigins -Settings $Settings))) { return $configured }
+    try {
+        $cfg = [Uri]$configured
+        $cur = [Uri]$CurrentOrigin
+        if ([string]$cfg.Host -ieq [string]$cur.Host -and [int]$cfg.Port -eq [int]$cur.Port) { return $configured }
+        $path = [string]$cfg.AbsolutePath
+        if ([string]::IsNullOrWhiteSpace($path) -or $path -eq '/') { $path = '/chat/' }
+        $origin = ([string]$CurrentOrigin).TrimEnd('/')
+        return ($origin + $path)
+    } catch { return $configured }
+}
+
+function Get-KoseiFreshChatNavigateUrl {
+    param([Parameter(Mandatory=$true)][string]$WsUrl, [Parameter(Mandatory=$true)]$Settings, [string]$CurrentOrigin = '')
+    $origin = $CurrentOrigin
+    if ([string]::IsNullOrWhiteSpace($origin)) {
+        try { $origin = [string](Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression '(() => location.origin)()' -TimeoutSeconds 10) } catch { $origin = '' }
+    }
+    return (Resolve-KoseiFreshChatUrl -Settings $Settings -CurrentOrigin $origin)
+}
+
 function Invoke-KoseiFreshChat {
     param([Parameter(Mandatory=$true)][string]$WsUrl, [Parameter(Mandatory=$true)]$Settings, [switch]$HardReset)
     if ($HardReset) {
-        Write-KoseiLog '新規チャット(HardReset): Page.navigate でページごと入れ直します' 'WARN'
-        $null = Invoke-KoseiCdpNavigate -WebSocketUrl $WsUrl -Url ([string]$Settings.copilot_url) -TimeoutSeconds 30
+        $navUrl = Get-KoseiFreshChatNavigateUrl -WsUrl $WsUrl -Settings $Settings
+        Write-KoseiLog ('新規チャット(HardReset): Page.navigate でページごと入れ直します url=' + $navUrl) 'WARN'
+        $null = Invoke-KoseiCdpNavigate -WebSocketUrl $WsUrl -Url $navUrl -TimeoutSeconds 30
         Start-Sleep -Seconds 3
         $null = Wait-KoseiCopilotInputReady -WsUrl $WsUrl -Settings $Settings -TimeoutSeconds $script:KoseiCopilotWarmupWaitTimeoutSeconds
         return [pscustomobject]@{ clicked = $true; label = 'HardReset(Page.navigate)'; hardReset = $true }
     }
+    # ⚠️ 新規チャット候補（2026-12 改訂・個人用 Copilot の実測）:
+    #    以前は [tabindex] を含む全要素を拾い、文言に「チャット/chat」を含むだけで +80 していた。
+    #    そのためサイドバーの履歴セクション開閉「チャット」、コンポーザーの「新しいボイス チャットを開始」
+    #    （音声チャットが始まる）、ページ全体のラッパー div[tabindex="-1"] が候補になった。
+    #    いまは a / button / role=button だけを見て、data-testid の new-chat 系・文言の「新しいチャット/New chat」・
+    #    「新しいチャット」と名乗る /chat へのリンクだけを候補にする。ボイス・一時的なチャット・履歴・検索・共有は除く。
+    #    見つからなければ Page.navigate（下）で入れ直す。
+    # already_fresh: すでに /chat（会話IDなし）で、会話・添付・入力が空の新規画面なら押さずにそのまま使う。
+    # untrusted_origin: 信頼オリジン外（サインインページ・別サイト）のタブでは何も押さない。
+    #    そのページの「新しいチャット」らしき要素は Copilot のものではない。
     $js = @'
 (() => {
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const docs=[document];for(const f of document.querySelectorAll('iframe')){try{if(f.contentDocument)docs.push(f.contentDocument);}catch(e){}}
-  const buttons = docs.flatMap(d=>Array.from(d.querySelectorAll('button, [role="button"], a, [tabindex]')));
+  const inputSels = __INPUT_SELS__;
+  const allowedOrigins = __ALLOWED_ORIGINS__;
+/*__KOSEI_DOM__*/
+  const origin = String(location.origin||'');
+  if (allowedOrigins.indexOf(origin) < 0) {
+    return JSON.stringify({ clicked: false, untrustedOrigin: true, label: 'untrusted_origin', origin, candidates: [] });
+  }
+  let path = ''; try { path = String(location.pathname||''); } catch (x) {}
+  const exclude = /その他|履歴|検索|ライブラリ|削除|共有|delete|remove|share|more|history|search|library|一時的|フィードバック|temporary|ephemeral|feedback|ボイス|voice|音声|マイク|microphone|dictat|ディクテーション|折りたた|展開|collapse|expand/i;
+  // 空の新規画面か（会話・添付・入力・一時的なチャットの有効化がない /chat）。
+  const onFreshPath = /^\/chat\/?$/i.test(path);
+  const messageCount = kAll('[data-testid="markdown-reply"],[data-testid="chatQuestion"],.fai-UserMessage,.fai-CopilotMessage,[data-content="ai-message"],[data-message-author-role]').length;
+  const attachmentCount = kAll('[data-overflow-item="true"][aria-label],.fx-Attachment,.fai-BebopAttachment,.fai-Attachment').length;
+  const hit = kFindInput(inputSels);
+  const inputText = hit ? String((hit.el.value !== undefined && hit.el.tagName && /^(?:TEXTAREA|INPUT)$/i.test(hit.el.tagName)) ? hit.el.value : (hit.el.innerText || hit.el.textContent || '')).replace(/[​-‍﻿\s]+/g, '') : '';
+  const temporaryOn = kAll('button,[role="button"],[role="switch"],[role="menuitemcheckbox"]').some(b => /一時的|temporary|ephemeral/i.test(kLabelOf(b)) && (b.getAttribute('aria-pressed') === 'true' || b.getAttribute('aria-checked') === 'true'));
+  if (onFreshPath && hit && kEditable(hit.el) && messageCount === 0 && attachmentCount === 0 && !inputText && !temporaryOn) {
+    return JSON.stringify({ clicked: false, alreadyFresh: true, label: 'already_fresh', origin, candidates: [] });
+  }
+  const buttons = kAll('a, button, [role="button"]');
   const candidates=[];
   for (const b of buttons) {
-    const label = (b.getAttribute('aria-label') || b.title || b.textContent || '').trim();
-    if (!label) continue;
+    if (kIsTextEntry(b)) continue;
+    const label = String(b.getAttribute('aria-label') || b.title || b.textContent || '').replace(/\s+/g, ' ').trim();
+    const testId = String(b.getAttribute('data-testid') || b.getAttribute('data-test-id') || b.id || '');
+    if (!label && !testId) continue;
+    if (exclude.test(label + ' ' + testId)) continue;
+    const href = String(b.getAttribute('href') || '');
     let score = 0;
+    // 属性（data-testid）を文言より優先する。UI言語や文言の変更に左右されない。
+    if (/new[-_]?chat|new[-_]?conversation|start[-_]?new[-_]?chat/i.test(testId)) score += 1500;
     if (/^(新しいチャット|New chat)$/i.test(label)) score += 1000;
     else if (/新しいチャット|New chat/i.test(label)) score += 400;
-    else if (/チャット|chat/i.test(label)) score += 80;
-    if (/その他|履歴|検索|ライブラリ|削除|共有|delete|remove|share|more|history|search|library/i.test(label)) score -= 1200;
+    // 「新しいチャット」と名乗る /chat へのリンク（会話・一覧ではない）を少し優先する（サイドバーの開閉どちらでも残る）。
+    if (score > 0 && /^\/chat(?:\/)?(?:[?#]|$)/i.test(href) && !/\/(?:all|conversation)\b/i.test(href)) score += 200;
     if (score <= 0) continue;
     if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
     if (!visible(b)) continue;
     const r=b.getBoundingClientRect();candidates.push({el:b,label,score,rect:{x:r.x,y:r.y,w:r.width,h:r.height}});
   }
   candidates.sort((a,b)=>b.score-a.score);const best=candidates[0];
-  if (best) { best.el.click(); return JSON.stringify({ clicked: true, label: best.label.slice(0,80), score:best.score, rect:best.rect, candidates:candidates.slice(0,6).map(x=>({label:x.label.slice(0,80),score:x.score,rect:x.rect})) }); }
-  return JSON.stringify({ clicked: false, candidates:[] });
+  if (best) { best.el.click(); return JSON.stringify({ clicked: true, label: best.label.slice(0,80), score:best.score, rect:best.rect, origin, candidates:candidates.slice(0,6).map(x=>({label:x.label.slice(0,80),score:x.score,rect:x.rect})) }); }
+  return JSON.stringify({ clicked: false, origin, candidates:[] });
 })()
 '@
+    $js = (Expand-KoseiPageJs -Template $js).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings)).Replace('__ALLOWED_ORIGINS__', (Get-KoseiTrustedCopilotOriginsJson -Settings $Settings))
     # ⚠️ 前の回答の描画直後などでページがふさがり、クリックの式が応答タイムアウトになることがある。
     #    ここで投げるとパケットが送信前にエラーになる（実機で「CDP応答タイムアウト：Runtime.evaluate」）。
     #    「新しいチャット」は遅れてクリックされても、下の Page.navigate と重なっても行き着く先は同じ
@@ -1483,10 +1786,22 @@ function Invoke-KoseiFreshChat {
         Write-KoseiLog ('新規チャットボタンのクリックが応答タイムアウト。Page.navigateで初期化します: ' + $_.Exception.Message) 'WARN'
         $result = [pscustomobject]@{ clicked = $false; candidates = @(); timedOut = $true }
     }
+    if ($result.alreadyFresh -eq $true) {
+        Write-KoseiLog '新規チャット: すでに空の新しいチャット画面のためクリックしません（already_fresh）' 'INFO'
+        return $result
+    }
+    if ($result.untrustedOrigin -eq $true) {
+        # クリックも Page.navigate もしない。サインイン途中（SSO のリダイレクト）を潰さず、準備は呼び出し側のゲートに任せる。
+        Write-KoseiLog ('新規チャット: 信頼外のオリジンのためクリックしません origin=' + [string]$result.origin) 'WARN'
+        return [pscustomobject]@{ clicked=$false; ok=$false; untrustedOrigin=$true; reason='untrusted_origin'; label='untrusted_origin'; origin=[string]$result.origin; candidates=@()
+            message=('新しいチャットを開けませんでした。Copilot以外のページが表示されています（origin=' + [string]$result.origin + '）。') }
+    }
     if (-not $result.clicked) {
         # ボタンが見つからない場合はCopilot URLへ再ナビゲート
-        Write-KoseiLog '新規チャットボタン未検出のためPage.navigateで初期化' 'WARN'
-        $null = Invoke-KoseiCdpNavigate -WebSocketUrl $WsUrl -Url ([string]$Settings.copilot_url) -TimeoutSeconds 20
+        # クリックの式が返した現在のオリジンを使う（応答タイムアウト時は不明なので設定URL）。ここで追加の評価はしない。
+        $navUrl = Resolve-KoseiFreshChatUrl -Settings $Settings -CurrentOrigin ([string]$result.origin)
+        Write-KoseiLog ('新規チャットボタン未検出のためPage.navigateで初期化 url=' + $navUrl) 'WARN'
+        $null = Invoke-KoseiCdpNavigate -WebSocketUrl $WsUrl -Url $navUrl -TimeoutSeconds 20
     }
     Start-Sleep -Milliseconds 800
     return $result
@@ -1620,8 +1935,11 @@ function Get-KoseiAttachmentSnapshot {
     $tpl = @'
 (() => {
   const itemSels = __ITEM_SELS__, nameSels = __NAME_SELS__, listSels = __LIST_SELS__, expectedNames = __EXPECTED_NAMES__;
+/*__KOSEI_DOM__*/
+  // 日本語 aria-label は完全一致にしない（「添付ファイル」「添付ファイル (2)」などの揺れを吸収する）。
   const semanticListSels = [
     '[focusgroup^="toolbar"][aria-label="添付ファイル"]',
+    '[focusgroup^="toolbar"][aria-label*="添付"]',
     '[focusgroup^="toolbar"][aria-label*="attach" i]'
   ];
   const semanticItemSel = '[data-overflow-item="true"][aria-label]';
@@ -1705,12 +2023,29 @@ function Get-KoseiAttachmentSnapshot {
   // 現行M365の .fai-BebopLiteChatInput__attachments は複数チップを包むだけの
   // aggregate wrapper。これを1アイテムとして数えると一対一照合がタイムアウトするため、
   // semantic item の子を持つ wrapper は候補から除外する。
+  // 複数形・List の入れ物（fai-BebopLiteChatInput__attachments / fai-AttachmentList など）は、
+  // 子チップが無い空のときもチップではない（実測 2026-12: 添付0件の /chat に空の __attachments が残り、
+  // [class*="Attachment" i] の fallback で名前なし1件と数えて毎パケット「残留添付を削除」していた）。
+  const aggregateClassRe = /(?:attachments|attachment-?list)$/i;
   const isAggregateWrapper = x => {
     if (!x || !x.matches) return false;
     try { if (x.matches(semanticItemSel)) return false; } catch {}
+    try { if (String(x.getAttribute('class') || '').split(/\s+/).some(c => aggregateClassRe.test(c))) return true; } catch {}
     try { return !!x.querySelector(semanticItemSel); } catch { return false; }
   };
   const isItemCandidate = x => !!x && !isAggregateWrapper(x);
+  // 汎用 fallback（クラス名の部分一致など）では、子要素・文字・名前の入りうる属性（title / aria-* / data-*）の
+  // どれも無い空ノードをチップにしない。
+  const isEmptyNode = x => {
+    try {
+      if (x.children && x.children.length) return false;
+      if (clean(x.textContent)) return false;
+      for (const attr of x.getAttributeNames()) {
+        if ((attr === 'title' || attr.startsWith('aria-') || attr.startsWith('data-')) && clean(x.getAttribute(attr))) return false;
+      }
+      return true;
+    } catch { return false; }
+  };
   // querySelectorAll() は root 自身を含めない。現行M365では semantic list selector が
   // 個々の添付チップ自身に一致することがあるため、root も同じ判定経路に含める。
   const queryIncludingRoot = (root, selector) => {
@@ -1735,8 +2070,7 @@ function Get-KoseiAttachmentSnapshot {
     }
     return { found: [], sel: '' };
   };
-  const docs = [document];
-  for (const frame of document.querySelectorAll('iframe')) { try { if (frame.contentDocument) docs.push(frame.contentDocument); } catch {} }
+  const docs = kDocs.length ? kDocs : [document];
   let list = null, usedListSelector = '';
   for (const doc of docs) {
     const result = pick(doc, [...new Set([...listSels, ...semanticListSels])]);
@@ -1748,10 +2082,10 @@ function Get-KoseiAttachmentSnapshot {
   const appendVisibleNodes = (selector, seen) => {
     if (!selector) return 0;
     let found = [];
-    try { found = queryIncludingRoot(scope, selector).filter(x => strict(x) && isItemCandidate(x)); } catch {}
+    try { found = queryIncludingRoot(scope, selector).filter(x => strict(x) && isItemCandidate(x) && !isEmptyNode(x)); } catch {}
     if (!found.length) {
       try {
-        found = queryIncludingRoot(scope, selector).filter(x => loose(x) && isItemCandidate(x));
+        found = queryIncludingRoot(scope, selector).filter(x => loose(x) && isItemCandidate(x) && !isEmptyNode(x));
         if (found.length) laxUsed = true;
       } catch {}
     }
@@ -1791,10 +2125,13 @@ function Get-KoseiAttachmentSnapshot {
       || el.querySelector('[role="progressbar"],progress,[aria-busy="true"],[class*="progress" i],[class*="spinner" i]'));
     return { name: names[0] || '', names, live: liveEl ? clean(liveEl.textContent) : '', busy };
   });
-  return JSON.stringify({ count: items.length, items, usedItemSelector, usedListSelector, laxUsed, listHtml: list ? list.outerHTML.slice(0, 4000) : '' });
+  // アップロード失敗は チップの aria-live だけでなく、画面上の [role="alert"] に出ることがある。
+  let alerts = [];
+  try { alerts = kAll('[role="alert"]').filter(kShown).map(a => clean(a.innerText || a.textContent)).filter(Boolean).map(t => t.slice(0, 200)).slice(0, 5); } catch {}
+  return JSON.stringify({ count: items.length, items, usedItemSelector, usedListSelector, laxUsed, alerts, listHtml: list ? list.outerHTML.slice(0, 4000) : '' });
 })()
 '@
-    $js = $tpl.
+    $js = (Expand-KoseiPageJs -Template $tpl).
         Replace('__ITEM_SELS__', (& $toJsonArray $itemSels)).
         Replace('__NAME_SELS__', (& $toJsonArray $nameSels)).
         Replace('__LIST_SELS__', (& $toJsonArray $listSels)).
@@ -1838,6 +2175,219 @@ function Test-KoseiAttachmentSnapshotHasName {
     return $false
 }
 
+# file input の探索順（2026-12 改訂。既存の経路を先頭に残し、後ろへフォールバックを足す）:
+#   1. 設定 file_input（既定 #upload-file-button）           … DOM.querySelector（本体 document）
+#   2. 設定 file_input_fallback                              … DOM.querySelector
+#   3. ページ内JS（same-origin iframe・open Shadow DOM も辿る）:
+#        設定セレクタ → コンポーザー内 input[type=file] → accept が添付する拡張子（.txt/.pdf）に合うもの
+#        → accept 無指定・ワイルドカードのもの（いずれもコンポーザーに最も近いもの）
+#   4. それでも無ければ、添付ボタンを押して Page.fileChooserOpened を受け、その backendNodeId へ設定する
+#      （file input が「+」メニュー展開後に動的生成される UI 向け。ネイティブのファイル選択画面は出さない）
+$script:KoseiFileInputSearchJs = @'
+(() => {
+  const sels = __FILE_SELS__, inputSels = __INPUT_SELS__, ext = __FILE_EXT__;
+/*__KOSEI_DOM__*/
+  for (const s of sels) { if (!s) continue; const e = kFirst(s); if (e) return e; }
+  const hit = kFindInput(inputSels);
+  const composer = hit ? kComposer(hit.el) : null;
+  if (composer) { try { const e = composer.querySelector('input[type="file"]'); if (e && !e.disabled) return e; } catch (x) {} }
+  const files = kAll('input[type="file"]').filter(e => !e.disabled);
+  if (!files.length) return null;
+  const acceptOf = e => String(e.getAttribute('accept') || '').toLowerCase();
+  const acceptOk = e => { const a = acceptOf(e); if (!a) return false; if (ext && a.indexOf(ext) >= 0) return true; if (ext === '.txt' || ext === '.md') return /text\/(?:plain|markdown|\*)/.test(a); if (ext === '.pdf') return /application\/pdf|\bpdf\b/.test(a); return false; };
+  const permissive = e => { const a = acceptOf(e).trim(); return !a || a.indexOf('*/*') >= 0; };
+  const anchor = composer || (hit && hit.el) || null;
+  const chainOf = n => { const s = []; for (let e = n; e; e = e.parentNode || (e.host || null)) s.push(e); return s; };
+  const closeness = f => { if (!anchor) return 0; const mine = new Set(chainOf(anchor)); const chain = chainOf(f); for (let i = 0; i < chain.length; i++) { if (mine.has(chain[i])) return chain.length - i; } return 0; };
+  const nearest = list => { let best = null, score = -1; for (const f of list) { const c = closeness(f); if (c > score) { best = f; score = c; } } return best; };
+  return nearest(files.filter(acceptOk)) || nearest(files.filter(permissive));
+})()
+'@
+
+$script:KoseiFileChooserClickJs = @'
+(async () => {
+  const inputSels = __INPUT_SELS__;
+/*__KOSEI_DOM__*/
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const hit = kFindInput(inputSels);
+  const composer = hit ? kComposer(hit.el) : null;
+  const inputEl = hit ? hit.el : null;
+  // 添付ボタン: 個人用／新しい M365 の「+」（data-testid=PlusMenuButton「ソースの追加と管理」）を最優先。
+  // 読み込み中（PlusMenuButtonLoading・aria-busy・disabled）や入力欄直後の仮ボタン（chat-input-attach-button「追加」）なら
+  // 確定するまで少し待つ（実測: 仮ボタン→Loading→PlusMenuButton まで約3.4秒）。
+  const pick = () => {
+    const pools = [];
+    if (composer) pools.push(Array.from(composer.querySelectorAll('button,[role="button"]')));
+    pools.push(kAll('button,[role="button"]'));
+    let pending = null;
+    for (const pool of pools) {
+      const cands = pool.filter(b => kShown(b) && kIsRealButton(b, inputEl)).map(b => ({ b, st: kAttachButtonState(b) })).filter(x => x.st);
+      const ready = cands.find(x => x.st === 'ready' && String(x.b.getAttribute('data-testid') || '') === 'PlusMenuButton') || cands.find(x => x.st === 'ready');
+      if (ready) return { btn: ready.b, pending: false };
+      if (!pending) pending = cands.find(x => x.st === 'loading' || x.st === 'placeholder') || null;
+    }
+    return { btn: null, pending: !!pending };
+  };
+  let got = pick();
+  for (let i = 0; i < 24 && !got.btn && got.pending; i++) { await sleep(250); got = pick(); }
+  let btn = got.btn;
+  // 待っても確定しないとき、押せる仮ボタン（chat-input-attach-button「追加」もメニューボタン）があれば最後の手段として押す。
+  if (!btn) { const ph = kAll('button,[role="button"]').find(b => kShown(b) && kIsRealButton(b, inputEl) && kAttachButtonState(b) === 'placeholder' && !b.disabled && b.getAttribute('aria-disabled') !== 'true'); if (ph) btn = ph; }
+  if (!btn) return JSON.stringify({ clicked: false, reason: got.pending ? 'attach-button-loading' : 'attach-button-not-found', composer: !!composer });
+  btn.click();
+  await sleep(1500);
+  // メニューが開いた場合は「このデバイスからアップロード」系の項目を押す（クラウド上のファイル選択は避ける）。
+  const items = kAll('[role="menuitem"],[role="menuitemradio"],[role="option"]').filter(m => kShown(m));
+  const cloudRe = /onedrive|sharepoint|クラウド|cloud/i;
+  const deviceRe = /このデバイス|デバイスから|コンピューター|from (?:this )?(?:device|computer)|upload from (?:this )?(?:device|computer)/i;
+  const uploadRe = /ファイルのアップロード|ファイルをアップロード|アップロード|upload/i;
+  const item = items.find(m => deviceRe.test(kLabelOf(m)) && !cloudRe.test(kLabelOf(m))) || items.find(m => uploadRe.test(kLabelOf(m)) && !cloudRe.test(kLabelOf(m)));
+  if (item) { item.click(); await sleep(1500); }
+  return JSON.stringify({ clicked: true, label: kLabelOf(btn).slice(0, 60), menuClicked: !!item, menuLabel: item ? kLabelOf(item).slice(0, 60) : '' });
+})()
+'@
+
+# 添付ボタン・file input の準備状態（同期・読み取りのみ）。個人用／新しい M365 Copilot は入力欄が出た直後
+# 「追加」の仮ボタン（chat-input-attach-button）だけで <input id="upload-file-button" type="file"> がまだ無い。
+# 約2.6秒後に file input が出て、ボタンが PlusMenuButtonLoading（aria-busy・disabled）→ PlusMenuButton と確定する（実測 2026-12）。
+$script:KoseiAttachReadinessJs = @'
+(() => {
+  /* kosei-attach-ready */
+  const sels = __FILE_SELS__;
+/*__KOSEI_DOM__*/
+  let fileInput = false;
+  for (const s of sels) { if (!s) continue; try { const e = kFirst(s); if (e && !e.disabled) { fileInput = true; break; } } catch (x) {} }
+  if (!fileInput) fileInput = kAll('input[type="file"]').some(e => !e.disabled);
+  const states = kAll('button,[role="button"]').filter(visible).map(kAttachButtonState).filter(Boolean);
+  return JSON.stringify({ fileInput, loading: states.indexOf('loading') >= 0, placeholder: states.indexOf('placeholder') >= 0, ready: states.indexOf('ready') >= 0 });
+})()
+'@
+
+function Get-KoseiFileInputSearchExpression {
+    param([Parameter(Mandatory=$true)]$Settings, [Parameter(Mandatory=$true)][string]$File, [string[]]$Selectors = @())
+    $sels = @($Selectors | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    $selsJson = ConvertTo-KoseiJsonStringArray -Values $sels
+    $ext = ([string][System.IO.Path]::GetExtension($File)).ToLowerInvariant()
+    return (Expand-KoseiPageJs -Template $script:KoseiFileInputSearchJs).Replace('__FILE_SELS__', $selsJson).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings)).Replace('__FILE_EXT__', (ConvertTo-KoseiJsString $ext))
+}
+
+# ページ内JSで file input を探し、見つかれば nodeId を返す（無ければ 0）。同じソケットで実行する（規約3）。
+function Find-KoseiFileInputNodeOnSocket {
+    param([Parameter(Mandatory=$true)]$WebSocket, [Parameter(Mandatory=$true)]$Settings, [Parameter(Mandatory=$true)][string]$File, [string[]]$Selectors = @())
+    $expr = Get-KoseiFileInputSearchExpression -Settings $Settings -File $File -Selectors $Selectors
+    $ev = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'Runtime.evaluate' -Params @{ expression=$expr; returnByValue=$false; userGesture=$true } -TimeoutSeconds 15
+    $objectId = ''
+    if (-not $ev.error -and $ev.result -and $ev.result.result) { $objectId = [string]$ev.result.result.objectId }
+    if ([string]::IsNullOrWhiteSpace($objectId)) { return 0 }
+    $rq = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'DOM.requestNode' -Params @{ objectId=$objectId } -TimeoutSeconds 15
+    if ($rq.error -or -not $rq.result) { return 0 }
+    return [int]$rq.result.nodeId
+}
+
+# file input が DOM に無いときの最後の手段。ファイル選択画面の横取りを有効にしてから添付ボタンを押し、
+# Page.fileChooserOpened の backendNodeId へ直接ファイルを設定する。
+# ⚠️ 横取りを有効にできない（Page.enable が返らない等）ときはボタンを押さない。押すとネイティブの
+#    ファイル選択画面が開いてページが止まる。
+# 戻り値: [pscustomobject]@{ ok; requested; via; detail }。requested=$true は DOM.setFileInputFiles を送った後（再試行禁止）。
+function Invoke-KoseiFileChooserAttachOnSocket {
+    param([Parameter(Mandatory=$true)]$WebSocket, [Parameter(Mandatory=$true)]$Settings, [Parameter(Mandatory=$true)][string]$File, [string[]]$Selectors = @())
+    $result = [pscustomobject]@{ ok=$false; requested=$false; via=''; detail='' }
+    $intercepting = $false
+    try {
+        try {
+            $en = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'Page.enable' -TimeoutSeconds 5
+            if ($en.error) { $result.detail = 'Page.enable error'; return $result }
+            $ic = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'Page.setInterceptFileChooserDialog' -Params @{ enabled = $true } -TimeoutSeconds 5
+            if ($ic.error) { $result.detail = 'setInterceptFileChooserDialog error: ' + ($ic.error | ConvertTo-Json -Compress); return $result }
+            $intercepting = $true
+        } catch { $result.detail = 'file chooser interception unavailable: ' + $_.Exception.Message; return $result }
+        # ボタンを押す前に送信先を確かめる（押した後にファイルを渡す先も同じソケットで再確認する）。
+        $null = Assert-KoseiTrustedCopilotOriginOnSocket -WebSocket $WebSocket -Settings $Settings
+        $chooser = @{ backendNodeId = 0 }
+        $onEvent = {
+            param($evt)
+            if ([string]$evt.method -eq 'Page.fileChooserOpened' -and $chooser.backendNodeId -le 0) {
+                try { $chooser.backendNodeId = [int]$evt.params.backendNodeId } catch {}
+            }
+        }
+        $clickExpr = (Expand-KoseiPageJs -Template $script:KoseiFileChooserClickJs).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
+        $click = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'Runtime.evaluate' -Params @{ expression=$clickExpr; awaitPromise=$true; returnByValue=$true; userGesture=$true } -TimeoutSeconds 20 -OnEvent $onEvent
+        $clickInfo = ''
+        try { $clickInfo = [string]$click.result.result.value } catch {}
+        $result.detail = $clickInfo
+        if ($chooser.backendNodeId -gt 0) {
+            $null = Assert-KoseiTrustedCopilotOriginOnSocket -WebSocket $WebSocket -Settings $Settings
+            $result.requested = $true
+            $r = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'DOM.setFileInputFiles' -Params @{ backendNodeId = $chooser.backendNodeId; files = @([string]$File) }
+            if ($r.error) { throw ('DOM.setFileInputFiles(fileChooser) failed: ' + ($r.error | ConvertTo-Json -Compress)) }
+            $result.ok = $true; $result.via = 'file-chooser'
+            return $result
+        }
+        # 選択画面の通知は無いが、ボタンを押したことで input が生成されたかもしれない。
+        $nodeId = Find-KoseiFileInputNodeOnSocket -WebSocket $WebSocket -Settings $Settings -File $File -Selectors $Selectors
+        if ($nodeId -gt 0) {
+            $null = Assert-KoseiTrustedCopilotOriginOnSocket -WebSocket $WebSocket -Settings $Settings
+            $result.requested = $true
+            $r = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'DOM.setFileInputFiles' -Params @{ nodeId = $nodeId; files = @([string]$File) }
+            if ($r.error) { throw ('DOM.setFileInputFiles(dynamic input) failed: ' + ($r.error | ConvertTo-Json -Compress)) }
+            $result.ok = $true; $result.via = 'dynamic-input'
+            return $result
+        }
+        # 何も起きなかったら開いたメニューを閉じておく。
+        try { $null = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'Runtime.evaluate' -Params @{ expression="(() => { const o={key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}; const t=document.activeElement||document.body; t.dispatchEvent(new KeyboardEvent('keydown',o)); t.dispatchEvent(new KeyboardEvent('keyup',o)); return true; })()"; returnByValue=$true } -TimeoutSeconds 5 } catch {}
+        return $result
+    } finally {
+        if ($intercepting -and [string]$WebSocket.State -eq 'Open') {
+            try { $null = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'Page.setInterceptFileChooserDialog' -Params @{ enabled = $false } -TimeoutSeconds 5 } catch {}
+        }
+    }
+}
+
+# 添付ボタンの読み込み（仮ボタン・PlusMenuButtonLoading）が終わり、file input が出るまで短く待つ（同じソケット・読み取りのみ）。
+# ⚠️ 待つのは「読み込み中の印がある間」だけ。印が無い UI（file input が「+」メニュー展開後に作られる等）では待たずに戻る。
+#    file input が出ても仮ボタンのままなら、Loading への切り替わり（実測 約0.3秒後）を短く見届けてから戻る。
+# 戻り値: [pscustomobject]@{ fileInput; loading; placeholder; waitedMs; polls; timedOut }
+$script:KoseiAttachControlWaitSeconds = 15
+$script:KoseiAttachPlaceholderSettleMs = 1500
+function Wait-KoseiAttachControlReadyOnSocket {
+    param([Parameter(Mandatory=$true)]$WebSocket, [Parameter(Mandatory=$true)]$Settings, [string[]]$Selectors = @(),
+        [int]$TimeoutSeconds = $script:KoseiAttachControlWaitSeconds)
+    $sels = @($Selectors | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    $expr = (Expand-KoseiPageJs -Template $script:KoseiAttachReadinessJs).Replace('__FILE_SELS__', (ConvertTo-KoseiJsonStringArray -Values $sels))
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $settle = $null
+    $polls = 0
+    $state = $null
+    while ($true) {
+        $polls++
+        $state = $null
+        try {
+            $ev = Invoke-KoseiCdpOnSocket -WebSocket $WebSocket -Method 'Runtime.evaluate' -Params @{ expression=$expr; returnByValue=$true } -TimeoutSeconds 15
+            if (-not $ev.error -and $ev.result -and $ev.result.result -and -not $ev.result.exceptionDetails) { $state = ([string]$ev.result.result.value) | ConvertFrom-Json }
+        } catch {
+            # 応答タイムアウトは呼び出し側の「張り直して1回やり直す」に任せる。それ以外は待たずに従来の探索へ進む。
+            if (Test-KoseiCdpResponseTimeout -ErrorRecord $_) { throw }
+            $state = $null
+        }
+        if ($null -eq $state) {
+            return [pscustomobject]@{ fileInput=$false; loading=$false; placeholder=$false; waitedMs=[int]$sw.ElapsedMilliseconds; polls=$polls; timedOut=$false; unknown=$true }
+        }
+        $fileInput = [bool]$state.fileInput; $loading = [bool]$state.loading; $placeholder = [bool]$state.placeholder
+        $pending = $loading -or ($placeholder -and -not $fileInput)
+        if (-not $pending -and $fileInput -and $placeholder) {
+            if ($null -eq $settle) { $settle = [System.Diagnostics.Stopwatch]::StartNew() }
+            if ($settle.ElapsedMilliseconds -lt [int]$script:KoseiAttachPlaceholderSettleMs) { $pending = $true }
+        }
+        if (-not $pending) {
+            return [pscustomobject]@{ fileInput=$fileInput; loading=$loading; placeholder=$placeholder; waitedMs=[int]$sw.ElapsedMilliseconds; polls=$polls; timedOut=$false; unknown=$false }
+        }
+        if ($sw.Elapsed.TotalSeconds -ge [double]$TimeoutSeconds) {
+            return [pscustomobject]@{ fileInput=$fileInput; loading=$loading; placeholder=$placeholder; waitedMs=[int]$sw.ElapsedMilliseconds; polls=$polls; timedOut=$true; unknown=$false }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
 function Invoke-KoseiSetFileInputFile {
     param(
         [Parameter(Mandatory=$true)][string]$WsUrl,
@@ -1854,33 +2404,39 @@ function Invoke-KoseiSetFileInputFile {
         try {
             $ws = Connect-KoseiWebSocket -WebSocketUrl $WsUrl
             $null = Invoke-KoseiCdpOnSocket -WebSocket $ws -Method 'DOM.enable'
+            # 入力欄が出た直後は file input がまだ無い／添付ボタンが読み込み中のことがある（個人用 Copilot 実測）。
+            # 読み込み中の印がある間だけ待ってから、DOM を取り直して探す（待った後のノードは作り直されている可能性がある）。
+            $ready = Wait-KoseiAttachControlReadyOnSocket -WebSocket $ws -Settings $Settings -Selectors @($selector, $fallback)
+            if ($ready.waitedMs -ge 500 -or $ready.timedOut) {
+                Write-KoseiLog ("添付ボタンの読み込み完了を待機 waitedMs=" + [int]$ready.waitedMs + " fileInput=" + [string]$ready.fileInput + " loading=" + [string]$ready.loading + " placeholder=" + [string]$ready.placeholder + " timedOut=" + [string]$ready.timedOut) 'INFO'
+            }
             $r = Invoke-KoseiCdpOnSocket -WebSocket $ws -Method 'DOM.getDocument' -Params @{ depth = 1 }
             if ($r.error) { throw ('DOM.getDocument failed: ' + ($r.error | ConvertTo-Json -Compress)) }
             $rootId = [int]$r.result.root.nodeId
             $nodeId = 0
+            $via = ''
             foreach ($sel in @($selector, $fallback)) {
                 if ([string]::IsNullOrWhiteSpace([string]$sel)) { continue }
                 $r = Invoke-KoseiCdpOnSocket -WebSocket $ws -Method 'DOM.querySelector' -Params @{ nodeId = $rootId; selector = [string]$sel }
                 $found = 0
                 if (-not $r.error -and $r.result -and $r.result.nodeId) { $found = [int]$r.result.nodeId }
-                if ($found -gt 0) { $nodeId = $found; break }
+                if ($found -gt 0) { $nodeId = $found; $via = 'selector:' + [string]$sel; break }
             }
             if ($nodeId -le 0) {
-                # same-origin iframe 内へ移動した file input を Runtime から取得する。
-                $selsJson = ConvertTo-Json -InputObject @($selector, $fallback) -Compress
-                $expr = "(() => { const sels=$selsJson,docs=[document]; for(const f of document.querySelectorAll('iframe')){try{if(f.contentDocument)docs.push(f.contentDocument)}catch(e){}} for(const d of docs)for(const s of sels){const e=d.querySelector(s);if(e)return e;} return null; })()"
-                $ev = Invoke-KoseiCdpOnSocket -WebSocket $ws -Method 'Runtime.evaluate' -Params @{ expression=$expr; returnByValue=$false; userGesture=$true } -TimeoutSeconds 15
-                $objectId = ''
-                if (-not $ev.error -and $ev.result -and $ev.result.result) { $objectId = [string]$ev.result.result.objectId }
-                if (-not [string]::IsNullOrWhiteSpace($objectId)) {
-                    $rq = Invoke-KoseiCdpOnSocket -WebSocket $ws -Method 'DOM.requestNode' -Params @{ objectId=$objectId } -TimeoutSeconds 15
-                    if (-not $rq.error) { $nodeId = [int]$rq.result.nodeId }
+                # same-origin iframe / Shadow DOM 内、またはセレクタが変わった file input をページ内JSで探す。
+                $nodeId = Find-KoseiFileInputNodeOnSocket -WebSocket $ws -Settings $Settings -File $File -Selectors @($selector, $fallback)
+                if ($nodeId -gt 0) { $via = 'runtime-search' }
+            }
+            if ($nodeId -le 0) {
+                $chooser = Invoke-KoseiFileChooserAttachOnSocket -WebSocket $ws -Settings $Settings -File $File -Selectors @($selector, $fallback)
+                if ($chooser.requested) { $filesRequested = $true }
+                if ($chooser.ok) {
+                    Write-KoseiLog ("添付入力をフォールバックで設定 via=" + [string]$chooser.via + " detail=" + [string]$chooser.detail) 'WARN'
+                    return [pscustomobject]@{ ok=$true; file=[string]$File; nodeId=0; via=[string]$chooser.via }
                 }
-            }
-            if ($nodeId -le 0) {
                 $screen = Get-KoseiCopilotScreenState -WsUrl $WsUrl -Settings $Settings
                 $diag = Format-KoseiCopilotScreenDiagnostic -State $screen
-                throw ("添付入力を検出できませんでした。selector=$selector / fallback=$fallback / " + $diag)
+                throw ("添付入力を検出できませんでした。selector=$selector / fallback=$fallback / fileChooser=" + [string]$chooser.detail + " / " + $diag)
             }
             # ノードを毎回取り直した直後、同じCDP socketで送信先を再確認する。
             $null = Assert-KoseiTrustedCopilotOriginOnSocket -WebSocket $ws -Settings $Settings
@@ -1890,7 +2446,8 @@ function Invoke-KoseiSetFileInputFile {
                 files = @([string]$File)
             }
             if ($r.error) { throw ('DOM.setFileInputFiles failed: ' + ($r.error | ConvertTo-Json -Compress)) }
-            return [pscustomobject]@{ ok=$true; file=[string]$File; nodeId=$nodeId }
+            if ($via -ne ('selector:' + $selector)) { Write-KoseiLog ("添付入力を既定外の経路で検出 via=$via") 'INFO' }
+            return [pscustomobject]@{ ok=$true; file=[string]$File; nodeId=$nodeId; via=$via }
         } catch {
             if ($filesRequested -or $attempt -ge 1 -or -not (Test-KoseiCdpResponseTimeout -ErrorRecord $_)) { throw }
             Write-KoseiLog ('添付入力の準備中にCDP応答タイムアウト。接続を張り直して1回だけやり直します: ' + $_.Exception.Message) 'WARN'
@@ -1900,6 +2457,21 @@ function Invoke-KoseiSetFileInputFile {
             if ($null -ne $ws) { try { $ws.Dispose() } catch {} }
         }
     }
+}
+
+# 可視の [role="alert"] のうち、添付の失敗を表すものを返す（無ければ空）。
+# 関係のない通知（ネットワーク警告など）で止めないよう、失敗語に加えて
+# 「ファイル/添付/アップロード」系の語か期待ファイル名を含むものだけを採る。
+function Get-KoseiAttachmentAlertFailure {
+    param([AllowEmptyCollection()][object[]]$Alerts = @(), [AllowEmptyCollection()][string[]]$ExpectedNames = @(), [Parameter(Mandatory=$true)][regex]$FailPattern)
+    foreach ($a in @($Alerts)) {
+        $text = [string]$a
+        if ([string]::IsNullOrWhiteSpace($text) -or -not $FailPattern.IsMatch($text)) { continue }
+        $aboutFile = $text -match '(?i)upload|アップロード|ファイル|file|添付|attach'
+        if (-not $aboutFile) { foreach ($n in @($ExpectedNames)) { if ($n -and $text.IndexOf([string]$n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $aboutFile = $true; break } } }
+        if ($aboutFile) { return $text }
+    }
+    return ''
 }
 
 function Wait-KoseiAttachmentChip {
@@ -1965,7 +2537,7 @@ function Clear-KoseiResidualAttachments {
     $snap = Get-KoseiAttachmentSnapshot -WsUrl $WsUrl -Settings $Settings -ExpectedNames $ExpectedNames
     if ([int]$snap.count -le 0) { return $snap }
     # 設定が旧版のままでも、現行M365の focusgroup リストを安全側の組み込み候補として見る。
-    $listSels=@('[focusgroup^="toolbar"][aria-label="添付ファイル"]','[focusgroup^="toolbar"][aria-label*="attach" i]')
+    $listSels=@('[focusgroup^="toolbar"][aria-label="添付ファイル"]','[focusgroup^="toolbar"][aria-label*="添付"]','[focusgroup^="toolbar"][aria-label*="attach" i]')
     try { foreach ($s in @($Settings.selectors.attachment_list_any)) { if ($s -and -not $listSels.Contains([string]$s)) { $listSels += [string]$s } } } catch {}
     try { if ($Settings.selectors.attachment_list) { $listSels=@([string]$Settings.selectors.attachment_list)+$listSels } } catch {}
     $itemSels=@('[data-overflow-item="true"][aria-label]')
@@ -1976,16 +2548,16 @@ function Clear-KoseiResidualAttachments {
     $tpl=@'
 (() => {
   const sels=__LIST_SELS__, itemSels=__ITEM_SELS__;
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
+/*__KOSEI_DOM__*/
   const semanticItemSel='[data-overflow-item="true"][aria-label]';
   const isItem=e=>{if(!e||!e.matches)return false;try{if(e.matches(semanticItemSel))return true;return !e.querySelector(semanticItemSel);}catch(x){return false;}};
   let list=null;
-  for(const s of sels){let a=[];try{a=Array.from(document.querySelectorAll(s)).filter(visible);}catch(x){}if(a.length){list=a[a.length-1];break;}}
+  for(const s of sels){let a=[];try{a=kAll(s).filter(visible);}catch(x){}if(a.length){list=a[a.length-1];break;}}
   if(!list)return JSON.stringify({clicked:0});
   const items=[],seenItems=new Set();
   for(const s of itemSels){if(!s)continue;let found=[];try{found=Array.from(list.querySelectorAll(s)).filter(e=>isItem(e)&&visible(e));}catch(x){}for(const e of found){if(seenItems.has(e))continue;seenItems.add(e);items.push(e);}}
   const buttons=[],seenButtons=new Set();
-  for(const item of items){let found=[];try{found=Array.from(item.querySelectorAll('.fai-BebopAttachment__dismissButton,button[aria-label*="削除"],button[aria-label*="remove" i],button[aria-label*="dismiss" i]')).filter(visible);}catch(x){}for(const b of found){if(seenButtons.has(b))continue;seenButtons.add(b);buttons.push(b);}}
+  for(const item of items){let found=[];try{found=Array.from(item.querySelectorAll('.fai-BebopAttachment__dismissButton,.fx-Attachment__dismissButton,button[aria-label*="削除"],button[aria-label*="取り除"],button[aria-label*="外す"],button[aria-label*="remove" i],button[aria-label*="dismiss" i],button[aria-label*="delete" i]')).filter(visible);}catch(x){}for(const b of found){if(seenButtons.has(b))continue;seenButtons.add(b);buttons.push(b);}}
   buttons.forEach(b=>b.click());
   return JSON.stringify({clicked:buttons.length,items:items.length});
 })()
@@ -1993,7 +2565,7 @@ function Clear-KoseiResidualAttachments {
     # 削除ボタンは押し直しても残りが減るだけで、結果は直後のスナップショットで確かめる。
     # 応答タイムアウトでパケットごと落とさない。
     try {
-        $null=Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression ($tpl.Replace('__LIST_SELS__',$listJson).Replace('__ITEM_SELS__',$itemJson)) -TimeoutSeconds 20
+        $null=Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression ((Expand-KoseiPageJs -Template $tpl).Replace('__LIST_SELS__',$listJson).Replace('__ITEM_SELS__',$itemJson)) -TimeoutSeconds 20
     } catch {
         if (-not (Test-KoseiCdpResponseTimeout -ErrorRecord $_)) { throw }
         Write-KoseiLog ('残留添付の削除クリックが応答タイムアウト。削除後の状態で確かめます: ' + $_.Exception.Message) 'WARN'
@@ -2112,6 +2684,10 @@ function Invoke-KoseiCopilotAttachFiles {
         if ($failed.Count -gt 0) {
             throw ("添付アップロード失敗: " + (($failed | ForEach-Object { $_.name + ' => ' + $_.live }) -join ' | '))
         }
+        $alertFailure = Get-KoseiAttachmentAlertFailure -Alerts @($snap.alerts) -ExpectedNames $expected -FailPattern $failRe
+        if (-not [string]::IsNullOrWhiteSpace($alertFailure)) {
+            throw ("添付アップロード失敗（画面の通知）: " + $alertFailure)
+        }
         $doneNames=@(); $doneBy='live-pattern'; $usedItemIndexes=New-Object System.Collections.Generic.HashSet[int]
         for ($expectedIndex = 0; $expectedIndex -lt $expected.Count; $expectedIndex++) {
             $n = [string]$expected[$expectedIndex]
@@ -2140,6 +2716,10 @@ function Invoke-KoseiCopilotAttachFiles {
         # 期待ファイルが一対一で割り当てられ、安定確認を終えた時点で直ちに成功を返す。
         # 成功済みなのにdeadlineまで待ち続けると、添付は完了していてもタイムアウト扱いになる。
         if ($allDone) {
+            # 設定 attach_settle_ms（既定0＝待たない）: 完了判定後の追加安定待ち。上限10秒。
+            $settleMs = 0
+            try { $settleMs = [int]$Settings.attach_settle_ms } catch {}
+            if ($settleMs -gt 0) { Start-Sleep -Milliseconds ([Math]::Min(10000, $settleMs)) }
             return [pscustomobject]@{
                 ok = $true
                 completedBy = $doneBy
@@ -2232,16 +2812,17 @@ function Invoke-KoseiFocusChatInput {
     $tpl = @'
 (() => {
   const sels = __INPUT_SELS__;
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const docs=[document];for(const f of document.querySelectorAll('iframe')){try{if(f.contentDocument)docs.push(f.contentDocument)}catch(e){}}
-  for (const d of docs) for (const s of sels) {
-    const el = d.querySelector(s);
-    if (visible(el)) { el.focus(); return JSON.stringify({ ok: true, sel: s }); }
+/*__KOSEI_DOM__*/
+  const hit = kFindInput(sels);
+  if (hit) {
+    hit.el.focus();
+    const tag = String(hit.el.tagName || '').toUpperCase();
+    return JSON.stringify({ ok: true, sel: hit.s, kind: (tag === 'TEXTAREA' || tag === 'INPUT') ? 'textarea' : 'contenteditable', editable: kEditable(hit.el) });
   }
   return JSON.stringify({ ok: false });
 })()
 '@
-    $js = $tpl.Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
+    $js = (Expand-KoseiPageJs -Template $tpl).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
     # フォーカスは何度当てても同じなので、読み取りと同じく応答タイムアウト時に1回やり直してよい。
     $raw = Invoke-KoseiCdpReadEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 15 -Label 'focus-input'
     $r = $raw | ConvertFrom-Json
@@ -2249,25 +2830,32 @@ function Invoke-KoseiFocusChatInput {
     return $r
 }
 
+# 入力欄の文字数比較用の正規化。ゼロ幅文字と改行（Lexical は段落を "\n\n" で返す等、表現が揺れる）を数えない。
+# ページ内の Get-KoseiChatInputTextLength と同じ規則。
+function Get-KoseiNormalizedPromptLength {
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return 0 }
+    return ([regex]::Replace([string]$Text, '[\u200B-\u200D\u2060\uFEFF\r\n]', '')).Length
+}
+
 function Get-KoseiChatInputTextLength {
     param([Parameter(Mandatory=$true)][string]$WsUrl, [Parameter(Mandatory=$true)]$Settings)
     $tpl = @'
 (() => {
   const sels = __INPUT_SELS__;
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const docs=[document];for(const f of document.querySelectorAll('iframe')){try{if(f.contentDocument)docs.push(f.contentDocument)}catch(e){}}
-  for (const d of docs) for (const s of sels) {
-    const el = d.querySelector(s);
-    if (visible(el)) return JSON.stringify({ len: (el.innerText || el.value || '').length });
-  }
-  return JSON.stringify({ len: -1 });
+/*__KOSEI_DOM__*/
+  const hit = kFindInput(sels);
+  if (!hit) return JSON.stringify({ len: -1 });
+  const el = hit.el, tag = String(el.tagName || '').toUpperCase();
+  const raw = String((tag === 'TEXTAREA' || tag === 'INPUT') ? (el.value || '') : (el.innerText || el.textContent || el.value || ''));
+  const norm = raw.replace(/[\u200B-\u200D\u2060\uFEFF\r\n]/g, '');
+  return JSON.stringify({ len: norm.length, rawLen: raw.length });
 })()
 '@
-    $js = $tpl.Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
+    $js = (Expand-KoseiPageJs -Template $tpl).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
     $raw = Invoke-KoseiCdpReadEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 15 -Label 'input-length'
     return ([int](($raw | ConvertFrom-Json).len))
 }
-
 function Invoke-KoseiKeyEvent {
     param(
         [Parameter(Mandatory=$true)][string]$WsUrl,
@@ -2299,6 +2887,38 @@ function Clear-KoseiChatInput {
     Write-KoseiLog ("入力欄クリア beforeLen=" + $len + " afterLen=" + (Get-KoseiChatInputTextLength -WsUrl $WsUrl -Settings $Settings)) 'INFO'
 }
 
+# textarea 型の入力欄（Lexical でない UI へのフォールバック）へ依頼文を一度に設定する。
+# React 等の制御コンポーネントは value 代入だけでは状態が変わらないので、ネイティブの setter を呼んで input イベントを出す。
+# ⚠️ 1回だけ実行する（やり直すと二重入力になり得る）。送信先はページ内でも確認する。
+function Set-KoseiTextareaPrompt {
+    param([Parameter(Mandatory=$true)][string]$WsUrl, [Parameter(Mandatory=$true)]$Settings, [Parameter(Mandatory=$true)][string]$Prompt)
+    $tpl = @'
+(() => {
+  const allowedOrigins = __ALLOWED_ORIGINS__;
+  if (allowedOrigins.indexOf(String(location.origin || '')) < 0) throw new Error('Copilot input origin changed');
+  const sels = __INPUT_SELS__, text = __TEXT__;
+/*__KOSEI_DOM__*/
+  const hit = kFindInput(sels);
+  if (!hit) return JSON.stringify({ ok: false, reason: 'input-not-found' });
+  const el = hit.el, tag = String(el.tagName || '').toUpperCase();
+  if (tag !== 'TEXTAREA' && tag !== 'INPUT') return JSON.stringify({ ok: false, reason: 'not-textarea' });
+  const win = el.ownerDocument.defaultView;
+  const proto = tag === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+  el.focus();
+  if (desc && typeof desc.set === 'function') desc.set.call(el, text); else el.value = text;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return JSON.stringify({ ok: true, len: String(el.value || '').length });
+})()
+'@
+    $js = (Expand-KoseiPageJs -Template $tpl).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings)).Replace('__ALLOWED_ORIGINS__', (Get-KoseiTrustedCopilotOriginsJson -Settings $Settings)).Replace('__TEXT__', (ConvertTo-KoseiJsString $Prompt))
+    $raw = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 30
+    $r = $raw | ConvertFrom-Json
+    if (-not $r.ok) { throw ('依頼文を入力欄（textarea）へ設定できませんでした: ' + [string]$r.reason) }
+    return $r
+}
+
 function Invoke-KoseiInsertPrompt {
     param(
         [Parameter(Mandatory=$true)][string]$WsUrl,
@@ -2313,35 +2933,43 @@ function Invoke-KoseiInsertPrompt {
     # 残留テキストがあれば消してから入力する
     Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
     Clear-KoseiChatInput -WsUrl $WsUrl -Settings $Settings
-    $null = Invoke-KoseiFocusChatInput -WsUrl $WsUrl -Settings $Settings
+    $focus = Invoke-KoseiFocusChatInput -WsUrl $WsUrl -Settings $Settings
+    # 文字数の比較はゼロ幅文字・改行の表現差を除いた長さで行う（Lexical の段落表現で誤失敗しないように）。
+    $promptLen = Get-KoseiNormalizedPromptLength -Text $Prompt
 
-    # クリップボードは使わない（Input.insertText 単一経路）。
-    # 添付後の再レンダリング等でフォーカスが失われチャンクが落ちることがある
-    # ため、チャンクごとに「入力欄の文字数が増えたか」を検証し、必要なら
-    # 再フォーカスしてリトライする。
-    $chunkSize = 3000
-    for ($i = 0; $i -lt $Prompt.Length; $i += $chunkSize) {
+    if ($null -ne $focus -and [string]$focus.kind -eq 'textarea') {
+        # textarea 型の入力欄（フォールバック）。チャンク挿入ではなく、ネイティブ setter で1回だけ設定する。
         Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
-        $len = [Math]::Min($chunkSize, $Prompt.Length - $i)
-        $chunk = $Prompt.Substring($i, $len)
-        $expectedGrowth = [int][Math]::Floor($chunk.Length * 0.9)
-        $before = Get-KoseiChatInputTextLength -WsUrl $WsUrl -Settings $Settings
-        if ($before -lt 0) { $before = 0 }
-        $null = Invoke-KoseiFocusChatInput -WsUrl $WsUrl -Settings $Settings
-        Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
-        $null = Invoke-KoseiCdpMethod -WebSocketUrl $WsUrl -Method 'Input.insertText' -Params @{ text = $chunk } -TimeoutSeconds 30
-        Start-Sleep -Milliseconds 300
-        $after = Get-KoseiChatInputTextLength -WsUrl $WsUrl -Settings $Settings
-        if (($after - $before) -lt $expectedGrowth) {
-            throw ("依頼文の入力をチャンク位置 {0} で確認できませんでした（before {1} / after {2}）。重複防止のため同じチャンクは再挿入しません。" -f $i, $before, $after)
+        $null = Set-KoseiTextareaPrompt -WsUrl $WsUrl -Settings $Settings -Prompt $Prompt
+    } else {
+        # クリップボードは使わない（Input.insertText 単一経路）。
+        # 添付後の再レンダリング等でフォーカスが失われチャンクが落ちることがある
+        # ため、チャンクごとに「入力欄の文字数が増えたか」を検証し、必要なら
+        # 再フォーカスしてリトライする。
+        $chunkSize = 3000
+        for ($i = 0; $i -lt $Prompt.Length; $i += $chunkSize) {
+            Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
+            $len = [Math]::Min($chunkSize, $Prompt.Length - $i)
+            $chunk = $Prompt.Substring($i, $len)
+            $expectedGrowth = [int][Math]::Floor((Get-KoseiNormalizedPromptLength -Text $chunk) * 0.9)
+            $before = Get-KoseiChatInputTextLength -WsUrl $WsUrl -Settings $Settings
+            if ($before -lt 0) { $before = 0 }
+            $null = Invoke-KoseiFocusChatInput -WsUrl $WsUrl -Settings $Settings
+            Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
+            $null = Invoke-KoseiCdpMethod -WebSocketUrl $WsUrl -Method 'Input.insertText' -Params @{ text = $chunk } -TimeoutSeconds 30
+            Start-Sleep -Milliseconds 300
+            $after = Get-KoseiChatInputTextLength -WsUrl $WsUrl -Settings $Settings
+            if (($after - $before) -lt $expectedGrowth) {
+                throw ("依頼文の入力をチャンク位置 {0} で確認できませんでした（before {1} / after {2}）。重複防止のため同じチャンクは再挿入しません。" -f $i, $before, $after)
+            }
         }
     }
     Start-Sleep -Milliseconds 300
     $inputLen = Get-KoseiChatInputTextLength -WsUrl $WsUrl -Settings $Settings
-    if ($inputLen -lt [int]($Prompt.Length * 0.9) -or $inputLen -gt [int]($Prompt.Length * 1.1)) {
-        throw ("依頼文の入力長が許容範囲外です（期待 {0} 文字 / 実際 {1} 文字）。重複または欠落の可能性があります。" -f $Prompt.Length, $inputLen)
+    if ($inputLen -lt [int]($promptLen * 0.9) -or $inputLen -gt [int]($promptLen * 1.1)) {
+        throw ("依頼文の入力長が許容範囲外です（期待 {0} 文字 / 実際 {1} 文字）。重複または欠落の可能性があります。" -f $promptLen, $inputLen)
     }
-    Write-KoseiLog ("依頼文入力完了 chars=" + $Prompt.Length + " editorLen=" + $inputLen) 'INFO'
+    Write-KoseiLog ("依頼文入力完了 chars=" + $Prompt.Length + " normalized=" + $promptLen + " editorLen=" + $inputLen + " kind=" + $(if ($null -ne $focus) { [string]$focus.kind } else { '' })) 'INFO'
 }
 
 # ---------------------------------------------------------------------
@@ -2351,16 +2979,51 @@ function Invoke-KoseiClickSend {
     param([Parameter(Mandatory=$true)][string]$WsUrl,
         [Parameter(Mandatory=$true)]$Settings, [scriptblock]$ShouldCancel = $null)
     Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
+    # 探索順（2026-12 改訂）:
+    #   1. 入力欄を含むコンポーザーの中だけで .fai-SendButton / data-testid*="send" / aria-label（Send・送信）を探す
+    #   2. 見つからなければ従来のページ全体スコアリング（文言 送信/send）
+    #   どちらも disabled・非表示・停止系のボタンは押さない。押せる送信ボタンが無ければ clicked=false を返し、
+    #   sendSeen で「送信ボタン自体は存在した（disabled 等）」かを呼び出し側へ伝える。
     $js = @'
 (() => {
-  if(location.origin !== new URL(__CONFIGURED_URL__).origin) throw new Error('Copilot send origin changed');
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const docs=[document];for(const f of document.querySelectorAll('iframe')){try{if(f.contentDocument)docs.push(f.contentDocument)}catch(e){}}
-  const buttons = docs.flatMap(d=>Array.from(d.querySelectorAll('button, [role="button"]')));
+  const allowedOrigins = __ALLOWED_ORIGINS__;
+  if(allowedOrigins.indexOf(String(location.origin||'')) < 0) throw new Error('Copilot send origin changed');
+  const inputSels = __INPUT_SELS__;
+/*__KOSEI_DOM__*/
+  const exclude = /stop|cancel|停止|キャンセル|regenerate|再生成|attach|添付|microphone|voice|ボイス|音声|マイク|new chat|新しいチャット|clear|クリア|close|閉じる|search|検索|library|ライブラリ|file|ファイル|mail|メール|contact|連絡先|meeting|会議|delete|削除|feedback|フィードバック/;
+  const hit = kFindInput(inputSels);
+  const composer = hit ? kComposer(hit.el) : null;
+  const composerSels = ['.fai-SendButton', 'button[data-testid*="send" i]', 'button[aria-label="Send"]', 'button[aria-label="Send message to Copilot"]', 'button[aria-label="送信"]', 'button[aria-label*="送信"]', 'button[aria-label*="send" i]'];
+  let composerSeen = 0;
+  const composerCandidates = [];
+  if (composer) {
+    const seen = new Set();
+    for (const sel of composerSels) {
+      let found = [];
+      try { found = Array.from(composer.querySelectorAll(sel)); } catch (x) {}
+      for (const b of found) {
+        if (seen.has(b)) continue; seen.add(b);
+        if (!kIsRealButton(b, hit ? hit.el : null)) continue;
+        const label = kLabelOf(b);
+        if (kIsStopLabel(label) || exclude.test(label.toLowerCase())) continue;
+        composerSeen++;
+        const reasons = [];
+        if (b.disabled || b.getAttribute('aria-disabled') === 'true') reasons.push('disabled');
+        if (!visible(b)) reasons.push('hidden');
+        composerCandidates.push({ label: label.slice(0, 80), sel, reasons });
+        if (reasons.length === 0) {
+          b.click();
+          return JSON.stringify({ clicked: true, label: label.slice(0, 80), via: 'composer:' + sel, candidates: composerCandidates.slice(0, 6) });
+        }
+      }
+    }
+  }
+  const buttons = kAll('button, [role="button"]');
   const candidates = [];
   const clickable = [];
-  const exclude = /stop|cancel|停止|キャンセル|regenerate|再生成|attach|添付|microphone|voice|ボイス|音声|マイク|new chat|新しいチャット|clear|クリア|close|閉じる|search|検索|library|ライブラリ|file|ファイル|mail|メール|contact|連絡先|meeting|会議|delete|削除/;
   for (const b of buttons) {
+    // 入力欄（role=textbox「Copilot にメッセージを送信する」）やそれを包む要素は送信ボタンではない。
+    if (!kIsRealButton(b, hit ? hit.el : null)) continue;
     const label = (b.getAttribute('aria-label') || b.title || b.textContent || '').trim();
     if (!label) continue;
     const lower = label.toLowerCase();
@@ -2378,12 +3041,13 @@ function Invoke-KoseiClickSend {
   clickable.sort((a, c) => c.score - a.score);
   if (clickable.length > 0) {
     clickable[0].el.click();
-    return JSON.stringify({ clicked: true, label: clickable[0].label, candidates: candidates.slice(0, 6) });
+    return JSON.stringify({ clicked: true, label: clickable[0].label, via: 'page', candidates: candidates.slice(0, 6) });
   }
-  return JSON.stringify({ clicked: false, candidates: candidates.slice(0, 6) });
+  const sendSeen = composerSeen > 0 || candidates.some(c => c.reasons.indexOf('non-send-control') < 0);
+  return JSON.stringify({ clicked: false, sendSeen, composer: !!composer, candidates: composerCandidates.concat(candidates).slice(0, 6) });
 })()
 '@
-    $js = $js.Replace('__CONFIGURED_URL__', (ConvertTo-KoseiJsString ([string]$Settings.copilot_url)))
+    $js = (Expand-KoseiPageJs -Template $js).Replace('__ALLOWED_ORIGINS__', (Get-KoseiTrustedCopilotOriginsJson -Settings $Settings)).Replace('__INPUT_SELS__', (Get-KoseiChatInputSelectorsJson -Settings $Settings))
     try {
         $raw = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 20
     } catch {
@@ -2406,30 +3070,106 @@ function Invoke-KoseiClickSend {
         throw '送信結果を確認できませんでした。重複送信を避けるため停止します。'
     }
     Write-KoseiLog ("送信クリック clicked=" + $r.clicked + " detail=" + ($raw.ToString().Substring(0, [Math]::Min(300, $raw.ToString().Length)))) 'INFO'
-    if (-not $r.clicked) { throw (New-KoseiFailureException -Kind 'send_not_ready' -Message ('有効な送信ボタンが見つかりませんでした。candidates=' + ($r.candidates | ConvertTo-Json -Compress))) }
+    if (-not $r.clicked) {
+        $notReady = New-KoseiFailureException -Kind 'send_not_ready' -Message ('有効な送信ボタンが見つかりませんでした。candidates=' + ($r.candidates | ConvertTo-Json -Compress))
+        # 送信ボタン自体が画面にあったか（disabled 等）。呼び出し側は「最後まで1つも無かった」ときだけ Enter 送信を試す。
+        $notReady.Data['KoseiSendSeen'] = [bool]$r.sendSeen
+        throw $notReady
+    }
     return $r
+}
+
+# 送信ボタンが最後まで1つも見つからなかったときだけ使う、Enter キーでの送信（1回限り）。
+# ⚠️ 二重送信を起こさないため、キーは1度しか送らない。CDP が時間切れでも送り直さず、
+#    入力欄が空になった／停止ボタン（生成中表示）が出たことでだけ送信済みと確定する。
+#    確定できなければ例外で止める（同じチャットへは再送しない）。
+function Invoke-KoseiEnterSendOnce {
+    param([Parameter(Mandatory=$true)][string]$WsUrl, [Parameter(Mandatory=$true)]$Settings,
+        [scriptblock]$ShouldCancel = $null, [int]$ConfirmSeconds = 8)
+    Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
+    $before = Get-KoseiChatInputTextLength -WsUrl $WsUrl -Settings $Settings
+    if ($before -le 0) { throw '入力欄が空のため Enter での送信は行いません。' }
+    $null = Invoke-KoseiFocusChatInput -WsUrl $WsUrl -Settings $Settings
+    Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
+    Write-KoseiLog ("送信ボタンが見つからないため Enter キーで1回だけ送信を試みます inputLen=$before") 'WARN'
+    try {
+        $null = Invoke-KoseiCdpMethod -WebSocketUrl $WsUrl -Method 'Input.dispatchKeyEvent' -Params @{ type='keyDown'; key='Enter'; code='Enter'; windowsVirtualKeyCode=13; nativeVirtualKeyCode=13; text="`r"; unmodifiedText="`r" } -TimeoutSeconds 15
+        $null = Invoke-KoseiCdpMethod -WebSocketUrl $WsUrl -Method 'Input.dispatchKeyEvent' -Params @{ type='keyUp'; key='Enter'; code='Enter'; windowsVirtualKeyCode=13; nativeVirtualKeyCode=13 } -TimeoutSeconds 15
+    } catch {
+        if (-not (Test-KoseiCdpResponseTimeout -ErrorRecord $_)) { throw }
+        Write-KoseiLog ('Enter送信のキー入力が応答タイムアウト。送り直さず、送信できたかだけを確かめます: ' + $_.Exception.Message) 'WARN'
+    }
+    $deadline = (Get-Date).AddSeconds([Math]::Max(2, $ConfirmSeconds))
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+        $len = -1
+        try { $len = Get-KoseiChatInputTextLength -WsUrl $WsUrl -Settings $Settings } catch {}
+        if ($len -eq 0) {
+            Write-KoseiLog 'Enter送信を確認しました（入力欄が空になった）' 'WARN'
+            return [pscustomobject]@{ clicked = $true; label = 'Enter'; candidates = @(); confirmedBy = 'enter-input-cleared' }
+        }
+        $state = Get-KoseiCopilotGenerationState -WsUrl $WsUrl
+        if ($null -ne $state -and $state.stop -eq $true) {
+            Write-KoseiLog 'Enter送信を確認しました（停止ボタンが出た）' 'WARN'
+            return [pscustomobject]@{ clicked = $true; label = 'Enter'; candidates = @(); confirmedBy = 'enter-stop-button' }
+        }
+    }
+    throw (New-KoseiFailureException -Kind 'send_unconfirmed' -Message 'Enter キーでの送信を確認できませんでした。重複送信を避けるため、同じチャットへは再送せずに停止します。')
+}
+
+# 生成中かどうかと、その根拠。読めなかったときは $null（呼び出し側で安全側に倒す）。
+#   stop      … 停止ボタン（Stop generating / 応答の生成を停止 など。部分一致・共有停止等は除外）
+#   streaming … メッセージ領域内の aria-busy（.fai-CopilotMessage[aria-busy] など）/ data-state=streaming
+#               ⚠️ [data-testid="loading-message"] は使わない。応答完了後も回答本文を包む常駐ラッパーとして
+#                  可視のまま残るため、入れると永久に generating=true になる（実測 2026-12。no-json-idle 等が全滅）。
+#               ⚠️ 裸の [aria-busy="true"] も使わない。コンポーザーの PlusMenuButtonLoading や添付スケルトン
+#                  （attachment-list-loading）が aria-busy="true" を持つ。メッセージ領域の中で、ボタン・進捗表示・
+#                  コンポーザー以外の要素に付いたものだけを数える。
+#   hiddenReply … 中身のある markdown-reply[aria-hidden="true"]（診断用。完了後も aria-hidden のまま残る UI が
+#                 あり得るため generating の根拠には使わない。使うと no-json-idle 等が永久に発火しなくなる）
+#   blocking  … セキュリティ確認ダイアログ等（自動では突破しない）
+function Get-KoseiCopilotGenerationState {
+    param([Parameter(Mandatory=$true)][string]$WsUrl)
+    $js = @'
+(() => {
+/*__KOSEI_DOM__*/
+  const stopButtons = kStopButtons();
+  const stop = stopButtons.length > 0;
+  const msgScope = '.fai-CopilotMessage,[data-testid="copilot-message-div"],[data-testid="copilot-message-reply-div"],[data-content="ai-message"],[data-message-author-role="assistant"],[role="article"],[data-testid="MessageListContainer"],[data-testid="m365-chat-llm-web-ui-chat-message"],[role="log"],[role="feed"]';
+  const notMsg = 'button,[role="button"],[role="progressbar"],[role="menu"],[role="dialog"],#m365-chat-input-shared-container,[data-testid*="PlusMenu"],[data-testid*="attach" i],[class*="Attachment"],[class*="ChatInput"],[class*="Skeleton"],form';
+  const inMsg = e => { try { return !!e.closest(msgScope) && !e.closest(notMsg); } catch (x) { return false; } };
+  const streaming = kAll('[data-state="streaming"],[data-status="streaming"],[class*="streaming" i],.fai-CopilotMessage[aria-busy="true"]').some(visible)
+    || kAll('[aria-busy="true"]').some(e => visible(e) && inMsg(e));
+  const hiddenReply = kAll('[data-testid="markdown-reply"][aria-hidden="true"]').some(e => visible(e) && String(e.textContent || '').trim().length > 0);
+  const blocking = kBlockingDialog();
+  return JSON.stringify({ generating: stop || streaming, stop, streaming, hiddenReply, stopLabel: stop ? kLabelOf(stopButtons[0]).slice(0, 60) : '', blocking: blocking ? blocking.kind : '', blockingLabel: blocking ? blocking.label : '' });
+})()
+'@
+    try {
+        $result = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression (Expand-KoseiPageJs -Template $js) -TimeoutSeconds 20
+        if ($null -eq $result) { return $null }
+        return ($result | ConvertFrom-Json)
+    } catch {
+        Write-KoseiLog ("生成状態の取得に失敗: " + $_.Exception.Message) 'WARN'
+        return $null
+    }
 }
 
 function Invoke-KoseiClickStop {
     param([Parameter(Mandatory=$true)][string]$WsUrl)
     $js = @'
 (() => {
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const docs=[document];for(const f of document.querySelectorAll('iframe')){try{if(f.contentDocument)docs.push(f.contentDocument)}catch(e){}}
-  const buttons = docs.flatMap(d=>Array.from(d.querySelectorAll('button, [role="button"]')));
-  for (const b of buttons) {
-    const label = (b.getAttribute('aria-label') || b.title || b.textContent || '').trim();
-    if (!label) continue;
-    if (!/停止|stop/i.test(label)) continue;
-    if (b.disabled || !visible(b)) continue;
-    b.click();
-    return JSON.stringify({ clicked: true, label: label.slice(0, 80) });
-  }
-  return JSON.stringify({ clicked: false });
+/*__KOSEI_DOM__*/
+  // 生成中判定（Get-KoseiCopilotGenerationState）と同じ停止ボタン判定を使う。
+  const buttons = kStopButtons();
+  if (!buttons.length) return JSON.stringify({ clicked: false });
+  const b = buttons[0];
+  b.click();
+  return JSON.stringify({ clicked: true, label: kLabelOf(b).slice(0, 80) });
 })()
 '@
     try {
-        $raw = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 15
+        $raw = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression (Expand-KoseiPageJs -Template $js) -TimeoutSeconds 15
         return ($raw | ConvertFrom-Json)
     } catch { return $null }
 }
@@ -2758,7 +3498,8 @@ function Test-KoseiReviewAnswerSchema {
     # #154: read_error:null は「エラーなし」と同じに扱う。
     if ($names -contains 'read_error' -and $null -ne $Object.read_error -and $Object.read_error -isnot [string]) { return & $fail 'read_errorが文字列ではありません' }
 
-    $expected = @($ExpectedPages | Sort-Object -Unique)
+    # 0 以下は実在しないページ（PS 5.1 で target_pages 省略が @(0) に化けた名残）。期待ページに含めない。
+    $expected = @($ExpectedPages | Where-Object { $_ -gt 0 } | Sort-Object -Unique)
     $checkedFields = @('pages_checked','checked_pages','checked_page_summaries')
     foreach ($field in $checkedFields) {
         if ($names -notcontains $field) { continue }
@@ -2908,67 +3649,117 @@ function Get-KoseiReviewJsonDiagnostics {
     return [pscustomobject]@{ count = $candidates.Count; reasons = @($reasons) }
 }
 
-function Get-KoseiLatestResponseText {
-    param([Parameter(Mandatory=$true)][string]$WsUrl)
-    $js = @'
-(() => {
-  const selectors = [
+# 回答本文を読むセレクタ（優先順）。selectorIndex は 1 始まりでこの順番（ログ互換のため既存の5つを先頭に固定）。
+#   1-5 … 従来から実機で動いているもの
+#   6-8 … 新しい M365 Copilot のメッセージ外枠（.fai-CopilotMessage / copilot-message-div / copilot-message-reply-div）
+#   9    … 本文要素（.fai-CopilotMessage__content）
+#   ⚠️ [data-testid="chatOutput"] は入れない。**ユーザー発話**（.fai-UserMessage__message の中）に付いている
+#      （実測 2026-12）。入れると回答到着前に自分の依頼文（KOSEI_END や JSON 例を含む）を回答と誤認する。
+#      念のため読み取り側でも、ユーザー発話の中の要素は候補から外す（$script:KoseiUserMessageScope）。
+# 外枠に一致したときは、アクションバー（コピー・いいね等）の文字が混ざらないよう、中の本文要素
+# （$script:KoseiAssistantBodySelectors の最後の中身付き要素）を優先して読む。
+$script:KoseiAssistantMessageSelectors = @(
     '[data-testid="markdown-reply"]',
     '[data-content="ai-message"]',
     '[class*="ai-message" i]',
     '[role="article"][data-author="assistant"], [role="article"][aria-label*="Copilot" i]',
-    '[data-message-author-role="assistant"]'
-  ];
+    '[data-message-author-role="assistant"]',
+    '.fai-CopilotMessage',
+    '[data-testid="copilot-message-div"]',
+    '[data-testid="copilot-message-reply-div"]',
+    '.fai-CopilotMessage__content'
+)
+$script:KoseiAssistantBodySelectors = @(
+    '[data-testid="markdown-reply"]',
+    '.fai-CopilotMessage__content'
+)
+# ユーザー発話の範囲（ここに含まれる要素は回答として読まない）。
+$script:KoseiUserMessageScope = '[data-testid="chatQuestion"], .fai-UserMessage, [data-content="user-message"], [data-message-author-role="user"], [role="article"][data-author="user"]'
+
+function Expand-KoseiAssistantReaderJs {
+    param([Parameter(Mandatory=$true)][string]$Template)
+    return (Expand-KoseiPageJs -Template $Template).
+        Replace('__ASSISTANT_SELECTORS__', (ConvertTo-KoseiJsonStringArray -Values $script:KoseiAssistantMessageSelectors)).
+        Replace('__ASSISTANT_BODY_SELECTORS__', (ConvertTo-KoseiJsonStringArray -Values $script:KoseiAssistantBodySelectors)).
+        Replace('__USER_MESSAGE_SCOPE__', (ConvertTo-KoseiJsString $script:KoseiUserMessageScope))
+}
+
+# ⚠️ この関数が回答取得の唯一の実装。RuntimeReviewFixes.ps1 の Get-KoseiLatestResponseTextRuntime（実行時に
+#    Alias で差し替わる側）はここへ委譲するだけにしてある。セレクタを直すときはここだけ直せばよい。
+function Get-KoseiLatestResponseText {
+    param([Parameter(Mandatory=$true)][string]$WsUrl)
+    $js = @'
+(() => {
+  const selectors = __ASSISTANT_SELECTORS__;
+  const bodySelectors = __ASSISTANT_BODY_SELECTORS__;
+/*__KOSEI_DOM__*/
   // ⚠️ 回答は Markdown をレンダリングした後の DOM である。地の文で返された JSON は
   //    Markdown として解釈され、*1 … *1 のように対になった星印が強調記号として
-  //    **消えてしまう**（引き継ぎ書 §8）。引用が本文と食い違うのでハイライトが当たらない。
+  //    **消えてしまう**（引き継ぎ書 §8）。→ 依頼文の側で `\*2` のように**エスケープさせる**。
+  //    ⚠️ **コードフェンスで囲ませる案は駄目だった（実測 2026-08-07）。** Copilot はコードブロックに
+  //       行番号を差し込み、長いものを折りたたむ。読み取り側はコードブロックを優先しない。
   //
-  //    ⚠️ **コードフェンスで囲ませる案は駄目だった（実測 2026-08-07）。**
-  //       Copilot はコードブロックに**行番号を差し込み、長いものを折りたたむ**。
-  //         JSON
-  //         1
-  //         { "packet_id": "SEC_001",
-  //         2
-  //           "checked_pages": [ …
-  //         …
-  //         その他の行を表示する          ← ここから先はDOMに無い
-  //       行番号が本文に混ざるので JSON として読めず、3パケットが no-json-idle で落ちた。
-  //       全文が DOM に無いので、行番号を剥がしても直らない。
-  //
-  //    → 依頼文の側で `\*2` のように**エスケープさせる**。Markdown はエスケープを
-  //      解いて `*2` を出すので、ここで読むテキストがそのまま正しくなる。
-  //      読み取り側は素直に innerText のままでよい。
-  //
-  // innerText はレイアウト結果を読むので、タブが非アクティブ（アプリ画面など別タブが
-  // 手前にある）ときや最小化中は空になることがある。実測で回答が画面に見えているのに
-  // 1文字も取れず、$responseSeen が立たないまま待ち続けた。textContent へ落とす。
-  // ⚠️ **「最後の要素」を採ってはいけない。空の返信要素が後ろに付く。**
-  //    実測 2026-08-08: markdown-reply が2個あり
-  //      [0] len=5100  {"packet_id":"SEC_001_STRUCTURE_R2b", … } KOSEI_END
-  //      [1] len=0
-  //    最後を採ると空が返り、回答は完成しているのに main 領域へ落ちる。
-  //    そこから JSON は取れないので、180秒待って「生成停滞」として捨てていた。
-  //    **後ろから見て、中身のある最初の要素**を採ること。
-  const pickLatest = (nodes) => {
-    for (let k = nodes.length - 1; k >= 0; k--) {
-      const rendered = (nodes[k].innerText || '').trim();
-      const text = rendered || (nodes[k].textContent || '').trim();
-      if (text) return { text, fallback: rendered ? '' : 'textContent', skipped: nodes.length - 1 - k };
-    }
-    return null;
+  // innerText はレイアウト結果を読むので、タブが非アクティブ・最小化中は空になることがある。textContent へ落とす。
+  const readNode = node => {
+    const rendered = (node.innerText || '').trim();
+    const text = rendered || (node.textContent || '').trim();
+    return { text, fallback: rendered ? '' : 'textContent' };
   };
-  for (let i = 0; i < selectors.length; i++) {
-    const nodes = document.querySelectorAll(selectors[i]);
-    if (!nodes.length) continue;
-    const got = pickLatest(nodes);
-    if (got) return JSON.stringify({ text: got.text, selectorIndex: i + 1, fallback: got.fallback, skippedEmpty: got.skipped });
+  // セレクターごとに「最初に見つかったもの」を返すと、旧DOMに残った前回答が新しい回答より優先される。
+  // 全セレクターを一度に検索してDOM順に並べ、後ろから最初の中身付き要素を採用する。
+  const userScope = __USER_MESSAGE_SCOPE__;
+  const inUserMessage = node => { try { return typeof node.closest === 'function' && !!node.closest(userScope); } catch (_) { return false; } };
+  const allNodes = kAll(selectors.join(',')).filter(node => !inUserMessage(node));
+  // 同じ回答の外側コンテナと内側要素が両方selectorへ一致する場合、内側の断片を
+  // 「より新しい回答」と誤認しない。包含関係の最外側だけを候補（＝1回答）にする。
+  const rootNodes = allNodes.filter(node =>
+    !allNodes.some(other => other !== node && typeof other.contains === 'function' && other.contains(node))
+  );
+  const nodes = rootNodes.length ? rootNodes : allNodes;
+  // ⚠️ **「最後の要素」を採ってはいけない。空の返信要素が後ろに付く**（実測 2026-08-08: markdown-reply が
+  //    2個あり [0]=5100文字 / [1]=0文字）。**後ろから見て、中身のある最初の要素**を採る。
+  let skippedEmpty = 0;
+  for (let k = nodes.length - 1; k >= 0; k--) {
+    const node = nodes[k];
+    let bodies = [];
+    try { if (typeof node.querySelectorAll === 'function') bodies = Array.from(node.querySelectorAll(bodySelectors.join(','))).filter(b => !inUserMessage(b)); } catch (_) {}
+    let picked = null, innerSkipped = 0, bodySelector = '';
+    for (let j = bodies.length - 1; j >= 0; j--) {
+      const got = readNode(bodies[j]);
+      if (got.text) { picked = got; bodySelector = bodySelectors.find(s => { try { return bodies[j].matches(s); } catch (_) { return false; } }) || ''; break; }
+      innerSkipped++;
+    }
+    if (!picked) {
+      // 本文要素を持つ外枠で、本文がまだ空（生成開始直後）なら、外枠の付随表示を回答として扱わない。
+      if (bodies.length) { skippedEmpty++; continue; }
+      const got = readNode(node);
+      if (!got.text) { skippedEmpty++; continue; }
+      picked = got; innerSkipped = 0;
+    }
+    skippedEmpty += innerSkipped;
+    let selectorIndex = 0;
+    for (let i = 0; i < selectors.length; i++) {
+      try { if (node.matches(selectors[i])) { selectorIndex = i + 1; break; } } catch (_) {}
+    }
+    const domKey = node.getAttribute('data-message-id') || node.getAttribute('id') || node.getAttribute('data-testid') || '';
+    return JSON.stringify({
+      text: picked.text, selectorIndex, fallback: picked.fallback, skippedEmpty,
+      candidateCount: nodes.length, rawCandidateCount: allNodes.length, assistantDomKey: domKey, bodySelector
+    });
   }
-  return JSON.stringify({ text: '', selectorIndex: 0, fallback: '' });
+  return JSON.stringify({ text: '', selectorIndex: 0, fallback: '', skippedEmpty, candidateCount: nodes.length, rawCandidateCount: allNodes.length, assistantDomKey: '', bodySelector: '' });
 })()
 '@
-    $t = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 20
-    if ($null -eq $t) { return [pscustomobject]@{ text=''; selectorIndex=0 } }
-    try { return ($t | ConvertFrom-Json) } catch { return [pscustomobject]@{ text=[string]$t; selectorIndex=0 } }
+    $result = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression (Expand-KoseiAssistantReaderJs -Template $js) -TimeoutSeconds 20
+    if ($null -eq $result) {
+        return [pscustomobject]@{ text=''; selectorIndex=0; fallback=''; skippedEmpty=0; candidateCount=0; assistantDomKey='' }
+    }
+    try {
+        return ($result | ConvertFrom-Json)
+    } catch {
+        if (Get-Command Write-KoseiLog -ErrorAction SilentlyContinue) { Write-KoseiLog ('最新応答snapshotのJSON解析に失敗しました: ' + $_.Exception.Message) 'WARN' }
+        return [pscustomobject]@{ text=[string]$result; selectorIndex=0; fallback=''; skippedEmpty=0; candidateCount=0; assistantDomKey='' }
+    }
 }
 
 function Get-KoseiAssistantTailHash {
@@ -3001,17 +3792,15 @@ function Get-KoseiAssistantSnapshot {
     param([Parameter(Mandatory=$true)][string]$WsUrl)
     $js = @'
 (() => {
-  const selectors = [
-    '[data-testid="markdown-reply"]',
-    '[data-content="ai-message"]',
-    '[class*="ai-message" i]',
-    '[role="article"][data-author="assistant"], [role="article"][aria-label*="Copilot" i]',
-    '[data-message-author-role="assistant"]'
-  ];
+  const selectors = __ASSISTANT_SELECTORS__;
+  const bodySelectors = __ASSISTANT_BODY_SELECTORS__;
+/*__KOSEI_DOM__*/
+  const userScope = __USER_MESSAGE_SCOPE__;
+  const inUserMessage = node => { try { return typeof node.closest === 'function' && !!node.closest(userScope); } catch (_) { return false; } };
   const matches = [];
   let anyElement = false, anyText = false;
   for (let i = 0; i < selectors.length; i++) {
-    const nodes = document.querySelectorAll(selectors[i]);
+    const nodes = kAll(selectors[i]).filter(node => !inUserMessage(node));
     const count = nodes.length;
     let latest = '', domKey = '';
     if (count > 0) {
@@ -3022,7 +3811,10 @@ function Get-KoseiAssistantSnapshot {
       //    「生成停滞」として180秒待ってから捨てることになる。
       let last = nodes[count - 1];
       for (let k = count - 1; k >= 0; k--) {
-        const t = ((nodes[k].innerText || '').trim()) || ((nodes[k].textContent || '').trim());
+        // 外枠（.fai-CopilotMessage 等）なら中の本文要素を優先して読む（Get-KoseiLatestResponseText と同じ）。
+        let target = nodes[k];
+        try { const inner = Array.from(nodes[k].querySelectorAll(bodySelectors.join(','))).filter(b => !inUserMessage(b)); for (let j = inner.length - 1; j >= 0; j--) { if (((inner[j].innerText || '').trim()) || ((inner[j].textContent || '').trim())) { target = inner[j]; break; } } } catch (_) {}
+        const t = ((target.innerText || '').trim()) || ((target.textContent || '').trim());
         if (t) { last = nodes[k]; latest = t; break; }
       }
       // ⚠️ ここでコードブロックを優先してはいけない。Copilot は行番号を差し込んで
@@ -3038,7 +3830,7 @@ function Get-KoseiAssistantSnapshot {
 })()
 '@
     try {
-        $t = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 20
+        $t = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression (Expand-KoseiAssistantReaderJs -Template $js) -TimeoutSeconds 20
         if ($null -eq $t) { return [pscustomobject]@{ state='cdp-error'; matches=@() } }
         $obj = $t | ConvertFrom-Json
         $mm = @()
@@ -3070,23 +3862,10 @@ function Get-KoseiMainResponseRegion {
 
 function Test-KoseiCopilotGenerating {
     param([Parameter(Mandatory=$true)][string]$WsUrl)
-    $js = @'
-(() => {
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(visible);
-  const stop = buttons.some(el => /^(stop|停止|応答を停止|生成を停止)$/i.test((el.innerText || el.getAttribute('aria-label') || el.title || '').trim()));
-  const streaming = [...document.querySelectorAll('[aria-busy="true"],[data-state="streaming"],[data-status="streaming"],[class*="streaming" i]')].some(visible);
-  return JSON.stringify({ generating: stop || streaming, stop, streaming });
-})()
-'@
-    try {
-        $result = Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 20
-        if ($null -eq $result) { return $true }
-        return [bool](($result | ConvertFrom-Json).generating)
-    } catch {
-        Write-KoseiLog ("生成状態の取得に失敗。安全側で生成中として扱います: " + $_.Exception.Message) 'WARN'
-        return $true
-    }
+    # 読めなかったときは安全側で生成中として扱う（従来どおり）。
+    $state = Get-KoseiCopilotGenerationState -WsUrl $WsUrl
+    if ($null -eq $state) { return $true }
+    return [bool]$state.generating
 }
 
 # 修復で findings の要素を捨てた／findings の内側で閉じた応答を示す fix 名。
@@ -3133,7 +3912,7 @@ function Get-KoseiReviewCompleteness {
         $readErrorIsNote = $readError -and ($findingsCount -gt 0)
         $checkedAll = ($names -contains 'checked_pages_all') -and ($obj.checked_pages_all -eq $true) -and (-not $readError -or $readErrorIsNote)
     } catch {}
-    $expected = @($ExpectedPages | Sort-Object -Unique)
+    $expected = @($ExpectedPages | Where-Object { $_ -gt 0 } | Sort-Object -Unique)
     if ($checkedAll) { $checked = $expected }
     $covered = if ($expected.Count) { @($expected | Where-Object { $checked -contains $_ }).Count } else { $checked.Count }
     $coverage = if ($expected.Count) { $covered / [double]$expected.Count } else { 1.0 }
@@ -3178,13 +3957,32 @@ function Get-KoseiReviewCompleteness {
 #    が出るのに、この関数が拾わないため**ログに何も残らなかった**。
 #    その結果 Show-CopilotHealth は「ふつう」と出し、利用者が画面で見ている不調を
 #    こちらの道具が一切捉えられていなかった。
-function Test-KoseiCopilotRefusalText {
+# 回答が得られなかった理由の種別。拒否・処理失敗に加えて、レート制限・長さ超過・ファイル非対応・
+# セッション切れを見分けてログに残す（Show-CopilotHealth と後からの切り分け用）。該当しなければ空文字。
+#   refusal / error / rate_limit / too_long / file_unsupported / session_expired
+# ⚠️ 回答JSON（"findings"/"read_error" を含む）と 1200 文字を超える本文は対象外（従来どおり誤検知を避ける）。
+function Get-KoseiCopilotRefusalKind {
     param([AllowNull()][string]$Text)
     $value = ([string]$Text).Trim()
-    if ([string]::IsNullOrWhiteSpace($value)) { return $false }
-    if ($value -match '"(?:findings|read_error)"\s*:' -or $value.Length -gt 1200) { return $false }
-    return ($value -match '^(?:申し訳ございません[\s\S]{0,500}(?:応答|回答)できません(?:でした)?|それに応答できません(?:でした)?|(?:sorry[\s\S]{0,120})?(?:unable|can(?:not|''t))\s+(?:to\s+)?(?:respond|complete|help)[\s\S]{0,500})[。.!?\s]*$' `
-        -or $value -match '^(?:申し訳ございません[。\s]*)?(?:問題が発生しました|エラーが発生しました|something\s+went\s+wrong)[\s\S]{0,500}$')
+    if ([string]::IsNullOrWhiteSpace($value)) { return '' }
+    if ($value -match '"(?:findings|read_error)"\s*:' -or $value.Length -gt 1200) { return '' }
+    if ($value -match '(?i)too\s+many\s+requests|rate\s*limit|(?:reached|hit|exceeded)\s+(?:your|the|our)\s+(?:daily\s+|message\s+|usage\s+|conversation\s+)?limit|usage\s+limit|リクエストが多すぎ|リクエスト数が上限|(?:利用|使用|メッセージ|会話)(?:の)?(?:回数)?(?:の)?上限に達し|制限に達し|しばらく(?:時間を(?:置|お)いて|して)から') { return 'rate_limit' }
+    if ($value -match '(?i)(?:message|prompt|input|request|text)\s+(?:is|was)\s+too\s+long|too\s+long\s+(?:for|to)\b|exceeds?\s+the\s+(?:maximum|max|character|length)|character\s+limit|(?:メッセージ|入力|依頼|テキスト|文章|プロンプト)が長すぎ|長すぎます|文字数(?:の)?(?:上限|制限)|最大文字数') { return 'too_long' }
+    if ($value -match '(?i)(?:file|attachment|ファイル|添付)[\s\S]{0,60}(?:not\s+supported|isn''t\s+supported|unsupported|couldn''t\s+be\s+(?:read|opened|processed)|can(?:not|''t)\s+be\s+(?:read|opened|processed)|サポートされていません|対応していません|開けません|読み取れません|処理できません)|can(?:not|''t)\s+(?:read|open|process|access)\s+(?:this|the|that)\s+(?:file|attachment)') { return 'file_unsupported' }
+    if ($value -match '(?i)session\s+(?:has\s+)?expired|sign\s*in\s+again|please\s+sign\s*in|re-?authenticate|セッション(?:の有効期限)?が(?:切れ|期限切れ)|再度サインイン|もう一度サインイン|サインインし直して') { return 'session_expired' }
+    if ($value -match '^(?:申し訳ございません[。\s]*)?(?:問題が発生しました|エラーが発生しました|something\s+went\s+wrong)[\s\S]{0,500}$') { return 'error' }
+    if (Test-KoseiCopilotPlainRefusal -Value $value) { return 'refusal' }
+    return ''
+}
+
+function Test-KoseiCopilotRefusalText {
+    param([AllowNull()][string]$Text)
+    return (-not [string]::IsNullOrEmpty((Get-KoseiCopilotRefusalKind -Text $Text)))
+}
+
+function Test-KoseiCopilotPlainRefusal {
+    param([string]$Value)
+    return ($Value -match '^(?:申し訳ございません[\s\S]{0,500}(?:応答|回答)できません(?:でした)?|それに応答できません(?:でした)?|(?:sorry[\s\S]{0,120})?(?:unable|can(?:not|''t))\s+(?:to\s+)?(?:respond|complete|help)[\s\S]{0,500})[。.!?\s]*$')
 }
 
 # ---------------------------------------------------------------------
@@ -3219,7 +4017,13 @@ function Wait-KoseiCopilotReviewResponse {
         [string]$ExpectedPacketId = '',
         # 復旧時にどのターゲットを引き直すか。空なら従来どおり「条件に合う最初のページ」。
         # 並列時は必ず渡すこと（他ワーカーの窓を掴まないため）。
-        [string]$TargetId = ''
+        [string]$TargetId = '',
+        # 送信**前**に読んだ最新の回答本文。これと同じ本文は「今回の回答ではない」として無視する。
+        # ⚠️ 送信後に読むと、即時に返った拒否・高速応答そのものがベースラインになり、タイムアウトまで無視される。
+        #    渡されない（$null）ときだけ従来どおりここで読む（互換用）。
+        # ⚠️ 型を付けない。[string] にすると PowerShell が $null を '' に変えてしまい、
+        #    「読めなかった（$null）」と「前の回答が無い（''）」を区別できなくなる。
+        $BaselineAssistantText = $null
     )
     # turnごとの一意マーカーが渡された場合はそれを使い、前ターンのマーカーに誤ヒットしない（§7.3）。
     $marker = if ([string]::IsNullOrWhiteSpace($Marker)) { [string]$Settings.response_end_marker } else { [string]$Marker }
@@ -3255,16 +4059,30 @@ function Wait-KoseiCopilotReviewResponse {
     $responseSeen=$false
     $lastObservedText=''
     $longestResponseSnapshot=''
+    # ⚠️ PowerShell の変数名は大文字小文字を区別しない。下の $baselineAssistantText は引数と同じ変数なので、
+    #    上書きする前に引数の値を別名で控える。
+    $providedBaseline = $BaselineAssistantText
     $baselineAssistantText = ''
-    try { $baselineAssistantText = [string](Get-KoseiLatestResponseText -WsUrl $WsUrl).text } catch {}
-    Write-KoseiLog "回答待機開始 baselineLen=$BaselineLength baselineAssistantLen=$($baselineAssistantText.Length) timeoutSec=$TimeoutSeconds marker=$marker" 'INFO'
+    $baselineSource = 'pre-send'
+    if ($null -ne $providedBaseline) { $baselineAssistantText = [string]$providedBaseline }
+    else {
+        $baselineSource = 'post-send'
+        try { $baselineAssistantText = [string](Get-KoseiLatestResponseText -WsUrl $WsUrl).text } catch {}
+    }
+    # 回答の読み取り間隔（設定 poll_interval_ms、250〜5000ms に丸める。既定 1000ms）。
+    $pollMs = 1000
+    try { if ([int]$Settings.poll_interval_ms -gt 0) { $pollMs = [int]$Settings.poll_interval_ms } } catch {}
+    $pollMs = [Math]::Min(5000, [Math]::Max(250, $pollMs))
+    $lastBlockCheckAt = (Get-Date).AddSeconds(-60)
+    $blockingHits = 0
+    Write-KoseiLog "回答待機開始 baselineLen=$BaselineLength baselineAssistantLen=$($baselineAssistantText.Length) baselineSource=$baselineSource pollMs=$pollMs timeoutSec=$TimeoutSeconds marker=$marker" 'INFO'
     while ((Get-Date) -lt $deadline) {
         if ($ShouldCancel -and (& $ShouldCancel)) {
             $null=Invoke-KoseiClickStop -WsUrl $WsUrl
             Write-KoseiLog "回答待機を中止 elapsedMs=$($sw.ElapsedMilliseconds)" 'INFO'
             return [pscustomobject]@{ok=$false;completedBy='cancelled';json=$null;elapsedMs=[int]$sw.ElapsedMilliseconds;tail=''}
         }
-        Start-Sleep -Milliseconds 1000
+        Start-Sleep -Milliseconds $pollMs
         $text = ''
         $latestResponse = ''
         try {
@@ -3372,10 +4190,23 @@ function Wait-KoseiCopilotReviewResponse {
         if($elapsedSec-$lastProgressSec -ge 10){$lastProgressSec=$elapsedSec;Write-KoseiLog "回答待機中 elapsedSec=$elapsedSec newTextLen=$($newText.Length) stableSec=$([Math]::Round($stableSec,1)) responseStableSec=$([Math]::Round($responseStableSec,1)) responseSeen=$($responseSeen.ToString().ToLower()) markerFound=$($markerFound.ToString().ToLower()) jsonCandidates=$jsonCandidates source=$source fetchErrors=$fetchErrors" 'INFO';if($OnProgress){try{& $OnProgress ([pscustomobject]@{elapsedSec=$elapsedSec;newTextLen=$newText.Length;stableSec=$stableSec;fetchErrors=$fetchErrors})}catch{}}}
 
         $generating=$true
-        if($responseSeen -and $stableSec -ge 5){$generating=Test-KoseiCopilotGenerating -WsUrl $WsUrl}
+        # 生成状態は本文が5秒止まってから読む。応答がまだ見えない間も、セキュリティ確認ダイアログで
+        # 止まっていないかを10秒に1回だけ確かめる（自動では突破せず、利用者へ案内して止める）。
+        if($stableSec -ge 5 -and ($responseSeen -or ((Get-Date)-$lastBlockCheckAt).TotalSeconds -ge 10)){
+            $lastBlockCheckAt=Get-Date
+            $genState=Get-KoseiCopilotGenerationState -WsUrl $WsUrl
+            if($genState -and -not [string]::IsNullOrWhiteSpace([string]$genState.blocking)){$blockingHits++}else{$blockingHits=0}
+            if($blockingHits -ge 2){
+                Write-KoseiLog ("回答待機中に操作できない画面を検出 completedBy=" + [string]$genState.blocking + " label=" + [string]$genState.blockingLabel + " elapsedMs=$($sw.ElapsedMilliseconds)") 'ERROR'
+                throw (New-KoseiFailureException -Kind ([string]$genState.blocking) -Message (Get-KoseiBlockingStateMessage -Kind ([string]$genState.blocking)))
+            }
+            if($responseSeen){$generating=$(if($null -eq $genState){$true}else{[bool]$genState.generating})}
+        }
+        $refusalKind=''
+        if($responseSeen -and $stableSec -ge 5 -and -not $generating -and -not $markerFound){$refusalKind=Get-KoseiCopilotRefusalKind -Text $newText}
         if($responseSeen -and $stableSec -ge 5 -and -not $generating -and -not $markerFound -and (Test-KoseiCopilotRefusalText -Text $newText)){
-            Write-KoseiLog "Copilot拒否応答を検出 completedBy=copilot-refusal stableSec=$([Math]::Round($stableSec,1)) len=$($newText.Length)" 'WARN'
-            return [pscustomobject]@{ok=$false;completedBy='copilot-refusal';json=$null;rawJson=$newText;salvageText=$longestResponseSnapshot;elapsedMs=[int]$sw.ElapsedMilliseconds;tail=($newText.Substring(0,[Math]::Min(200,$newText.Length)))}
+            Write-KoseiLog "Copilot拒否応答を検出 completedBy=copilot-refusal kind=$refusalKind stableSec=$([Math]::Round($stableSec,1)) len=$($newText.Length)" 'WARN'
+            return [pscustomobject]@{ok=$false;completedBy='copilot-refusal';refusalKind=$refusalKind;json=$null;rawJson=$newText;salvageText=$longestResponseSnapshot;elapsedMs=[int]$sw.ElapsedMilliseconds;tail=($newText.Substring(0,[Math]::Min(200,$newText.Length)))}
         }
         # 「詳細を収集しています…」等の状態では停止ボタンが出たままになり generating=true が続く。
         # そのため下の no-json-idle（generating=false が条件）は永久に発火せず、
@@ -3499,9 +4330,14 @@ function Invoke-KoseiCopilotWarmup {
         $page=Get-KoseiCopilotPage -Settings $Settings
         if(!$ReuseExisting){$null=Set-KoseiEdgeWindowMinimized -Settings $Settings -Page $page -Reason 'startup'}
         Publish-Warmup 'preparing' 'Copilot画面の準備待ち'
+        # ⚠️ サインイン済みでも自動 SSO はログイン画面を数秒通る（実測 約1.7秒）。準備ゲートと同じ猶予
+        #    （$script:KoseiSigninConfirmSeconds）を超えて続いたときだけ signin_required にする。猶予中は preparing のまま。
+        $signinState=@{watch=$null}
         $ok=Wait-KoseiCopilotInputReady -WsUrl ([string]$page.webSocketDebuggerUrl) -Settings $Settings -TimeoutSeconds $TimeoutSeconds -ShouldCancel $ShouldCancel -OnWaiting {
             param([string]$Url)
-            if($Url -like '*login*' -or $PromptOnMissingInput){Publish-Warmup 'signin_required' 'Edgeでサインインしてください'}
+            $signin=Update-KoseiSigninWatch -Watch $signinState.watch -SigninRequired ($Url -like '*login*' -or $PromptOnMissingInput)
+            $signinState.watch=$signin.watch
+            if($signin.confirmed){Publish-Warmup 'signin_required' 'Edgeでサインインしてください'}
         }
         if($ok){Publish-Warmup 'ready';return @{state='ready';detail=''}}
         $detail='チャット入力欄を検出できませんでした。Edgeでサインインしてください。'
@@ -3518,10 +4354,33 @@ function Write-KoseiWarmupStatus {
     # pid を残す。この状態は **今のプロセスのCopilot** についてのものなので、
     # 別プロセス（前回起動・落ちた起動）が書いた ready を引き継いではいけない。
     $obj = @{ state = $State; detail = $Detail; updated_at = (Get-Date).ToString('s'); pid = $PID }
+    # ⚠️ 直接上書きすると、読み手（/api/ready-state）が書きかけの空・途中のファイルを読み、
+    #    JSON解析に失敗して unknown を返す。一時ファイルへ書いてから置き換える（同じボリューム内でアトミック）。
+    $temp = ''
     try {
+        $path = Get-KoseiWarmupStatusPath
         $json = $obj | ConvertTo-Json -Compress
-        [System.IO.File]::WriteAllText((Get-KoseiWarmupStatusPath), $json, (New-Object System.Text.UTF8Encoding($false)))
-    } catch {}
+        $temp = Join-Path (Split-Path -Parent $path) ('.copilot-warmup.' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::WriteAllText($temp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        $replaced = $false
+        for ($i = 0; $i -lt 5 -and -not $replaced; $i++) {
+            try {
+                if ([System.IO.File]::Exists($path)) {
+                    # PS 5.1 では $null を渡すと空文字になり、毎回例外になる。[NullString]::Value を使う。
+                    [System.IO.File]::Replace($temp, $path, [NullString]::Value)
+                } else {
+                    [System.IO.File]::Move($temp, $path)
+                }
+                $replaced = $true
+            } catch {
+                # 読み手が一瞬開いている等。短く待って置き換え直す。
+                Start-Sleep -Milliseconds 20
+            }
+        }
+    } catch {
+    } finally {
+        if ($temp -and [System.IO.File]::Exists($temp)) { try { [System.IO.File]::Delete($temp) } catch {} }
+    }
 }
 
 function Read-KoseiWarmupStatus {
@@ -3534,11 +4393,16 @@ function Read-KoseiWarmupStatus {
     $path = Get-KoseiWarmupStatusPath
     $unknown = [pscustomobject]@{ state = 'unknown'; detail = ''; updated_at = ''; pid = 0 }
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $unknown }
-    try {
-        $obj = ([System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
-    } catch {
-        return $unknown
+    # 置き換えの瞬間（共有違反）や旧版が書きかけのファイルに当たったときは、短く読み直す。
+    $obj = $null
+    for ($i = 0; $i -lt 3; $i++) {
+        try {
+            $obj = ([System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
+            if ($null -ne $obj) { break }
+        } catch { $obj = $null }
+        Start-Sleep -Milliseconds 30
     }
+    if ($null -eq $obj) { return $unknown }
     # 書いたのが自分のプロセスでなければ、前回起動の残骸とみなす。
     # 唯一の書き手はこのプロセス（起動時の本体と、ウォームアップ用 runspace）である。
     $ownerPid = 0
@@ -3555,14 +4419,18 @@ function Invoke-KoseiSameChatRetry {
     Assert-KoseiPromptSendAllowed -WsUrl $WsUrl -Settings $Settings -ShouldCancel $ShouldCancel
     $js=@'
 (() => {
-  if(location.origin !== new URL(__CONFIGURED_URL__).origin) throw new Error('Copilot retry origin changed');
-  const visible=e=>{if(!e)return false;const d=e.ownerDocument,w=d.defaultView,cs=w.getComputedStyle(e);if(cs.display==='none'||cs.visibility==='hidden')return false;const r=e.getBoundingClientRect();if(r.width>0&&r.height>0)return true;/* 最小化中はレイアウトが止まり実寸が0になる。ウィンドウが隠れているときだけサイズ要件を外す */if(!(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return false;try{if(typeof e.checkVisibility==='function')return e.checkVisibility({visibilityProperty:true});}catch(x){}return true;};
-  const buttons=[...document.querySelectorAll('button,[role="button"]')].filter(visible);
-  const b=buttons.reverse().find(e=>/(再試行|再生成|retry|regenerate|try again)/i.test((e.innerText||e.getAttribute('aria-label')||e.title||'').trim()));
+  const allowedOrigins = __ALLOWED_ORIGINS__;
+  if(allowedOrigins.indexOf(String(location.origin||'')) < 0) throw new Error('Copilot retry origin changed');
+/*__KOSEI_DOM__*/
+  // 個人用／新しい M365 の再試行ボタンは aria-label「もう一度お試しください 使用中 自動」で、表示文字はモデル名（実測 2026-12）。
+  // 表示文字・aria-label・title のどれかで判定する。サジェスト（chat-suggestion）や入力欄は押さない。
+  const retryRe=/(再試行|再生成|もう一度お試し|retry|regenerate|try again)/i;
+  const buttons=kAll('button,[role="button"]').filter(e=>visible(e)&&!kIsTextEntry(e)&&String(e.getAttribute('data-testid')||'')!=='chat-suggestion');
+  const b=buttons.reverse().find(e=>[e.innerText,e.getAttribute('aria-label'),e.title].some(t=>retryRe.test(String(t||'').trim())));
   if(!b)return false;b.click();return true;
 })()
 '@
-    $js=$js.Replace('__CONFIGURED_URL__', (ConvertTo-KoseiJsString ([string]$Settings.copilot_url)))
+    $js=(Expand-KoseiPageJs -Template $js).Replace('__ALLOWED_ORIGINS__', (Get-KoseiTrustedCopilotOriginsJson -Settings $Settings))
     # An ambiguous CDP failure may already have clicked; do not send a duplicate.
     $retryRaw=Invoke-KoseiCdpEval -WebSocketUrl $WsUrl -Expression $js -TimeoutSeconds 15
     if (@('true','false') -notcontains ([string]$retryRaw).ToLowerInvariant()) {
@@ -3582,16 +4450,49 @@ function Invoke-KoseiSameChatRetry {
 
 function Write-KoseiRefusalStat {
     param([string]$CompletedBy,[int]$ElapsedMs)
+    # 並列ワーカー（別 runspace）から同時に書かれる。Write-KoseiLog と同じく名前付き Mutex で直列化する
+    # （$script: のロックは runspace ごとに別物なので効かない。Add-Content の例外は飲まれて行が静かに消える）。
+    $mutex = $null; $held = $false
     try{
+        $mutex = New-Object System.Threading.Mutex($false, 'Local\PdfKoseiAssist.RefusalStats')
+        try { $held = $mutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $held = $true }
         $path=Join-Path (Get-KoseiSubDir 'runtime') 'refusal-stats.csv'
         if(-not (Test-Path -LiteralPath $path)){Add-Content -LiteralPath $path -Value 'timestamp,completed_by,elapsed_ms' -Encoding UTF8}
         Add-Content -LiteralPath $path -Value ((Get-Date).ToString('s')+','+$CompletedBy+','+$ElapsedMs) -Encoding UTF8
     }catch{}
+    finally{
+        if ($held) { try { $mutex.ReleaseMutex() } catch {} }
+        if ($null -ne $mutex) { try { $mutex.Dispose() } catch {} }
+    }
 }
 
 # ---------------------------------------------------------------------
 # オーケストレーション: 1パケットの校正依頼
 # ---------------------------------------------------------------------
+# 送信前の最新回答本文。読めなければ $null（待機側が従来どおり送信後に読む）。
+function Get-KoseiPreSendAssistantBaseline {
+    param([Parameter(Mandatory=$true)][string]$WsUrl)
+    try {
+        $latest = Get-KoseiLatestResponseText -WsUrl $WsUrl
+        if ($null -eq $latest) { return $null }
+        return [string]$latest.text
+    } catch {
+        Write-KoseiLog ('送信前の回答ベースラインを読めませんでした（送信後に読み直します）: ' + $_.Exception.Message) 'WARN'
+        return $null
+    }
+}
+
+# 準備ゲートの失敗を、利用者向けの文言のまま例外にする。セキュリティ確認などの操作できない画面は
+# 種別付き（KoseiFailureKind=security_check_required 等）で投げ、呼び出し側が見分けられるようにする。
+function Assert-KoseiScreenGateOk {
+    param([Parameter(Mandatory=$true)]$Gate)
+    if ($Gate.ok) { return }
+    $blocked = ''
+    try { $blocked = [string]$Gate.blocked } catch {}
+    if (-not [string]::IsNullOrWhiteSpace($blocked)) { throw (New-KoseiFailureException -Kind $blocked -Message ([string]$Gate.message)) }
+    throw ([string]$Gate.message)
+}
+
 function Invoke-KoseiCopilotReviewRequest {
     param(
         [Parameter(Mandatory=$true)]$Settings,
@@ -3635,7 +4536,7 @@ function Invoke-KoseiCopilotReviewRequest {
         $readyTimeout = [int]$script:KoseiCopilotPacketReadyTimeoutSeconds
         $gate = Wait-KoseiCopilotScreenReady -WsUrl $WsUrl -Settings $Settings -TimeoutSeconds $readyTimeout -ShouldCancel $ShouldCancel
         if ($gate.cancelled) { return (New-KoseiCancelledRequestResult) }
-        if (-not $gate.ok) { throw ([string]$gate.message) }
+        if (-not $gate.ok) { Assert-KoseiScreenGateOk -Gate $gate }
 
         # Reuse は現在のチャットを維持し、新規チャット遷移・2回目ゲート・モデル選択・添付を省略する（§7.1）。
         # New / RestartWithContext は従来どおり全て実行する（既定 New は v94 と同一挙動）。
@@ -3651,7 +4552,7 @@ function Invoke-KoseiCopilotReviewRequest {
             # 読み込み完了を推測せず同じ60秒ゲートを必ず通す。
             $gate = Wait-KoseiCopilotScreenReady -WsUrl $wsUrl -Settings $Settings -TimeoutSeconds ([int]$script:KoseiCopilotPacketReadyTimeoutSeconds) -ShouldCancel $ShouldCancel
             if ($gate.cancelled) { return (New-KoseiCancelledRequestResult) }
-            if (-not $gate.ok) { throw ([string]$gate.message) }
+            if (-not $gate.ok) { Assert-KoseiScreenGateOk -Gate $gate }
 
             # モデル選択はしない（Copilot の既定モデルのまま校正する）。settings.json に copilot_model が
             # 残っていても実行しない。Set-KoseiCopilotModel は唯一の awaitPromise 評価でメニューを操作し、
@@ -3672,29 +4573,44 @@ function Invoke-KoseiCopilotReviewRequest {
         & $report 'sending'
         $phaseWatch.Restart()
         $baseline = (Get-KoseiMainText -WsUrl $wsUrl).Length
+        # 送信**前**の最新回答を控える（送信後に読むと、即時に返った拒否・高速応答がベースライン扱いになる）。
+        # 読めなかったときは $null を渡し、待機側で従来どおり読ませる。
+        $baselineAssistant = Get-KoseiPreSendAssistantBaseline -WsUrl $wsUrl
         Invoke-KoseiInsertPrompt -WsUrl $wsUrl -Settings $Settings -Prompt $Prompt -ShouldCancel $ShouldCancel
         # 添付の後処理中は送信ボタンが一時的に無効なことがあるためリトライする
         $sendDeadline = (Get-Date).AddSeconds(20)
         $sent = $false
         $lastSendError = ''
+        $sendButtonSeen = $false
+        $sendAttempts = 0
         while ((Get-Date) -lt $sendDeadline) {
+            $sendAttempts++
             try { $null = Invoke-KoseiClickSend -WsUrl $wsUrl -Settings $Settings -ShouldCancel $ShouldCancel; $sent = $true; break }
             catch {
                 if ($_.Exception.Data['KoseiFailureKind'] -ne 'send_not_ready') { throw }
+                if ([bool]$_.Exception.Data['KoseiSendSeen']) { $sendButtonSeen = $true }
                 $lastSendError = $_.Exception.Message; Start-Sleep -Milliseconds 1000
             }
+        }
+        # 送信ボタンが最後まで1つも見つからなかった（disabled すら無い）ときだけ、Enter で1回だけ送る。
+        # ボタンが disabled のまま残っている場合は Copilot 側が受け付けていないので押さない（従来どおり止める）。
+        if (-not $sent -and -not $sendButtonSeen -and $sendAttempts -gt 0) {
+            $null = Invoke-KoseiEnterSendOnce -WsUrl $wsUrl -Settings $Settings -ShouldCancel $ShouldCancel
+            $sent = $true
         }
         if (-not $sent) { throw ("送信ボタンをクリックできませんでした: " + $lastSendError) }
         $phaseTimes.input_send_ms=[int]$phaseWatch.ElapsedMilliseconds
 
         & $report 'waiting'
-        $phaseWatch.Restart();$wait = Wait-KoseiCopilotReviewResponse -WsUrl $wsUrl -Settings $Settings -BaselineLength $baseline -Marker $Marker -TimeoutSeconds ([int]$Settings.request_timeout) -ShouldCancel $ShouldCancel -OnProgress $OnWaitProgress -ExpectedPages $ExpectedPages -ExpectedPacketId $ExpectedPacketId -TargetId $targetId;$phaseTimes.response_wait_ms=[int]$phaseWatch.ElapsedMilliseconds
+        $phaseWatch.Restart();$wait = Wait-KoseiCopilotReviewResponse -WsUrl $wsUrl -Settings $Settings -BaselineLength $baseline -BaselineAssistantText $baselineAssistant -Marker $Marker -TimeoutSeconds ([int]$Settings.request_timeout) -ShouldCancel $ShouldCancel -OnProgress $OnWaitProgress -ExpectedPages $ExpectedPages -ExpectedPacketId $ExpectedPacketId -TargetId $targetId;$phaseTimes.response_wait_ms=[int]$phaseWatch.ElapsedMilliseconds
         if(@('copilot-refusal','no-json-idle') -contains [string]$wait.completedBy){
             Write-KoseiRefusalStat -CompletedBy ([string]$wait.completedBy) -ElapsedMs ([int]$wait.elapsedMs)
             $salvage=[string]$wait.salvageText
+            # 再試行の基準も、再試行の操作**前**に控える（直後に返った応答を基準にしてしまわないように）。
+            $retryBaseline=(Get-KoseiMainText -WsUrl $wsUrl).Length
+            $retryBaselineAssistant=Get-KoseiPreSendAssistantBaseline -WsUrl $wsUrl
             if(Invoke-KoseiSameChatRetry -WsUrl $wsUrl -Settings $Settings -ShouldCancel $ShouldCancel){
-                $retryBaseline=(Get-KoseiMainText -WsUrl $wsUrl).Length
-                $retry=Wait-KoseiCopilotReviewResponse -WsUrl $wsUrl -Settings $Settings -BaselineLength $retryBaseline -Marker $Marker -TimeoutSeconds ([Math]::Min(300,[int]$Settings.request_timeout)) -ShouldCancel $ShouldCancel -OnProgress $OnWaitProgress -ExpectedPages $ExpectedPages -ExpectedPacketId $ExpectedPacketId -TargetId $targetId
+                $retry=Wait-KoseiCopilotReviewResponse -WsUrl $wsUrl -Settings $Settings -BaselineLength $retryBaseline -BaselineAssistantText $retryBaselineAssistant -Marker $Marker -TimeoutSeconds ([Math]::Min(300,[int]$Settings.request_timeout)) -ShouldCancel $ShouldCancel -OnProgress $OnWaitProgress -ExpectedPages $ExpectedPages -ExpectedPacketId $ExpectedPacketId -TargetId $targetId
                 if([string]::IsNullOrWhiteSpace([string]$retry.salvageText) -and -not [string]::IsNullOrWhiteSpace($salvage)){$retry|Add-Member -NotePropertyName salvageText -NotePropertyValue $salvage -Force}
                 $wait=$retry
             }

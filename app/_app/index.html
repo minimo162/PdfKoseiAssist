@@ -4457,6 +4457,18 @@ ${firstPacket.generatedPromptText || buildPacketPromptText(firstPacket)}`;
         throw packetBuildErrorWithDiagnostics("PDF.js複数文書抽出方式の確認用PDFを作成できませんでした", error, { phase: "buildReviewPacketPdfBytes", packet_id: packet?.packetId || "", message: String(error?.message || error), stack_first_lines: error?.stack ? String(error.stack).split("\n").slice(0, 8) : [], likely_cause: "PDF.js extractPagesでFRONT_MATTER/PAGE_MAP PDF・校正対象PDF・比較資料PDFを元ページ無加工で結合する工程、または生成後の表示・テキストレイヤー検証で失敗しました。画像化・元PDF同梱・pdf-lib直接copyPagesへの退避はしていません。" });
       }
     }
+    // 送る確認用PDFを用意する。masked-text（MASKING_ENABLED）では PDF を送らない（applyMasking が捨てる。
+    // 紙面に数値が写っているため）。それでも毎回 PDF の結合と出力PDFの再検証をしていて、重いうえに、
+    // 送らない PDF の結合の失敗で校正全体が止まっていた。masked-text では結合せず null を返す。
+    // 元PDFの表示・テキストレイヤーの検証は、送る本文（TEXT）の前提なのでこれまでどおり行う。
+    // 復元（recovery）の masked-text 経路も PDF を作っていない。
+    async function buildReviewPacketPdfBytesForSend(packet) {
+      if (!MASKING_ENABLED) return buildReviewPacketPdfBytes(packet);
+      await validateOriginalTextLayersForPacket(packet);
+      packet.packetPdfMode = "source";
+      packet.packetPdfModeLabel = packetPdfModeLabel("source");
+      return null;
+    }
     function buildPacketReadmeText(packets) {
       const rows = packets.map(p => {
         const ref = p.referenceCandidatePages?.length ? ` / 比較候補 P.${pagesToRangeText(p.referenceCandidatePages)}` : " / 比較資料なし";
@@ -4659,7 +4671,7 @@ ${rows}
           lastAutoPacketPageMaps.set(effectivePacket.packetId, buildClientPacketPageMapRows(effectivePacket));
         }
         setStatus("校正の準備をしています。");
-        const pdfBytes = await buildReviewPacketPdfBytes(effectivePacket);
+        const pdfBytes = await buildReviewPacketPdfBytesForSend(effectivePacket);
         Object.assign(packet, effectivePacket);
         zipPackets.push(effectivePacket);
         const rawText = await buildPacketTextSidecar(effectivePacket);
@@ -7476,10 +7488,18 @@ ${files}
           renderReviewOverview(st);
         });
         row.addEventListener("keydown", event => {
+          // 行の中の「再試行」ボタンで押した Enter / Space は、ボタン自身の操作に残す
+          // （ここで preventDefault すると、キーボードでは再試行を押せなかった）。
+          if (event.target !== row) return;
           if (event.key !== "Enter" && event.key !== " ") return;
           event.preventDefault();
-          selectedReviewPacketId = row.getAttribute("data-review-packet-select") || "";
+          const packetId = row.getAttribute("data-review-packet-select") || "";
+          selectedReviewPacketId = packetId;
           renderReviewOverview(st);
+          // 一覧は作り直されるので、選んだ行へフォーカスを戻す。
+          const nextRow = Array.from(els.reviewPacketList?.querySelectorAll("[data-review-packet-select]") || [])
+            .find(node => node.getAttribute("data-review-packet-select") === packetId);
+          if (nextRow) nextRow.focus({ preventScroll: true });
         });
       });
       if (els.reviewOverviewLive) {
@@ -9258,6 +9278,13 @@ ${files}
         imported_at: f.importedAt || ""
       };
     }
+    // 書き出す app_version は配信中の VERSION（起動時に ./VERSION から読んで __koseiAutomation.version に置く）。
+    // 以前は "v93-copilot-text-first-no-fallback" の直書きで、実際の版（95.x）と食い違っていた。
+    // 読めていないとき（file:// で開いた、取得前など）は unknown にする。
+    function currentAppVersion() {
+      const version = window.__koseiAutomation?.version;
+      return typeof version === "string" && /^\d+\.\d+(?:\.\d+)?$/.test(version) ? version : "unknown";
+    }
     function buildReportData() {
       // Keep every export path on the same idempotent suggestion-integrity
       // boundary.  This also protects callers that construct findings from a
@@ -9267,7 +9294,7 @@ ${files}
       const severityCounts = defaultRecords.reduce((acc, r) => { acc[r.severity] = (acc[r.severity] || 0) + 1; return acc; }, {});
       const categoryCounts = defaultRecords.reduce((acc, r) => { acc[r.category] = (acc[r.category] || 0) + 1; return acc; }, {});
       return {
-        app_version: "v93-copilot-text-first-no-fallback",
+        app_version: currentAppVersion(),
         exported_at: new Date().toISOString(),
         exported_at_local: new Date().toLocaleString(),
         file_name: originalFileName,
@@ -10115,16 +10142,19 @@ function visibleCards(){return cards.filter(function(c){return !c.classList.cont
 // 起動のたびに変わり、localStorage はポートごとに別になるので、localStorage だけだと開き直すと消えていた（#170）。
 // 書き出し時刻（exported_at）が違うファイルは別の回の結果なので読まない。ファイルに保存が無ければ旧 localStorage の分を移す。
 // サーバーが無い（file:// で直接開いた）ときや読み書きに失敗したときは、従来どおり localStorage で動く。localStorage には毎回控えを残す。
-const stateToken=(function(){try{return new URLSearchParams(location.search).get('t')||''}catch(e){return ''}})();let stateServer=/^https?:$/.test(location.protocol)&&!!stateToken,stateTimer=0,stateNote=null;
+const stateToken=(function(){try{return new URLSearchParams(location.search).get('t')||''}catch(e){return ''}})();let stateServer=/^https?:$/.test(location.protocol)&&!!stateToken,stateTimer=0,stateNote=null,stateReadOnly=false;
 function doneKey(){return 'pdf-kosei-done:'+(DATA&&DATA.exported_at||'')}
 function doneIds(){return cards.filter(function(c){var cb=c.querySelector('[data-done]');return cb&&cb.checked}).map(function(c){return String(c.dataset.no)})}
 function markDone(list){var set={};list.forEach(function(x){set[String(x)]=1});cards.forEach(function(c){var cb=c.querySelector('[data-done]');if(cb&&set[String(c.dataset.no)]){cb.checked=true;c.classList.add('done')}});var m=masterDetail.querySelector('[data-master-done]'),a=document.getElementById(active),acb=a&&a.querySelector('[data-done]');if(m&&acb)m.checked=acb.checked}
 function localDone(){try{var v=JSON.parse(localStorage.getItem(doneKey())||'null');return Array.isArray(v)?v:null}catch(e){return null}}
 function fileDone(state){return state&&state.exported_at===(DATA&&DATA.exported_at||'')&&Array.isArray(state.done)?state.done:null}
-async function loadDone(){var list=null,fromFile=false;if(stateServer){try{var res=await fetch('/__report-state',{cache:'no-store'});if(!res.ok)throw new Error('HTTP '+res.status);list=fileDone(await res.json());fromFile=!!list}catch(e){stateServer=false}}if(!list)list=localDone();if(!list)return;markDone(list);updateProgress();apply();if(stateServer&&!fromFile&&list.length)persistDone()}
-function showStateError(on){if(!stateNote){if(!on)return;stateNote=document.createElement('span');stateNote.className='state-note';stateNote.setAttribute('role','status');stateNote.style.cssText='margin-left:8px;color:#b42318;font-size:.75rem';compactProgress.append(stateNote)}stateNote.textContent=on?'確認状況をファイルに保存できませんでした':'';stateNote.hidden=!on}
+// 結果フォルダが書き込めない（閲覧専用の共有フォルダなど）ときは、サーバーが X-Report-State-Writable: 0 で知らせる。
+// そのときは保存のたびに失敗させず、このPCのブラウザ（localStorage）に残すことを画面に出す。自分の控えがあればそれを、無ければフォルダの記録を見せる。
+async function loadDone(){var list=null,fromFile=false;if(stateServer){try{var res=await fetch('/__report-state',{cache:'no-store'});if(!res.ok)throw new Error('HTTP '+res.status);stateReadOnly=!!(res.headers&&typeof res.headers.get==='function'&&res.headers.get('X-Report-State-Writable')==='0');var fileList=fileDone(await res.json());if(stateReadOnly){list=localDone()||fileList}else{list=fileList;fromFile=!!list}}catch(e){stateServer=false;stateReadOnly=false}}if(stateReadOnly)setStateNote('このフォルダには書き込めないため、確認済みの印はこのPCのブラウザにだけ保存されます（フォルダの記録は更新されません）','#8a5a00');if(!list)list=localDone();if(!list)return;markDone(list);updateProgress();apply();if(stateServer&&!stateReadOnly&&!fromFile&&list.length)persistDone()}
+function setStateNote(text,color){if(!stateNote){if(!text)return;stateNote=document.createElement('span');stateNote.className='state-note';stateNote.setAttribute('role','status');stateNote.style.cssText='margin-left:8px;font-size:.75rem';compactProgress.append(stateNote)}stateNote.style.color=color||'#b42318';stateNote.textContent=text||'';stateNote.hidden=!text}
+function showStateError(on){setStateNote(on?'確認状況をファイルに保存できませんでした（このPCのブラウザには残っています）':'')}
 function saveDoneFile(keepalive){stateTimer=0;return fetch('/__report-state',{method:'PUT',keepalive:!!keepalive,headers:{'Content-Type':'application/json','X-Report-Token':stateToken},body:JSON.stringify({exported_at:DATA&&DATA.exported_at||'',done:doneIds(),updated_at:new Date().toISOString()})}).then(function(res){if(!res.ok)throw new Error('HTTP '+res.status);showStateError(false)}).catch(function(){showStateError(true)})}
-function persistDone(){try{localStorage.setItem(doneKey(),JSON.stringify(doneIds()))}catch(e){}if(!stateServer)return;clearTimeout(stateTimer);stateTimer=setTimeout(saveDoneFile,300)}
+function persistDone(){try{localStorage.setItem(doneKey(),JSON.stringify(doneIds()))}catch(e){}if(!stateServer||stateReadOnly)return;clearTimeout(stateTimer);stateTimer=setTimeout(saveDoneFile,300)}
 window.addEventListener('pagehide',function(){if(stateTimer){clearTimeout(stateTimer);saveDoneFile(true)}});
 function eligibleCards(){return cards.filter(function(c){return !c.dataset.excluded||(showExcluded&&showExcluded.checked)})}
 function updateProgress(){const eligible=eligibleCards(),done=eligible.filter(function(c){const cb=c.querySelector('[data-done]');return cb&&cb.checked}).length;document.getElementById('doneCount').textContent=done;document.getElementById('doneBar').style.width=(eligible.length?done/eligible.length*100:0)+'%';const s=compactProgress.querySelector('span');if(s)s.lastChild.textContent=' / '+eligible.length+' 件'}
@@ -10327,9 +10357,31 @@ $reportPath = '/' + (($reportRelative.Split('/') | ForEach-Object { [Uri]::Escap
 # launch, so the browser's localStorage (kept per port) cannot carry them over.
 # The file name is built from char codes because this script is saved without a BOM.
 $statePath = Join-Path $dataRoot ((-join [char[]](0x78BA, 0x8A8D, 0x72B6, 0x6CC1)) + '.json')
-$identityPath = Join-Path $dataRoot '.report-server.json'
+# Reports made by older versions kept the running server's record here. It is never served.
+$legacyIdentityPath = Join-Path $dataRoot '.report-server.json'
 $hash = [Security.Cryptography.SHA256]::Create()
 try { $key = -join ($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($root.ToLowerInvariant())) | ForEach-Object { $_.ToString('x2') }) } finally { $hash.Dispose() }
+# The running server's record (port, token, pid) and the remembered port are kept per user, outside
+# the result folder, under a name derived from the folder path. The result folder may be a read-only
+# share (writing there threw before the report opened), and people opening the same shared folder
+# must not overwrite each other's record. The named mutex below is per session as well.
+function Resolve-ReportLocalDir {
+  foreach ($base in @($env:LOCALAPPDATA, [IO.Path]::GetTempPath())) {
+    if (-not $base) { continue }
+    try {
+      $dir = Join-Path $base 'PdfKoseiAssist\report-server'
+      $null = [IO.Directory]::CreateDirectory($dir)
+      return $dir
+    } catch {}
+  }
+  return $null
+}
+$localDir = Resolve-ReportLocalDir
+$identityPath = $null; $localPortPath = $null
+if ($localDir) {
+  $identityPath = Join-Path $localDir ($key + '.json')
+  $localPortPath = Join-Path $localDir ($key + '.port')
+}
 $mutex = [Threading.Mutex]::new($false, ('Local\PdfKoseiReport.' + $key))
 $owned = $false
 function Open-Report([string]$ReportUrl) {
@@ -10360,8 +10412,15 @@ if (-not $owned) {
   } finally { $mutex.Dispose() }
 }
 $legacyStatePath = Join-Path $root ([IO.Path]::GetFileName($statePath))
-if (!(Test-Path -LiteralPath $statePath) -and (Test-Path -LiteralPath $legacyStatePath -PathType Leaf)) { [IO.File]::Move($legacyStatePath, $statePath) }
+if (!(Test-Path -LiteralPath $statePath) -and (Test-Path -LiteralPath $legacyStatePath -PathType Leaf)) {
+  # A read-only folder cannot move it: keep reading the marks where they are.
+  try { [IO.File]::Move($legacyStatePath, $statePath) } catch { $statePath = $legacyStatePath }
+}
 $stateTmpPath = $statePath + '.tmp'
+# Tell the page whether marks can be saved in the folder. When they cannot (a read-only share),
+# the page keeps them in the browser and says so instead of failing on every click.
+$stateWritable = $true
+try { [IO.File]::WriteAllBytes($stateTmpPath, [byte[]]@()); [IO.File]::Delete($stateTmpPath) } catch { $stateWritable = $false }
 $stateMaxBytes = 1048576
 $tokenBytes = New-Object byte[] 16
 $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -10382,13 +10441,15 @@ function Get-ContentType([string]$extension) {
   }
 }
 
-function Send-Response($stream, [int]$status, [string]$reason, [byte[]]$body, [string]$contentType, [bool]$headOnly) {
+function Send-Response($stream, [int]$status, [string]$reason, [byte[]]$body, [string]$contentType, [bool]$headOnly, [string]$extraHeader = '') {
   $crlf = [char]13 + [char]10
+  $extraText = ''
+  if ($extraHeader) { $extraText = $extraHeader + $crlf }
   $headerText = 'HTTP/1.1 ' + $status + ' ' + $reason + $crlf +
     'Content-Type: ' + $contentType + $crlf +
     'Content-Length: ' + $body.Length + $crlf +
     'Cache-Control: no-store' + $crlf +
-    'X-Content-Type-Options: nosniff' + $crlf +
+    'X-Content-Type-Options: nosniff' + $crlf + $extraText +
     'Connection: close' + $crlf + $crlf
   $headerBytes = [Text.Encoding]::ASCII.GetBytes($headerText)
   $stream.Write($headerBytes, 0, $headerBytes.Length)
@@ -10402,17 +10463,20 @@ function Send-Status($stream, [int]$status, [string]$reason, [bool]$headOnly) {
 
 # Serve the same report folder on the same port. On a new port the browser sees a different origin,
 # so the old tab cannot learn that the report was reopened (seen on a real PC).
-# Try, in order: the port this folder used last time (kept in _data/.report-port), the port derived
-# from the folder path, then any free port. The derived port stays below the Windows dynamic port
-# range (49152-65535): ports there are handed out to outgoing connections and reserved by
-# Hyper-V/WSL, so they were sometimes taken, and a folder that fell back to a random port could
-# never get the same port again (issue #224).
+# Try, in order: the port this folder used last time (kept per user, and in _data/.report-port when
+# the folder is writable), the port derived from the folder path, then any free port. The derived
+# port stays below the Windows dynamic port range (49152-65535): ports there are handed out to
+# outgoing connections and reserved by Hyper-V/WSL, so they were sometimes taken, and a folder that
+# fell back to a random port could never get the same port again (issue #224).
 $portPath = Join-Path $dataRoot '.report-port'
 $candidatePorts = @()
-try {
-  $lastPort = 0
-  if ([int]::TryParse(([IO.File]::ReadAllText($portPath)).Trim(), [ref]$lastPort) -and $lastPort -ge 1024 -and $lastPort -le 65535) { $candidatePorts += $lastPort }
-} catch {}
+foreach ($rememberedPath in @($localPortPath, $portPath)) {
+  if (-not $rememberedPath) { continue }
+  try {
+    $lastPort = 0
+    if ([int]::TryParse(([IO.File]::ReadAllText($rememberedPath)).Trim(), [ref]$lastPort) -and $lastPort -ge 1024 -and $lastPort -le 65535 -and $candidatePorts -notcontains $lastPort) { $candidatePorts += $lastPort }
+  } catch {}
+}
 $derivedPort = 20000 + ([Convert]::ToInt32($key.Substring(0, 4), 16) % 10000)
 if ($candidatePorts -notcontains $derivedPort) { $candidatePorts += $derivedPort }
 $listener = $null
@@ -10433,19 +10497,18 @@ if ($null -eq $listener) { $listener = [Net.Sockets.TcpListener]::new([Net.IPAdd
 $handled = 0
 try {
   $port = ([Net.IPEndPoint]$listener.LocalEndpoint).Port
-  # Remember the port for the next launch. A read-only folder only loses the preference.
+  # Remember the port for the next launch. Nothing here may stop the report from opening: a folder
+  # or profile that cannot be written only loses the preference (or the reuse of this server).
+  try { if ($localPortPath) { [IO.File]::WriteAllText($localPortPath, [string]$port, [Text.UTF8Encoding]::new($false)) } } catch {}
   try {
     if (Test-Path -LiteralPath $portPath) { [IO.File]::SetAttributes($portPath,[IO.FileAttributes]::Normal) }
     [IO.File]::WriteAllText($portPath, [string]$port, [Text.UTF8Encoding]::new($false))
     [IO.File]::SetAttributes($portPath,[IO.FileAttributes]::Hidden)
   } catch {}
   $url ='http://127.0.0.1:' + $port + $reportPath + '?t=' + $token
-  Write-Output ('REPORT_URL=' + $url)
-
   $identity = @{port=$port;token=$token;pid=$PID;started_at=(Get-Date).ToString('o')} | ConvertTo-Json -Compress
-  if (Test-Path -LiteralPath $identityPath) { [IO.File]::SetAttributes($identityPath,[IO.FileAttributes]::Normal) }
-  [IO.File]::WriteAllText($identityPath, $identity, [Text.UTF8Encoding]::new($false))
-  [IO.File]::SetAttributes($identityPath,[IO.FileAttributes]::Hidden)
+  try { if ($identityPath) { [IO.File]::WriteAllText($identityPath, $identity, [Text.UTF8Encoding]::new($false)) } } catch { Write-Warning $_.Exception.Message }
+  Write-Output ('REPORT_URL=' + $url)
   Open-Report $url
   $started = Get-Date; $lastHeartbeat = $null; $closedAt = $null
 
@@ -10509,7 +10572,7 @@ try {
         } elseif ($method -eq 'GET' -or $method -eq 'HEAD') {
           if (Test-Path -LiteralPath $statePath -PathType Leaf) { $body = [IO.File]::ReadAllBytes($statePath) }
           else { $body = [Text.Encoding]::UTF8.GetBytes('{}') }
-          Send-Response $stream 200 'OK' $body 'application/json; charset=utf-8' ($method -eq 'HEAD')
+          Send-Response $stream 200 'OK' $body 'application/json; charset=utf-8' ($method -eq 'HEAD') ('X-Report-State-Writable: ' + $(if ($stateWritable) { '1' } else { '0' }))
         } elseif (-not $isWrite) {
           Send-Status $stream 405 'Method Not Allowed' $false
         } elseif ($null -eq $bodyBytes) {
@@ -10525,7 +10588,8 @@ try {
             try {
               [IO.File]::WriteAllBytes($stateTmpPath, $bodyBytes)
               if (Test-Path -LiteralPath $statePath -PathType Leaf) {
-                try { [IO.File]::Replace($stateTmpPath, $statePath, $null) }
+                # PowerShell 5.1 turns $null into '' for a string argument, and Replace rejects ''.
+                try { [IO.File]::Replace($stateTmpPath, $statePath, [NullString]::Value) }
                 catch { [IO.File]::Copy($stateTmpPath, $statePath, $true); [IO.File]::Delete($stateTmpPath) }
               } else { [IO.File]::Move($stateTmpPath, $statePath) }
               Send-Response $stream 200 'OK' ([Text.Encoding]::UTF8.GetBytes('{"ok":true}')) 'application/json; charset=utf-8' $false
@@ -10549,7 +10613,7 @@ try {
       else { $relative = [Uri]::UnescapeDataString($requestPath.TrimStart('/')).Replace('/', [IO.Path]::DirectorySeparatorChar) }
       $fullPath = [IO.Path]::GetFullPath((Join-Path $root $relative))
       $rootPrefix = $root.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-      if ($headers['Host'] -ne ('127.0.0.1:' + $port) -or $fullPath -eq $identityPath -or $fullPath -eq $portPath -or $fullPath -eq $stateTmpPath -or -not $fullPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+      if ($headers['Host'] -ne ('127.0.0.1:' + $port) -or $fullPath -eq $legacyIdentityPath -or $fullPath -eq $portPath -or $fullPath -eq $stateTmpPath -or -not $fullPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         Send-Response $stream 403 'Forbidden' ([Text.Encoding]::UTF8.GetBytes('Forbidden')) 'text/plain; charset=utf-8' ($method -eq 'HEAD')
       } elseif (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
         Send-Response $stream 404 'Not Found' ([Text.Encoding]::UTF8.GetBytes('Not Found')) 'text/plain; charset=utf-8' ($method -eq 'HEAD')
@@ -10568,7 +10632,7 @@ try {
 } finally {
   $listener.Stop()
   if ($owned) {
-    try { if (Test-Path -LiteralPath $identityPath) { [IO.File]::Delete($identityPath) } } catch {}
+    try { if ($identityPath -and (Test-Path -LiteralPath $identityPath)) { [IO.File]::Delete($identityPath) } } catch {}
     $mutex.ReleaseMutex()
   }
   $mutex.Dispose()
@@ -10621,7 +10685,7 @@ try {
       if (!originalPdfBytes) throw new Error("先にPDFを読み込んでください");
       if (!allowEmpty && !findings.length) throw new Error("先にCopilot回答を取り込んでください");
         const data = await buildReportDataWithHighlights();
-        data.app_version = "v93-copilot-text-first-no-fallback";
+        data.app_version = currentAppVersion();
         data.report_viewer = "browser-built-pdfjs-split-payload-source-pdf-highlight-v93-copilot-text-first-no-fallback";
         data.pdf_file = "_data/assets/pdf_chunks/*.js に元PDFを小分けBase64として同梱";
         if (referenceList.length) data.reference_pdf_files = referenceList.map((ref,index)=>({file_name:ref.fileName,path:`_data/assets/pdf_chunks/ref${index+1}_*.js`}));
@@ -10640,6 +10704,7 @@ try {
           "5. quote がテキストレイヤーと一致しない場合は、概略範囲へ退避せずエラーとして表示します。",
           "6. 「確認済み」の印は、展開したフォルダ内の _data/確認状況.json に保存されます。途中で閉じても、開き直せば続きから見られます。",
           "   フォルダごと渡せば、相手にも確認の進み具合が見えます（「指摘レポートを開く.cmd」から開いた場合）。",
+          "   書き込みできないフォルダ（閲覧専用の共有フォルダなど）から開いたときは、確認済みの印はそのPCのブラウザの中にだけ保存されます。",
           "",
           "元PDFは _data/assets/pdf_chunks/*.js に小分けして同梱し、レポート表示時にBlobとして復元します。ページJPEGは同梱しません。",
           "ZIP生成はブラウザー内で完結します。ローカルサーバーへ送信しないため、生成時の Failed to fetch は発生しません。",
@@ -12123,7 +12188,7 @@ try {
       if (els.fullReviewBtn) els.fullReviewBtn.disabled = !pdfDoc || autoReviewRunning || fullRunActive;
       if (els.autoReviewBtn) els.autoReviewBtn.disabled = !pdfDoc || autoReviewRunning || fullRunActive;
       if (els.consistencyReviewBtn) els.consistencyReviewBtn.disabled = !pdfDoc || autoReviewRunning || fullRunActive;
-      if (els.autoReviewAllBtn) els.autoReviewAllBtn.disabled = !pdfDoc || autoReviewRunning;
+      if (els.autoReviewAllBtn) els.autoReviewAllBtn.disabled = !pdfDoc || autoReviewRunning || fullRunActive;
       if (typeof updateReferenceUi === "function") updateReferenceUi();
     }
     let pdfSetupAutoCollapsed = false;
@@ -12295,7 +12360,7 @@ ${refRule}`;
           lastAutoPacketPageMaps.set(effectivePacket.packetId, buildClientPacketPageMapRows(effectivePacket));
         }
         setStatus("校正の準備をしています。");
-        const pdfBytes = await buildReviewPacketPdfBytes(effectivePacket);
+        const pdfBytes = await buildReviewPacketPdfBytesForSend(effectivePacket);
         assertCurrentReviewOperation(operationOwner);
         Object.assign(packet, effectivePacket);
         const sidecar = await buildPacketTextSidecar(effectivePacket, { returnMetadata: true });
@@ -12635,7 +12700,7 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
         const basePageMap = buildClientPacketPageMapRows(effectivePacket);
         if (lastAutoPacketPageMaps) lastAutoPacketPageMaps.set(effectivePacket.packetId, basePageMap);
         setStatus(`校正の準備をしています（${effectivePacket.targetCheckPages.length}ページ）。`);
-        const pdfBytes = await buildReviewPacketPdfBytes(effectivePacket);
+        const pdfBytes = await buildReviewPacketPdfBytesForSend(effectivePacket);
         assertCurrentReviewOperation(operationOwner);
         Object.assign(packet, effectivePacket);
         const sidecar = await buildPacketTextSidecar(effectivePacket, { returnMetadata: true });
@@ -12848,7 +12913,7 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
         if (!isCurrentReviewOperation(operationOwner)) return;
         console.error(error);
         lastAutoStartError = String(error?.message || error);
-        setAutoCard("整合性レビューに失敗しました: " + (error?.message || error));
+        setAutoCard("整合性レビューに失敗しました: " + escapeHtmlAuto(error?.message || error));
         showToast("整合性レビューに失敗しました");
       } finally {
         if (!isCurrentReviewOperation(operationOwner)) return;

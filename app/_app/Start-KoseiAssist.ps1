@@ -51,9 +51,6 @@ if ($parseFailures.Count -gt 0) {
     try { Add-Type -AssemblyName PresentationFramework -ErrorAction Stop; [void][System.Windows.MessageBox]::Show($summary, 'PDF校正アシスト') } catch {}
     exit 1
 }
-# 前回実行のURLを新しい起動オープナーが誤読しないよう、モジュール読込前に除去する。
-try { Remove-Item -LiteralPath $UrlFile -Force -ErrorAction SilentlyContinue } catch { Write-KoseiStartupFailure ('stale url cleanup warning: ' + $_.Exception.Message) }
-
 try {
     . (Join-Path (Join-Path $Root 'src') 'Paths.ps1')
     Set-KoseiRoot -Root $Root
@@ -70,29 +67,40 @@ try {
 }
 
 $settings = Get-KoseiSettings
+# 二重起動を避けるため、URL削除・掃除・リカバリより先に既存サーバーの稼働を確認する。
+# HTTP 200 かつ自アプリ固有の /__health JSON（ok=true, app='pdf-kosei-assist'、または app 導入前の旧版 version 形式）のみを既存サーバーとみなす。
+$listeningPorts = @($settings.server_ports)
+try { $listeningPorts = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { [int]$_.Port }) } catch {}
+foreach ($existingPort in @($settings.server_ports)) {
+    if ($listeningPorts -notcontains [int]$existingPort) { continue }
+    $existingUrl = 'http://127.0.0.1:' + [int]$existingPort + '/'
+    try {
+        $health = Invoke-WebRequest -UseBasicParsing -Uri ($existingUrl + '__health') -Method Get -TimeoutSec 1
+        if ([int]$health.StatusCode -ne 200) { continue }
+        $healthJson = $null
+        try { $healthJson = $health.Content | ConvertFrom-Json } catch { continue }
+        if ($null -eq $healthJson -or $healthJson.ok -ne $true) { continue }
+        $healthApp = if ($healthJson.PSObject.Properties.Name -contains 'app') { [string]$healthJson.app } else { '' }
+        $healthVer = if ($healthJson.PSObject.Properties.Name -contains 'version') { [string]$healthJson.version } else { '' }
+        $isSelfApp = ($healthApp -eq 'pdf-kosei-assist') -or ([string]::IsNullOrWhiteSpace($healthApp) -and $healthVer -match '^\d+\.\d+(?:\.\d+)?$')
+        if (-not $isSelfApp) { continue }
+        $runningVersion = $healthVer
+        if ([string]::IsNullOrWhiteSpace($runningVersion)) { $runningVersion = '不明' }
+        $localVersion = Get-KoseiAppVersion
+        if ($runningVersion -ne $localVersion) {
+            Write-KoseiStartupFailure ('別の版のアプリが起動中です（起動中: v' + $runningVersion + ' / この起動: v' + $localVersion + '）')
+        }
+        Write-KoseiStartupFailure ('already running: ' + $existingUrl)
+        if (-not $NoBrowser) { Start-Process $existingUrl | Out-Null }
+        exit 0
+    } catch {}
+}
+# 既存サーバーが無いことを確認してから、前回実行のURL削除・掃除・リカバリを行う。
+try { Remove-Item -LiteralPath $UrlFile -Force -ErrorAction SilentlyContinue } catch { Write-KoseiStartupFailure ('stale url cleanup warning: ' + $_.Exception.Message) }
 $sendToRepair=Repair-KoseiSendToShortcut
 if(!$sendToRepair.ok){Write-KoseiLog ('sendto repair warning: '+$sendToRepair.error) 'WARN'}
 $null = Invoke-KoseiRetentionSweep -Settings $settings
 $null = Initialize-KoseiJobRecovery -Settings $settings
-# 二重起動を避け、既存の正常なサーバーがあればそのURLを開いて終了する。
-foreach ($existingPort in @($settings.server_ports)) {
-    $existingUrl = 'http://127.0.0.1:' + [int]$existingPort + '/'
-    try {
-        $health = Invoke-WebRequest -UseBasicParsing -Uri ($existingUrl + '__health') -Method Get -TimeoutSec 1
-        if ([int]$health.StatusCode -ge 200 -and [int]$health.StatusCode -lt 500) {
-            $runningVersion = '不明'
-            try { $runningVersion = [string](($health.Content | ConvertFrom-Json).version) } catch {}
-            if ([string]::IsNullOrWhiteSpace($runningVersion)) { $runningVersion = '不明' }
-            $localVersion = Get-KoseiAppVersion
-            if ($runningVersion -ne $localVersion) {
-                Write-KoseiStartupFailure ('別の版のアプリが起動中です（起動中: v' + $runningVersion + ' / この起動: v' + $localVersion + '）')
-            }
-            Write-KoseiStartupFailure ('already running: ' + $existingUrl)
-            if (-not $NoBrowser) { Start-Process $existingUrl | Out-Null }
-            exit 0
-        }
-    } catch {}
-}
 # This process owns a fresh, nonsecret launch identity.  Set it only after the
 # existing-server early exit so a second launcher cannot authorize a new
 # Copilot target against the already-running app's session.
@@ -128,10 +136,11 @@ if (-not $NoWarmup) {
     $wps = [powershell]::Create()
     $null = $wps.AddScript($warmupWorker).AddArgument($Root)
     $wasync = $wps.BeginInvoke()
-    $warmupHandle = @{ PowerShell = $wps; Async = $wasync }
+    $warmupHandle = [pscustomobject]@{ Kind = 'warmup'; PowerShell = $wps; Async = $wasync; Disposed = $false }
 }
 
 # --- ブラウザ起動（サーバーがURLファイルを書いた後に開く） ---
+$browserOpenerHandle = $null
 if (-not $NoBrowser) {
     $opener = {
         param([string]$UrlFile, [datetime]$LaunchStartedAt)
@@ -150,16 +159,26 @@ if (-not $NoBrowser) {
     }
     $ops = [powershell]::Create()
     $null = $ops.AddScript($opener).AddArgument($UrlFile).AddArgument($LaunchStartedAt)
-    $null = $ops.BeginInvoke()
+    $oasync = $ops.BeginInvoke()
+    $browserOpenerHandle = [pscustomobject]@{ Kind = 'browser-opener'; PowerShell = $ops; Async = $oasync; Disposed = $false }
 }
 
 # --- サーバー（フォアグラウンド。Ctrl+Cで停止） ---
 try {
-    Start-KoseiServer -Settings $settings -NoAutoShutdown:$NoAutoShutdown
+    Start-KoseiServer -Settings $settings -NoAutoShutdown:$NoAutoShutdown -BackgroundHandles @($warmupHandle, $browserOpenerHandle)
 } finally {
-    if ($warmupHandle) {
-        try { $warmupHandle.PowerShell.Stop() } catch {}
-        try { $warmupHandle.PowerShell.Dispose() } catch {}
+    foreach ($bgHandle in @($warmupHandle, $browserOpenerHandle)) {
+        if ($null -ne $bgHandle -and -not $bgHandle.Disposed) {
+            try {
+                if ($bgHandle.Async -and $bgHandle.Async.IsCompleted) {
+                    try { $null = $bgHandle.PowerShell.EndInvoke($bgHandle.Async) } catch {}
+                } else {
+                    try { $bgHandle.PowerShell.Stop() } catch {}
+                }
+            } catch {}
+            try { $bgHandle.PowerShell.Dispose() } catch {}
+            $bgHandle.Disposed = $true
+        }
     }
     Write-KoseiLog (Get-KoseiLifecycleLogHeading -Phase '終了') 'INFO'
 }

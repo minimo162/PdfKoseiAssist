@@ -112,15 +112,41 @@ function ConvertFrom-KoseiReleaseManifest {
     return $manifest
 }
 
+if ($null -eq $script:KoseiDeferredManifestHandles) { $script:KoseiDeferredManifestHandles = New-Object System.Collections.ArrayList }
+
+function Clear-KoseiDeferredManifestHandles {
+    foreach ($entry in @($script:KoseiDeferredManifestHandles.ToArray())) {
+        if ($null -eq $entry.StopAsync -or $entry.StopAsync.IsCompleted) {
+            if ($null -ne $entry.StopAsync) { try { $entry.PowerShell.EndStop($entry.StopAsync) } catch {} }
+            try { $entry.PowerShell.Dispose() } catch {}
+            $null = $script:KoseiDeferredManifestHandles.Remove($entry)
+        }
+    }
+}
+
 function Read-KoseiReleaseManifest {
     # 共有フォルダにつながらないとき、UNC パスの確認は数十秒止まることがある。待つのは一定時間まで。
     param([Parameter(Mandatory=$true)][string]$Source, [int]$TimeoutMilliseconds = 8000)
+    Clear-KoseiDeferredManifestHandles
     $path = Join-Path $Source $script:KoseiManifestName
     $ps = [powershell]::Create()
     $null = $ps.AddScript({ param($Path) if (-not [IO.File]::Exists($Path)) { return '' }; return [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) }).AddArgument($path)
     $async = $ps.BeginInvoke()
     if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMilliseconds)) {
-        try { $null = $ps.BeginStop($null, $null) } catch {}
+        $stopAsync = $null
+        try { $stopAsync = $ps.BeginStop($null, $null) } catch {}
+        $stopped = $false
+        if ($null -ne $stopAsync) {
+            try { $stopped = $stopAsync.AsyncWaitHandle.WaitOne(500) } catch {}
+            if ($stopped) {
+                try { $ps.EndStop($stopAsync) } catch {}
+                try { $ps.Dispose() } catch {}
+            } else {
+                $null = $script:KoseiDeferredManifestHandles.Add([pscustomobject]@{ PowerShell = $ps; StopAsync = $stopAsync })
+            }
+        } else {
+            try { $ps.Dispose() } catch {}
+        }
         throw ('KOSEI_SOURCE_OFFLINE: 配布フォルダに時間内に接続できませんでした: ' + $Source)
     }
     try { $text = [string](@($ps.EndInvoke($async)) -join '') }
@@ -253,8 +279,12 @@ function Sync-KoseiSettings {
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
         $temp = $to + '.new'
         [IO.File]::WriteAllBytes($temp, $bytes)
-        if ([IO.File]::Exists($to)) { [IO.File]::Delete($to) }
-        [IO.File]::Move($temp, $to)
+        try {
+            # PowerShell は文字列引数の $null を空文字にする（File.Replace が失敗する）ので、NullString で「控えなし」を渡す。
+            if ([IO.File]::Exists($to)) { [IO.File]::Replace($temp, $to, [NullString]::Value) } else { [IO.File]::Move($temp, $to) }
+        } finally {
+            if ([IO.File]::Exists($temp)) { try { [IO.File]::Delete($temp) } catch {} }
+        }
     } elseif ([IO.File]::Exists($to)) {
         [IO.File]::Delete($to)
     }
@@ -439,6 +469,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         if ($Entry -eq 'Drop') { & $entryScript -Paths $Paths } else { & $entryScript }
     } finally {
+        Clear-KoseiDeferredManifestHandles
         if ($global:KoseiLauncherSplash) { Close-KoseiLauncherSplash $global:KoseiLauncherSplash; $global:KoseiLauncherSplash = $null }
     }
     exit $LASTEXITCODE

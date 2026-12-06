@@ -214,7 +214,7 @@ function makeCard(no) {
   };
 }
 
-function makePage({ protocol = "http:", search = "?t=tok123", fileState = {}, getStatus = 200, putStatus = 200, local = {} } = {}) {
+function makePage({ protocol = "http:", search = "?t=tok123", fileState = {}, getStatus = 200, putStatus = 200, local = {}, writable = null } = {}) {
   const cards = [1, 2, 3, 5].map(makeCard);
   const store = new Map(Object.entries(local));
   const calls = [];
@@ -222,7 +222,8 @@ function makePage({ protocol = "http:", search = "?t=tok123", fileState = {}, ge
   const fetchStub = async (url, opts = {}) => {
     calls.push({ url, method: opts.method || "GET", headers: opts.headers || {}, body: opts.body ? JSON.parse(opts.body) : null });
     if ((opts.method || "GET") === "GET") {
-      return { ok: getStatus === 200, status: getStatus, json: async () => fileState };
+      const headers = writable == null ? undefined : { get: (name) => (String(name).toLowerCase() === "x-report-state-writable" ? (writable ? "1" : "0") : null) };
+      return { ok: getStatus === 200, status: getStatus, headers, json: async () => fileState };
     }
     return { ok: putStatus === 200, status: putStatus, json: async () => ({ ok: true }) };
   };
@@ -304,6 +305,25 @@ try {
   t("サーバーが無いときは localStorage から読む", direct.checked() === "2,5", direct.checked());
   t("サーバーが無いときは通信しない", direct.calls.length === 0, JSON.stringify(direct.calls));
   t("サーバーが無いときも localStorage に保存する", direct.store.get(key) === JSON.stringify(["2", "5"]), direct.store.get(key));
+
+  // 結果フォルダが書き込めない（閲覧専用の共有フォルダ）ときは、ファイルに書きに行かず、ブラウザに残すことを知らせる
+  const readOnly = makePage({ fileState: { exported_at: exportedAt, done: ["2"] }, local: { [key]: JSON.stringify(["1", "5"]) }, writable: false });
+  await readOnly.loadDone();
+  t("書き込めないフォルダでは自分のブラウザの控えを優先して読む", readOnly.checked() === "1,5", readOnly.checked());
+  readOnly.cards[2].cb.checked = true;
+  readOnly.persistDone();
+  await sleep(400);
+  t("書き込めないフォルダではファイルへ保存しに行かない", !readOnly.calls.some((c) => c.method === "PUT"), JSON.stringify(readOnly.calls));
+  t("書き込めないフォルダでも localStorage に保存する", readOnly.store.get(key) === JSON.stringify(["1", "3", "5"]), readOnly.store.get(key));
+  t("書き込めないフォルダでは、ブラウザにだけ保存されることを画面に出す",
+    readOnly.notes.length === 1 && /このPCのブラウザにだけ保存されます/.test(readOnly.notes[0].textContent) && !readOnly.notes[0].hidden,
+    JSON.stringify(readOnly.notes));
+  const readOnlyNoLocal = makePage({ fileState: { exported_at: exportedAt, done: ["2"] }, writable: false });
+  await readOnlyNoLocal.loadDone();
+  t("書き込めないフォルダで控えが無ければフォルダの記録を見せる", readOnlyNoLocal.checked() === "2", readOnlyNoLocal.checked());
+  const writableFolder = makePage({ fileState: {}, writable: true });
+  await writableFolder.loadDone();
+  t("書き込めるフォルダでは注意を出さない", writableFolder.notes.length === 0, JSON.stringify(writableFolder.notes));
 
   // GET に失敗したら localStorage にフォールバックし、以後ファイルには書かない
   const down = makePage({ getStatus: 500, local: { [key]: JSON.stringify(["3"]) } });

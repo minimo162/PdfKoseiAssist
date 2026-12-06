@@ -31,7 +31,7 @@ export function reconstructTextContentByVisualLines(content) {
   const out = [];
   for (const line of lines) {
     const parts = line.items.sort((a, b) => a.x - b.x);
-    let text = "", prevRight = null, prevHeight = medianHeight, pendingSpace = false;
+    let text = "", prevRight = null, prevHeight = medianHeight;
     const emitted = [];
     for (const part of parts) {
       if (part.isSpace) {
@@ -47,8 +47,6 @@ export function reconstructTextContentByVisualLines(content) {
       if (duplicate) continue;
       const gap = prevRight === null ? 0 : part.x - prevRight;
       const threshold = Math.max(2.5, Math.min(14, prevHeight * 0.35));
-      if (pendingSpace && text && !/\s$/.test(text) && !/^\s/.test(part.str)) text += " ";
-      pendingSpace = false;
       if (text && gap > threshold && !/\s$/.test(text) && !/^\s/.test(part.str)) text += " ";
       text += part.str;
       emitted.push(part);

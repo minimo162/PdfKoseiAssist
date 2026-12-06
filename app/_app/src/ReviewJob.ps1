@@ -2214,6 +2214,10 @@ function Update-KoseiJobHandles {
                 Write-KoseiLog ("ジョブrunspace終了時エラー job=" + $id + ": " + $_.Exception.Message) 'WARN'
             }
             try { $h.PowerShell.Dispose() } catch {}
+            $completedState = $script:KoseiJobs[$id]
+            if ($null -ne $completedState -and (Test-KoseiTerminalJobMode -State $completedState) -and [bool]$completedState.result_retained) {
+                $script:KoseiRecoverableJobId = [string]$id
+            }
             $done += $id
         }
     }
@@ -2534,6 +2538,8 @@ function Invoke-KoseiPacket {
     $fatalScreenFailure = $false
     $needsUserVisibility = $false
     $terminalStatus = ''
+    $hasTerminalError = $false
+    $terminalError = ''
     try {
         if (-not (Test-KoseiFileSha256 -Path ([string]$Packet.prompt_path) -Expected ([string]$Packet.prompt_sha256) -Required)) { throw 'PROMPTファイルが作成後に変更されたか、読み取れません。' }
         $textRequired = @('text','masked-text') -contains [string]$State.attach_mode
@@ -2995,44 +3001,51 @@ function Invoke-KoseiPacket {
         $terminalStatus = [string]$statusProbe.status
         $Packet.warning = [string]$statusProbe.warning
     } catch {
-        $detail=[string]$_.Exception.Message
-        $failureKind = Get-KoseiFailureKind -ErrorRecord $_
-        $cdpUnrecoverable = $false
-        if ($failureKind -eq 'cdp_reconnect_required' -or $failureKind -eq 'cdp_transport') {
-            # ここまで来た CDP 障害は復旧を使い切ったもの。入力を保持して次回起動で再開できるようにし、
-            # このワーカーは止める（死んだ窓で残りのパケットを次々に失敗させない）。
-            $State.input_retained_for_resume = $true
-            $cdpUnrecoverable = $true
+        if (-not (& $CanCommit)) {
+            Write-KoseiLog ("リース失効後の例外を破棄 job=" + $State.id + " packet=" + $Packet.packet_id + ": " + $_.Exception.Message) 'WARN'
             $fatalScreenFailure = $true
-        }
-        if ($failureKind -eq 'needs_user_visibility') {
-            $needsUserVisibility = $true
-            $fatalScreenFailure = $true
-            $State.needs_user_visibility = $true
-            $State.error = 'Copilot画面を表示してから同じパケットを再試行してください。'
-            $Packet.status = 'paused'
-            $Packet.error = ''
-            Write-KoseiLog 'Copilot画面の確認待ちに切り替えました。画面を表示して同じパケットを再試行してください。' 'WARN'
         } else {
-            $Packet.status = 'error'
-            if ($detail -match 'Copilotへのサインインが必要|Copilot画面が準備できません') {
+            $detail=[string]$_.Exception.Message
+            $failureKind = Get-KoseiFailureKind -ErrorRecord $_
+            $cdpUnrecoverable = $false
+            if ($failureKind -eq 'cdp_reconnect_required' -or $failureKind -eq 'cdp_transport') {
+                # ここまで来た CDP 障害は復旧を使い切ったもの。入力を保持して次回起動で再開できるようにし、
+                # このワーカーは止める（死んだ窓で残りのパケットを次々に失敗させない）。
+                $State.input_retained_for_resume = $true
+                $cdpUnrecoverable = $true
                 $fatalScreenFailure = $true
-                $State.error = $detail
             }
-            $cause = ''
-            if ($cdpUnrecoverable) {
-                # 包み直しを重ねているので、一番内側（Edge から実際に返った失敗）を原因として出す。
-                $innermost = $_.Exception
-                while ($null -ne $innermost.InnerException) { $innermost = $innermost.InnerException }
-                if (-not [object]::ReferenceEquals($innermost, $_.Exception)) { $cause = [string]$innermost.Message }
-            }
-            Write-KoseiLog ("パケット失敗 job=" + $State.id + " packet=" + $Packet.packet_id + ": " + $detail + $(if ($cause) { ' cause=' + $cause } else { '' })) 'ERROR'
-            if ($cdpUnrecoverable) {
-                if ($cause.Length -gt 160) { $cause = $cause.Substring(0,160) + '…' }
-                $Packet.error = $detail + '完了済みの結果は保持しています。アプリを再起動すると、このパケットから自動で再開します。' + $(if ($cause) { '（原因: ' + $cause + '）' } else { '' })
+            if ($failureKind -eq 'needs_user_visibility') {
+                $needsUserVisibility = $true
+                $fatalScreenFailure = $true
+                $State.needs_user_visibility = $true
+                $State.error = 'Copilot画面を表示してから同じパケットを再試行してください。'
+                $terminalStatus = 'paused'
+                $hasTerminalError = $true
+                $terminalError = ''
+                Write-KoseiLog 'Copilot画面の確認待ちに切り替えました。画面を表示して同じパケットを再試行してください。' 'WARN'
             } else {
-                if($detail.Length -gt 200){$detail=$detail.Substring(0,200)+'…'}
-                $Packet.error = $detail+'（詳細はログ/runtime\answersを参照）'
+                $terminalStatus = 'error'
+                $hasTerminalError = $true
+                if ($detail -match 'Copilotへのサインインが必要|Copilot画面が準備できません') {
+                    $fatalScreenFailure = $true
+                    $State.error = $detail
+                }
+                $cause = ''
+                if ($cdpUnrecoverable) {
+                    # 包み直しを重ねているので、一番内側（Edge から実際に返った失敗）を原因として出す。
+                    $innermost = $_.Exception
+                    while ($null -ne $innermost.InnerException) { $innermost = $innermost.InnerException }
+                    if (-not [object]::ReferenceEquals($innermost, $_.Exception)) { $cause = [string]$innermost.Message }
+                }
+                Write-KoseiLog ("パケット失敗 job=" + $State.id + " packet=" + $Packet.packet_id + ": " + $detail + $(if ($cause) { ' cause=' + $cause } else { '' })) 'ERROR'
+                if ($cdpUnrecoverable) {
+                    if ($cause.Length -gt 160) { $cause = $cause.Substring(0,160) + '…' }
+                    $terminalError = $detail + '完了済みの結果は保持しています。アプリを再起動すると、このパケットから自動で再開します。' + $(if ($cause) { '（原因: ' + $cause + '）' } else { '' })
+                } else {
+                    if($detail.Length -gt 200){$detail=$detail.Substring(0,200)+'…'}
+                    $terminalError = $detail+'（詳細はログ/runtime\answersを参照）'
+                }
             }
         }
     } finally {
@@ -3055,7 +3068,8 @@ function Invoke-KoseiPacket {
                 $Packet.result_sha256 = Get-KoseiFileSha256 -Path $resultPath
             } catch {
                 $terminalStatus = 'error'
-                $Packet.error = '復旧checkpointを保存できませんでした: ' + [string]$_.Exception.Message
+                $hasTerminalError = $true
+                $terminalError = '復旧checkpointを保存できませんでした: ' + [string]$_.Exception.Message
                 Write-KoseiLog ("復旧checkpoint保存失敗 packet=" + $Packet.packet_id + ': ' + $_.Exception.Message) 'ERROR'
             }
             finally {
@@ -3070,6 +3084,7 @@ function Invoke-KoseiPacket {
         try {
             if (& $CanCommit) {
                 $Packet.status = $terminalStatus
+                if ($hasTerminalError) { $Packet.error = $terminalError }
                 $Packet.completed_at = (Get-Date).ToString('s')
                 if ($terminalStatus -ne 'paused') { $State.packets_done = [int]$State.packets_done + 1 }
                 $terminalCommitted = $true
@@ -3368,6 +3383,35 @@ function Start-KoseiReviewJob {
             $reviewFlags = Get-KoseiValidatedReviewFlags -Settings $settings
             Write-KoseiLog ("reviewエンジン engine=$($reviewFlags.review_engine) gap=$($reviewFlags.review_gap_pass) profile_batch=$($reviewFlags.review_profile_batch) profile_single=$($reviewFlags.review_profile_single)") 'INFO'
 
+            # 起動直後のウォームアップが進行中なら、HTTPハンドラではなくこのバックグラウンドRunspaceで最大120秒待つ。
+            $warmupAbortError = ''
+            if (Get-Command Read-KoseiWarmupStatus -ErrorAction SilentlyContinue) {
+                $warmup = Read-KoseiWarmupStatus
+                if ([string]$warmup.state -eq 'preparing') {
+                    $State.phase = 'preparing'
+                    & $touch
+                    $warmupDeadline = (Get-Date).AddSeconds(120)
+                    $lastWarmupTouch = Get-Date
+                    while (@('preparing', 'unknown') -contains [string]$warmup.state -and -not [bool]$State.cancel_requested -and (Get-Date) -lt $warmupDeadline) {
+                        Start-Sleep -Milliseconds 500
+                        $warmup = Read-KoseiWarmupStatus
+                        if (((Get-Date) - $lastWarmupTouch).TotalSeconds -ge 5) {
+                            $lastWarmupTouch = Get-Date
+                            & $touch
+                        }
+                    }
+                    if (-not [bool]$State.cancel_requested) {
+                        if ([string]$warmup.state -eq 'signin_required') {
+                            $warmupAbortError = 'Copilotへのサインインが必要です。[Copilot画面を表示]からサインインして、再実行してください。'
+                        } elseif ([string]$warmup.state -eq 'error') {
+                            $warmupAbortError = 'Copilot画面が準備できませんでした。[Copilot画面を表示]で状態を確認して、再実行してください。'
+                        } elseif (@('preparing', 'unknown') -contains [string]$warmup.state) {
+                            $warmupAbortError = 'Copilot画面の準備が120秒以内に完了しませんでした。[Copilot画面を表示]で状態を確認してください。'
+                        }
+                    }
+                }
+            }
+
             # Full-run packets carry an optional ordered stage.  Legacy jobs have
             # one implicit stage, so the existing standalone behavior remains
             # unchanged.  A later stage is not even assigned to a worker until
@@ -3380,6 +3424,14 @@ function Start-KoseiReviewJob {
             $parallelSetupError = ''
             $workerPages = $null
             $shared = $null
+            if (-not [string]::IsNullOrWhiteSpace($warmupAbortError)) {
+                for ($packetIndex = 0; $packetIndex -lt @($State.per_packet).Count; $packetIndex++) {
+                    $null = Set-KoseiPacketTerminalStatus -State $State -Index $packetIndex -Status 'error' -Error $warmupAbortError
+                }
+                $stageGroups = @()
+            } elseif ([bool]$State.cancel_requested) {
+                $stageGroups = @()
+            }
             foreach ($stage in $stageGroups) {
                 $stageIndex = [int]$stage.stage_index
                 $stagePackets = @($stage.packets)
@@ -3490,14 +3542,20 @@ function Start-KoseiReviewJob {
                             & $touch
                             try {
                                 if (Invoke-KoseiPacket -Packet $p -State $State -Settings $Settings -ReviewFlags $ReviewFlags -AnswersDir $AnswersDir -PacketIndex $i -Touch $touch -CanCommit $canCommit -Page $Page) {
+                                    if (-not (& $canCommit)) { break }
                                     if ($State.needs_user_visibility) { $Shared.needs_user_visibility = $true }
                                     $Shared.stop_reasons[[string]$WorkerIndex] = $(if ([string]$p.status -eq 'paused') { 'needs_user_visibility' } elseif ([bool]$State.input_retained_for_resume) { 'cdp_unrecoverable' } else { 'packet_failure' })
                                     $Shared.worker_stop[[string]$WorkerIndex] = $true
                                     break
                                 }
                             } catch {
-                                $null = Set-KoseiPacketTerminalStatus -State $State -Index ([int]$i) -Status 'error' -Error ([string]$_.Exception.Message)
-                                Write-KoseiLog ("パケット失敗 job=" + $State.id + " packet=" + $p.packet_id + ": " + $_.Exception.Message) 'ERROR'
+                                if (& $canCommit) {
+                                    $null = Set-KoseiPacketTerminalStatus -State $State -Index ([int]$i) -Status 'error' -Error ([string]$_.Exception.Message)
+                                    Write-KoseiLog ("パケット失敗 job=" + $State.id + " packet=" + $p.packet_id + ": " + $_.Exception.Message) 'ERROR'
+                                } else {
+                                    Write-KoseiLog ("リース失効後のワーカー例外を破棄 job=" + $State.id + " packet=" + $p.packet_id + ": " + $_.Exception.Message) 'WARN'
+                                    break
+                                }
                             }
                         }
                     }
@@ -3561,7 +3619,8 @@ function Start-KoseiReviewJob {
                 }
                 if ($hasError) {
                     $State.mode = 'error'
-                    $State.error = if (-not [string]::IsNullOrWhiteSpace($parallelSetupError)) { $parallelSetupError }
+                    $State.error = if (-not [string]::IsNullOrWhiteSpace($warmupAbortError)) { $warmupAbortError }
+                        elseif (-not [string]::IsNullOrWhiteSpace($parallelSetupError)) { $parallelSetupError }
                         elseif ([bool]$State.input_retained_for_resume) { 'Copilot（Edge）との接続が切れ、自動再接続でも復旧できなかったため途中で停止しました。完了済みの結果は保持しています。アプリを再起動すると未完了のパケットだけ自動で再開します。' }
                         else { '一部のパケットが失敗しました。' }
                 }
@@ -3598,7 +3657,6 @@ function Start-KoseiReviewJob {
                      if (-not [bool]$State.input_retained_for_resume) { Remove-KoseiJobInputArtifacts -State $State }
                      $State.recovery_checkpoint_ready = $true
                      Write-KoseiJobJournal -State $State
-                    $script:KoseiRecoverableJobId = [string]$State.id
                 } else {
                     Remove-KoseiCompletedJobArtifacts -State $State -Settings $settings -AnswersDir $answersDir
                 }

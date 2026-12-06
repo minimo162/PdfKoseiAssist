@@ -20,8 +20,14 @@ function script(name) {
   const body = source.split(`function ${name} {`)[1].split('\nfunction ')[0];
   const match = body.match(/@'\r?\n([\s\S]*?)\r?\n'@/);
   assert.ok(match, `production script for ${name}`);
-  return match[1].replaceAll('__CONFIGURED_URL__', JSON.stringify('https://m365.cloud.microsoft/chat/'));
+  // 設定URL https://m365.cloud.microsoft/chat/ のときに製品が渡す信頼オリジン（移行ペア）と、共通部品を差し込む。
+  return match[1]
+    .replace('/*__KOSEI_DOM__*/', prelude)
+    .replaceAll('__ALLOWED_ORIGINS__', JSON.stringify(['https://m365.cloud.microsoft', 'https://copilot.cloud.microsoft']))
+    .replaceAll('__INPUT_SELS__', JSON.stringify(['#m365-chat-editor-target-element']));
 }
+const prelude = (source.match(/\$script:KoseiPageJsPrelude = @'\r?\n([\s\S]*?)\r?\n'@/) || [])[1];
+assert.ok(prelude, 'shared page-script prelude');
 const scripts = ['Invoke-KoseiClickSend', 'Invoke-KoseiSameChatRetry'].map(script);
 let browser;
 try { browser = await chromium.launch(); }
@@ -33,19 +39,24 @@ try {
     <button aria-label="Send" onclick="window.sent++">Send</button>
     <button aria-label="Retry" onclick="window.retried++">Retry</button>` }));
   const page = await context.newPage();
+  // copilot.cloud.microsoft は m365.cloud.microsoft の移行先（MC1462915）で、同じ信頼グループとして送れる。
+  // それ以外（サブドメイン・別ポート・http・認証画面・紛らわしいホスト）は従来どおり拒否する。
+  const trusted = new Set(['https://m365.cloud.microsoft', 'https://copilot.cloud.microsoft']);
   for (const origin of ['https://m365.cloud.microsoft', 'https://example.invalid',
     'https://m365.cloud.microsoft.example.invalid', 'http://m365.cloud.microsoft',
     'https://m365.cloud.microsoft:444', 'https://login.microsoftonline.com',
+    'https://copilot.cloud.microsoft', 'https://evil.copilot.cloud.microsoft',
+    'https://copilot.cloud.microsoft.example.invalid', 'http://copilot.cloud.microsoft',
     'https://m365.cloud.microsoft']) {
     // Same page/target, different origin: models redirects before the click.
     await page.goto(`${origin}/chat/`);
-    if (origin === 'https://m365.cloud.microsoft') {
+    if (trusted.has(origin)) {
       for (const js of scripts) await page.evaluate(js);
-      assert.deepEqual(await page.evaluate(() => [window.sent, window.retried]), [1, 1]);
+      assert.deepEqual(await page.evaluate(() => [window.sent, window.retried]), [1, 1], origin);
     } else {
       for (const js of scripts) await assert.rejects(page.evaluate(js), /origin changed/);
       assert.deepEqual(await page.evaluate(() => [window.sent, window.retried]), [0, 0]);
     }
   }
-  console.log('Test-CopilotSendOrigin: PASS (send + retry, 7 same-target origin transitions, no external requests)');
+  console.log('Test-CopilotSendOrigin: PASS (send + retry, 11 same-target origin transitions incl. copilot.cloud.microsoft, no external requests)');
 } finally { await browser.close(); }

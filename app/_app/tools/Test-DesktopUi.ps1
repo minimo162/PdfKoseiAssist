@@ -80,18 +80,23 @@ try {
     } @($role)
     if($role.ExitCode -ne 0 -or ($script:roleNames -join '|') -ne 'a.pdf|b.pdf'){throw 'Role choice was not asked or not returned'}
     # 進み具合の画面：対象と現在の状況を出し、「画面を閉じて続ける」で隠れ、トレイの「進み具合を表示」でまた出る。
-    $status=[hashtable]::Synchronized(@{Status='英文を読み込んでいます';Error='';ExitCode=1;CancelRequested=$false;ShowCopilot=$false;TargetName='report_en.pdf';Seen=$false})
-    $script:statusStage=0;$script:statusTexts=''
+    # L3: モードに応じて見出しも切り替わる（初期値 → 日本語PDFの整合性確認）。
+    $status=[hashtable]::Synchronized(@{Status='英文を読み込んでいます';Error='';ExitCode=1;CancelRequested=$false;ShowCopilot=$false;TargetName='report_en.pdf';StatusHeading='';Seen=$false})
+    $script:statusStage=0;$script:statusTexts='';$script:statusTextsAfterHeading=''
     $statusProbe=New-Object Windows.Forms.Timer;$statusProbe.Interval=200
     $statusProbe.Add_Tick({
         $form=$script:testUi.StatusForm
         if(!$form){return}
         if($script:statusStage -eq 0 -and $form.Visible){
             $script:statusTexts=(@($form.Controls | ForEach-Object { $_.Text }) -join '|')
+            $status.StatusHeading='日本語PDFの整合性を確認しています'
             @($form.Controls | Where-Object { $_.Text -eq '画面を閉じて続ける' })[0].PerformClick();$script:statusStage=1
         } elseif($script:statusStage -eq 1 -and !$form.Visible){
             $script:testUi.ProgressItem.PerformClick();$script:statusStage=2
-        } elseif($script:statusStage -eq 2 -and $form.Visible){$status.Seen=$true;$script:statusStage=3}
+        } elseif($script:statusStage -eq 2 -and $form.Visible){
+            $script:statusTextsAfterHeading=(@($form.Controls | ForEach-Object { $_.Text }) -join '|')
+            $status.Seen=$true;$script:statusStage=3
+        }
     })
     $statusProbe.Start()
     try {
@@ -102,7 +107,39 @@ try {
         } @($status) -StatusWindow -ShowStatusAtStart
     } finally {$statusProbe.Stop();$statusProbe.Dispose()}
     if($status.ExitCode -ne 0){throw ('Status window was not shown, hidden and shown again: stage='+$script:statusStage)}
-    if($script:statusTexts -notmatch '対象：report_en\.pdf' -or $script:statusTexts -notmatch '現在：英文を読み込んでいます' -or $script:statusTexts -notmatch '閉じても校正は続きます'){throw ('Status window text: '+$script:statusTexts)}
+    if($script:statusTexts -notmatch 'PDFを校正しています' -or $script:statusTexts -notmatch '対象：report_en\.pdf' -or $script:statusTexts -notmatch '現在：英文を読み込んでいます' -or $script:statusTexts -notmatch '閉じても校正は続きます'){throw ('Status window text: '+$script:statusTexts)}
+    if($script:statusTextsAfterHeading -notmatch '日本語PDFの整合性を確認しています'){throw ('Status window heading did not update: '+$script:statusTextsAfterHeading)}
     if(!$script:testUi.StatusForm.IsDisposed){throw 'Status window left open'}
+
+    # M2: 同じ文言の途中通知（needs_user_visibility 再発など）でも NotificationSeq が進めば再通知する。
+    $script:toasts=@()
+    function Show-KoseiToastNotification {param($AppId,$Title,$Message,[switch]$Transient) $script:toasts+=@{AppId=$AppId;Message=$Message;Transient=[bool]$Transient};return $true}
+    $repeatNotice=[hashtable]::Synchronized(@{Status='running';Error='';ExitCode=1;CancelRequested=$false;ShowCopilot=$false;Notification='';NotificationSeq=0;NotificationAppId='PdfKoseiAssist.Test'})
+    Invoke-KoseiDesktopWorker $repeatNotice {
+        param($Shared)
+        $Shared.Notification='Edge の Copilot 画面を一度クリックしてください。クリックすると校正が続きます。'
+        $Shared.NotificationSeq=1
+        Start-Sleep -Milliseconds 350
+        $Shared.Notification='Edge の Copilot 画面を一度クリックしてください。クリックすると校正が続きます。'
+        $Shared.NotificationSeq=2
+        Start-Sleep -Milliseconds 350
+        $Shared.ExitCode=0
+    } @($repeatNotice)
+    if($repeatNotice.ExitCode -ne 0 -or $script:toasts.Count -ne 2){throw ('Repeated notification with incremented NotificationSeq was not delivered twice: count='+$script:toasts.Count)}
+
+    # M9: UI ループが異常終了したときも、即 Stop() でワーカーの finally を中断せず終了を待つ。
+    function Show-KoseiDropRoleChoice {param($Names) throw 'Simulated UI error'}
+    $grace=[hashtable]::Synchronized(@{Status='running';Error='';ExitCode=1;CancelRequested=$false;ShowCopilot=$false;RoleChoice=$null;CleanupRan=$false;ShutdownWaitMs=5000})
+    Invoke-KoseiDesktopWorker $grace {
+        param($Shared)
+        try {
+            $Shared.RoleChoice=@('a.pdf','b.pdf')
+            while(!$Shared.CancelRequested){Start-Sleep -Milliseconds 50}
+        } finally {
+            Start-Sleep -Milliseconds 250
+            $Shared.CleanupRan=$true
+        }
+    } @($grace)
+    if(!$grace.CleanupRan -or !$grace.CancelRequested){throw ('Worker finally block was interrupted on abnormal UI exit: cleanup='+$grace.CleanupRan+' cancel='+$grace.CancelRequested)}
     Write-Host ('PASS DesktopUi real WinForms loop; menu latency='+$script:latency+'ms pulses='+$script:pulses)
 } finally {$probe.Stop();$probe.Dispose()}

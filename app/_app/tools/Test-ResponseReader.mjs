@@ -31,9 +31,22 @@ const fail = (name, detail) => results.push({ ok: false, name, detail });
 
 // 製品の抽出式をそのまま取り出して使う。書き写すと本体とずれる。
 const ps = readFileSync(join(ROOT, "src", "CopilotClient.ps1"), "utf8");
-const m = ps.match(/function Get-KoseiLatestResponseText[\s\S]*?\$js = @'\r?\n([\s\S]*?)\r?\n'@/);
+const m = ps.match(/function Get-KoseiLatestResponseText \{[\s\S]*?\$js = @'\r?\n([\s\S]*?)\r?\n'@/);
 if (!m) { console.error("Get-KoseiLatestResponseText の抽出式が見つかりません"); process.exit(1); }
-const EXTRACT_JS = m[1];
+// 共通部品とセレクタ定義も製品のものをそのまま差し込む（書き写すと本体とずれる）。
+const prelude = (ps.match(/\$script:KoseiPageJsPrelude = @'\r?\n([\s\S]*?)\r?\n'@/) || [])[1];
+const psArray = name => {
+  const a = ps.match(new RegExp("\\$script:" + name + " = @\\(([\\s\\S]*?)\\n\\)"));
+  return a ? [...a[1].matchAll(/^\s*'((?:[^']|'')*)',?\s*$/gm)].map(x => x[1].replace(/''/g, "'")) : null;
+};
+const SELECTORS = psArray("KoseiAssistantMessageSelectors"), BODY_SELECTORS = psArray("KoseiAssistantBodySelectors");
+const USER_SCOPE = ((ps.match(/\$script:KoseiUserMessageScope = '((?:[^']|'')*)'/) || [])[1] || "").replace(/''/g, "'");
+if (!prelude || !SELECTORS || !BODY_SELECTORS || !USER_SCOPE) { console.error("共通部品／セレクタ定義が見つかりません"); process.exit(1); }
+const EXTRACT_JS = m[1]
+  .replace("/*__KOSEI_DOM__*/", prelude)
+  .replace("__ASSISTANT_SELECTORS__", JSON.stringify(SELECTORS))
+  .replace("__ASSISTANT_BODY_SELECTORS__", JSON.stringify(BODY_SELECTORS))
+  .replace("__USER_MESSAGE_SCOPE__", JSON.stringify(USER_SCOPE));
 
 const QUOTE = "(Note) *2 Depreciation includes amortization of intangible assets";
 

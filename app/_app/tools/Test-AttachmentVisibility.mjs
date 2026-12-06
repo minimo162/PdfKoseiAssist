@@ -46,7 +46,11 @@ const src = readFileSync(join(here, "..", "src", "CopilotClient.ps1"), "utf8");
 const i = src.indexOf("const itemSels = __ITEM_SELS__");
 const j = src.indexOf("})()", i);
 const jsTemplate = src.slice(src.lastIndexOf("(() => {", i), j + 4);
+// 共通部品（iframe / Shadow DOM の走査・可視判定）も製品のものをそのまま差し込む。
+const domPrelude = (src.match(/\$script:KoseiPageJsPrelude = @'\r?\n([\s\S]*?)\r?\n'@/) || [])[1] || "";
+if (!domPrelude) { console.error("KoseiPageJsPrelude が見つかりません"); process.exit(1); }
 const makeJs = (expected, itemSelectors = [".fai-BebopAttachment"], listSelectors = [".list"]) => jsTemplate
+  .replace("/*__KOSEI_DOM__*/", domPrelude)
   .replace("__ITEM_SELS__", JSON.stringify(itemSelectors))
   .replace("__NAME_SELS__", '[".name"]')
   .replace("__LIST_SELS__", JSON.stringify(listSelectors))

@@ -98,4 +98,17 @@ Assert-KoseiTest ($r.coverage -eq 1.0) ('指摘付きread_errorでフラグを�
 Assert-KoseiTest (-not $r.complete) '指摘付きread_errorを完全確認扱いしました'
 Assert-KoseiTest ($r.verification_state -eq 'needs_review') '指摘付きread_errorのverification_stateがneeds_reviewではありません'
 Assert-KoseiTest ($r.warning -like '*P.5～7は図表の数値を取得できません。*') ('warningにread_errorの注記がありません: ' + $r.warning)
+# 期待ページに 0 以下が混ざっても（target_pages 省略が @(0) に化けた名残）、正しい checked_pages:[1] を対象外で拒否しない。
+$reason=''
+$ok=Test-KoseiReviewAnswerSchema -Object ('{"packet_id":"P","checked_pages":[1],"findings":[{"page":1,"quote":"x"}]}' | ConvertFrom-Json) -ExpectedPacketId 'P' -ExpectedPages @(0) -Reason ([ref]$reason)
+Assert-KoseiTest $ok ('期待ページ@(0)でchecked_pages:[1]を拒否しました: ' + $reason)
+$ok=Test-KoseiReviewAnswerSchema -Object ('{"packet_id":"P","checked_pages":[1,2],"findings":[]}' | ConvertFrom-Json) -ExpectedPacketId 'P' -ExpectedPages @(0,-1,2,1) -Reason ([ref]$reason)
+Assert-KoseiTest $ok ('期待ページに0・負値が混ざってchecked_pagesを拒否しました: ' + $reason)
+$ok=Test-KoseiReviewAnswerSchema -Object ('{"packet_id":"P","checked_pages":[3],"findings":[]}' | ConvertFrom-Json) -ExpectedPacketId 'P' -ExpectedPages @(0,1,2) -Reason ([ref]$reason)
+Assert-KoseiTest (-not $ok) '正の期待ページ外のpage 3を受け入れました'
+$r=Get-KoseiReviewCompleteness -Json '{"packet_id":"P","checked_pages":[1],"findings":[]}' -ExpectedPages @(0) -ExpectedPacketId 'P'
+Assert-KoseiTest ($r.transport_complete) ('期待ページ@(0)で正しい回答をtransport未完了扱いしました: ' + $r.warning)
+Assert-KoseiTest ($r.coverage -eq 1.0) ('期待ページ@(0)のcoverageが不正です: ' + $r.coverage)
+$r=Get-KoseiReviewCompleteness -Json '{"packet_id":"P","checked_pages":[1],"findings":[]}' -ExpectedPages @(0,1,2) -ExpectedPacketId 'P'
+Assert-KoseiTest ($r.coverage -eq 0.5) ('期待ページの0を分母に数えました: ' + $r.coverage)
 Write-Host 'Test-ReviewCompleteness: PASS' -ForegroundColor Green

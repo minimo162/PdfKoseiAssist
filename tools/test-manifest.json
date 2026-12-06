@@ -197,6 +197,11 @@
       "suite": "fast"
     },
     {
+      "path": "app/_app/tools/Test-PersonalCopilotDom.mjs",
+      "suite": "fast",
+      "timeout_seconds": 90
+    },
+    {
       "path": "app/_app/tools/Test-CopilotSession.ps1",
       "suite": "fast",
       "timeout_seconds": 60
@@ -561,6 +566,15 @@
     {
       "path": "app/_app/tools/Test-SignedOkuWidth.mjs",
       "suite": "fast"
+    },
+    {
+      "path": "app/_app/tools/Test-CancelReviewUx.mjs",
+      "suite": "fast"
+    },
+    {
+      "path": "app/_app/tools/Test-ServerSecurityAndLifecycle.ps1",
+      "suite": "fast",
+      "timeout_seconds": 60
     }
   ]
 }

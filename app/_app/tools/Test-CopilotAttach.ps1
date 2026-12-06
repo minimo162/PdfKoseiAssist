@@ -5,7 +5,8 @@
     [string]$TextPath = '',
     # 本ツール専用のEdgeデバッグポート（他ツールと共有しない）
     [int]$CdpPort = 9444,
-    [string]$CopilotUrl = 'https://m365.cloud.microsoft/chat/',
+    # 省略時は本体の既定（src\Settings.ps1 の copilot_url）を使う。
+    [string]$CopilotUrl = '',
     # 添付完了（完了文言または安定チップ）の最大待機秒数
     [int]$AttachWaitSeconds = 90,
     # Copilotチャット入力欄の検出待機秒数。初回はこの間にEdgeでサインインしてください。
@@ -16,7 +17,7 @@
 
 # =====================================================================
 # Test-CopilotAttach.ps1 — PDF校正アシスト v95.3 現行M365逐次添付検証スクリプト
-# （自己完結版: 外部ツール・外部スクリプトに依存しません）
+# （CDP 操作は自己完結。URL とセレクタだけは本体 src\Settings.ps1 の既定値を読む）
 #
 # 目的: CDP DOM.setFileInputFiles による M365 Copilot への逐次ファイル添付
 #       （1ファイルずつ設定し、固有チップを確認）が成立するかを判定する。
@@ -43,19 +44,26 @@
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
-# ---- セレクタ定義（v95.3 仕様書 §7 selectors と同一。UI変更時はここだけ直す） ----
+# ---- URL・セレクタ定義: 本体（src\Settings.ps1 の既定値）をそのまま使う ----
+# 以前はここに同じ定義を書き写していたため、本体だけ直すと検証ツールが古いセレクタのまま残った。
+# Settings.ps1 は副作用の無い定義だけなので dot-source してよい（このツールの関数名とも重ならない）。
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\Settings.ps1')
+$KoseiDefaults = Get-KoseiDefaultSettings
+if ([string]::IsNullOrWhiteSpace($CopilotUrl)) { $CopilotUrl = [string]$KoseiDefaults.copilot_url }
+$defaultSelectors = $KoseiDefaults.selectors
 $Selectors = @{
-    file_input          = '#upload-file-button'
-    file_input_fallback = 'input[type="file"][accept*="pdf"]'
-    attachment_list_any = @('[focusgroup^="toolbar"][aria-label="添付ファイル"]', '[focusgroup^="toolbar"][aria-label*="attach" i]', 'div[role="toolbar"][aria-label="添付ファイル"]', '[role="toolbar"][aria-label*="attach" i]', '.fai-AttachmentList')
-    attachment_item_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment', '.fai-Attachment', '[class*="Attachment"][data-overflow-item]')
-    attachment_name_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment__content > span:first-child', '.fai-Attachment__content span')
-    attachment_list     = '[focusgroup^="toolbar"][aria-label="添付ファイル"], [focusgroup^="toolbar"][aria-label*="attach" i], div[role="toolbar"][aria-label="添付ファイル"], [role="toolbar"][aria-label*="attach" i], .fai-AttachmentList'
-    attachment_item     = '[data-overflow-item="true"][aria-label], .fai-BebopAttachment, .fai-Attachment, [class*="Attachment"][data-overflow-item]'
-    attachment_name     = '[data-overflow-item="true"][aria-label], .fai-BebopAttachment__content > span:first-child, .fai-Attachment__content span'
-    upload_done_pattern = '完了しました|upload(ed)?\s*(complete|finished)'
-    upload_fail_pattern = '失敗|エラー|failed|error'
-    chat_input_any      = @('#m365-chat-editor-target-element', '[data-lexical-editor="true"][contenteditable]', '[role="textbox"][contenteditable]')
+    file_input          = [string]$defaultSelectors.file_input
+    file_input_fallback = [string]$defaultSelectors.file_input_fallback
+    attachment_list_any = @($defaultSelectors.attachment_list_any)
+    attachment_item_any = @($defaultSelectors.attachment_item_any)
+    attachment_name_any = @($defaultSelectors.attachment_name_any)
+    # このツールのページ内JSは単一セレクタ文字列を受けるので、候補をカンマで連結する。
+    attachment_list     = (@($defaultSelectors.attachment_list_any) -join ', ')
+    attachment_item     = (@($defaultSelectors.attachment_item_any) -join ', ')
+    attachment_name     = (@($defaultSelectors.attachment_name_any) -join ', ')
+    upload_done_pattern = [string]$defaultSelectors.upload_done_pattern
+    upload_fail_pattern = [string]$defaultSelectors.upload_fail_pattern
+    chat_input_any      = @($defaultSelectors.chat_input_any)
 }
 
 # ---- データディレクトリ（本ツール専用。他ツールのフォルダは使わない） ----

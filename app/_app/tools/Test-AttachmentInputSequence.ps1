@@ -49,9 +49,10 @@ $doneBranch = $loopSource.IndexOf('} elseif ($live -and $doneRe.IsMatch($live))'
 $progressBranch = $loopSource.IndexOf('} elseif ($live -and $progressRe.IsMatch($live))', [StringComparison]::Ordinal)
 $stableBranch = $loopSource.IndexOf('} else {', [StringComparison]::Ordinal)
 $donePatternMatch = [regex]::Match($liveAttachSource, "upload_done_pattern\s*=\s*'([^']+)'")
-$progressPatternMatch = [regex]::Match($liveAttachSource, "`$progressRe\s*=\s*\[regex\]::new\('([^']+)'")
-$donePattern = if ($donePatternMatch.Success) { $donePatternMatch.Groups[1].Value } else { '' }
+$progressPatternMatch = [regex]::Match($liveAttachSource, '\$progressRe\s*=\s*\[regex\]::new\(''([^'']+)''')
+$donePattern = if ($donePatternMatch.Success) { $donePatternMatch.Groups[1].Value } elseif ($liveAttachSource -match 'defaultSelectors\.upload_done_pattern') { [string](Get-KoseiDefaultSettings).selectors.upload_done_pattern } else { '' }
 $progressPattern = if ($progressPatternMatch.Success) { $progressPatternMatch.Groups[1].Value } else { '' }
+Assert-True '完了パターンと進行パターンを取得できる' ((-not [string]::IsNullOrWhiteSpace($donePattern)) -and (-not [string]::IsNullOrWhiteSpace($progressPattern)))
 $doneRegex = [regex]::new($donePattern, 'IgnoreCase')
 $progressRegex = [regex]::new($progressPattern, 'IgnoreCase')
 $busyAbs = $loopStart + $busyBranch
@@ -144,6 +145,72 @@ Assert-Throws 'DOM.setFileInputFiles失敗は伝播' {
     Invoke-KoseiSetFileInputFile -WsUrl 'ws://mock' -Settings $settings -File 'C:\kosei\FAIL.txt'
 }
 $script:MockFailSet = $false
+
+# 添付ボタンの読み込み待ち（個人用／新しい M365 Copilot の実測: 入力欄直後は仮ボタン「追加」だけで file input が無い。
+# 約2.6秒後に #upload-file-button が出て、PlusMenuButtonLoading → PlusMenuButton と確定する）。
+# 読み込み中の印がある間だけ待ち、確定してから DOM を取り直して DOM.setFileInputFiles する。
+$script:readyEvents = New-Object 'System.Collections.Generic.List[string]'
+$script:readyStates = @()
+$script:readyProbeThrows = $false
+$script:readyLogs = New-Object 'System.Collections.Generic.List[string]'
+function Write-KoseiLog { param([string]$Message, [string]$Level = 'INFO') $script:readyLogs.Add($Message) | Out-Null }
+function Invoke-KoseiCdpOnSocket {
+    param($WebSocket, [string]$Method, $Params, [int]$TimeoutSeconds = 30)
+    switch ($Method) {
+        'DOM.enable' { return [pscustomobject]@{ result = [pscustomobject]@{} } }
+        'Runtime.evaluate' {
+            if ([string]$Params.expression -notlike '*kosei-attach-ready*') { throw 'unexpected Runtime.evaluate' }
+            $script:readyEvents.Add('probe') | Out-Null
+            if ($script:readyProbeThrows) { throw 'synthetic probe failure' }
+            $count = @($script:readyEvents | Where-Object { $_ -eq 'probe' }).Count
+            $st = $script:readyStates[[Math]::Min($count, $script:readyStates.Count) - 1]
+            return [pscustomobject]@{ result = [pscustomobject]@{ result = [pscustomobject]@{ value = ($st | ConvertTo-Json -Compress) } } }
+        }
+        'DOM.getDocument' { $script:readyEvents.Add('getDocument') | Out-Null; return [pscustomobject]@{ result = [pscustomobject]@{ root = [pscustomobject]@{ nodeId = 1 } } } }
+        'DOM.querySelector' { $script:readyEvents.Add('querySelector') | Out-Null; return [pscustomobject]@{ result = [pscustomobject]@{ nodeId = 500 } } }
+        'DOM.setFileInputFiles' { $script:readyEvents.Add('set') | Out-Null; return [pscustomobject]@{ result = [pscustomobject]@{} } }
+        default { throw "unexpected mock CDP method: $Method" }
+    }
+}
+$placeholderNoInput = [pscustomobject]@{ fileInput = $false; loading = $false; placeholder = $true; ready = $false }
+$placeholderInput = [pscustomobject]@{ fileInput = $true; loading = $false; placeholder = $true; ready = $false }
+$loadingInput = [pscustomobject]@{ fileInput = $true; loading = $true; placeholder = $false; ready = $false }
+$readyInput = [pscustomobject]@{ fileInput = $true; loading = $false; placeholder = $false; ready = $true }
+
+$script:readyEvents.Clear(); $script:readyLogs.Clear()
+$script:readyStates = @($placeholderNoInput, $placeholderInput, $loadingInput, $readyInput)
+$waited = Invoke-KoseiSetFileInputFile -WsUrl 'ws://mock' -Settings $settings -File $prompt
+Assert-Eq '仮ボタン→file input→Loading→確定の順に待ってから設定する' 'probe|probe|probe|probe|getDocument|querySelector|set' ($script:readyEvents -join '|')
+Assert-Eq '待った後に取り直したノードへ設定する' 500 $waited.nodeId
+Assert-True '待機をログに残す' (@($script:readyLogs | Where-Object { $_ -like '添付ボタンの読み込み完了を待機*fileInput=True*timedOut=False*' }).Count -eq 1)
+
+$script:readyEvents.Clear(); $script:readyLogs.Clear()
+$script:readyStates = @($readyInput)
+$null = Invoke-KoseiSetFileInputFile -WsUrl 'ws://mock' -Settings $settings -File $prompt
+Assert-Eq '準備済み（読み込み中の印なし）なら待たない' 'probe|getDocument|querySelector|set' ($script:readyEvents -join '|')
+Assert-Eq '待たないときは待機ログを出さない' 0 $script:readyLogs.Count
+
+$script:readyEvents.Clear(); $script:readyLogs.Clear()
+$script:readyStates = @([pscustomobject]@{ fileInput = $false; loading = $false; placeholder = $false; ready = $true })
+$null = Invoke-KoseiSetFileInputFile -WsUrl 'ws://mock' -Settings $settings -File $prompt
+Assert-Eq 'file input が無くても読み込み中の印が無ければ待たない（メニュー展開で作る UI）' 'probe|getDocument|querySelector|set' ($script:readyEvents -join '|')
+
+$savedWait = $script:KoseiAttachControlWaitSeconds
+$script:KoseiAttachControlWaitSeconds = 1
+try {
+    $script:readyEvents.Clear(); $script:readyLogs.Clear()
+    $script:readyStates = @($loadingInput)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $null = Invoke-KoseiSetFileInputFile -WsUrl 'ws://mock' -Settings $settings -File $prompt
+    Assert-True 'Loading が続いても上限で待つのをやめて設定へ進む' ($clock.Elapsed.TotalSeconds -lt 5 -and ($script:readyEvents -join '|') -like '*getDocument|querySelector|set')
+    Assert-True '上限で打ち切ったことをログに残す' (@($script:readyLogs | Where-Object { $_ -like '*timedOut=True*' }).Count -eq 1)
+} finally { $script:KoseiAttachControlWaitSeconds = $savedWait }
+
+$script:readyEvents.Clear(); $script:readyLogs.Clear()
+$script:readyProbeThrows = $true
+$null = Invoke-KoseiSetFileInputFile -WsUrl 'ws://mock' -Settings $settings -File $prompt
+Assert-Eq '準備状態が読めない（応答タイムアウト以外の失敗）なら待たずに従来の探索へ進む' 'probe|getDocument|querySelector|set' ($script:readyEvents -join '|')
+$script:readyProbeThrows = $false
 
 # 1件ずつ設定して固有チップを確認してから次へ進み、途中キャンセルで
 # 2件目を送らないことを実行確認する。
