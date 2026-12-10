@@ -15,6 +15,8 @@ app/_app/config/settings.json
 
 # --- 配布ZIPの出力先（tools/Package-Release.ps1） ---
 dist/
+.verify-evidence/
+.claude/skills/verify-pdf-kosei-assist/
 # 配布ファイルの一覧は Package-Release.ps1 がステージングで作る。作業コピーにあると配布版と誤認する。
 app/_app/release-manifest.json
 
@@ -53,3 +55,4 @@ app/_app/tools/.reportcheck_*.mjs
 
 # 実機検証用の一時PDF(機密のため投入しない)
 app/_app/docs/benchmarks/fixtures/verify_*
+.claude/

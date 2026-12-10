@@ -199,6 +199,8 @@ function Reset-KoseiEdgeWindowStateForDetection {
 }
 
 function Get-KoseiEdgeProfileDir {
+    $override = [Environment]::GetEnvironmentVariable('PDF_KOSEI_EDGE_PROFILE_DIR')
+    if (![string]::IsNullOrWhiteSpace($override)) { return [IO.Path]::GetFullPath($override) }
     return (Get-KoseiSubDir 'edge-profile')
 }
 
@@ -241,7 +243,7 @@ function Test-KoseiCopilotTargetPage {
     if ($null -eq $Target -or [string]$Target.type -ne 'page') { return $false }
     if ([string]::IsNullOrWhiteSpace([string]$Target.webSocketDebuggerUrl)) { return $false }
     $url = [string]$Target.url
-    if (Test-KoseiLocalPageUrl -Url $url) { return $false }
+    if ((Test-KoseiLocalPageUrl -Url $url) -and -not (Test-KoseiVerificationOrigin $url)) { return $false }
     if ([string]::IsNullOrWhiteSpace($url)) { return $false }
     if ($url -eq 'about:blank') { return [bool]$AllowBlankUrl }
     return ($url -match '^https?://')
@@ -1192,6 +1194,15 @@ function Invoke-KoseiCdpReadEval {
     }
 }
 
+# Fast explicitly binds one loopback origin. The same application still checks
+# the origin before reading, attaching or sending through CDP.
+function Test-KoseiVerificationOrigin([string]$Url) {
+    if ($env:PDF_KOSEI_VERIFY_MODE -ne 'fast' -or $env:PDF_KOSEI_VERIFY_ORIGIN -notmatch '^http://127\.0\.0\.1:\d{4,5}$') { return $false }
+    $uri = $null
+    return ([Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -and !$uri.UserInfo -and
+        $uri.GetLeftPart([UriPartial]::Authority) -ceq $env:PDF_KOSEI_VERIFY_ORIGIN)
+}
+
 function Get-KoseiCanonicalHttpsOrigin {
     param([Parameter(Mandatory=$true)][string]$Url)
     $uri = $null
@@ -1199,6 +1210,7 @@ function Get-KoseiCanonicalHttpsOrigin {
     if (-not $uri.IsAbsoluteUri -or [string]::IsNullOrWhiteSpace([string]$uri.Host)) {
         throw ("絶対URLではありません: " + $Url)
     }
+    if (Test-KoseiVerificationOrigin $Url) { return $env:PDF_KOSEI_VERIFY_ORIGIN }
     if ([string]$uri.Scheme -ne 'https') {
         throw ("HTTPSではありません: " + $Url)
     }
@@ -1260,6 +1272,7 @@ function Get-KoseiTrustedCopilotOrigins {
     $list = New-Object System.Collections.Generic.List[string]
     $configured = ''
     try { $configured = Get-KoseiCanonicalHttpsOrigin -Url $ConfiguredUrl } catch { return @() }
+    if (Test-KoseiVerificationOrigin $ConfiguredUrl) { return @($configured) }
     $list.Add($configured)
     foreach ($group in $script:KoseiCopilotTrustedOriginGroups) {
         if (@($group) -contains $configured) {
@@ -2002,6 +2015,19 @@ function Get-KoseiAttachmentSnapshot {
     }
     addNodeValues(el, values);
     try { for (const node of el.querySelectorAll('*')) addNodeValues(node, values); } catch {}
+    // /home renders the basename twice for accessibility, and the file type separately.
+    // Reconstruct only unambiguous types inside an individual composer chip.
+    if (el.matches('.fx-Attachment,[data-testid="attachment-chip"],[data-testid*="attachment"][role="listitem"]')) {
+      const typeLabels = new Map([['テキスト ファイル', '.txt'], ['text file', '.txt'], ['pdf ファイル', '.pdf'], ['pdf file', '.pdf']]);
+      const types = [...el.querySelectorAll('.fx-Attachment__secondaryContent')];
+      const extensions = new Set(types.map(node => typeLabels.get(normalize(node.textContent))).filter(Boolean));
+      if (extensions.size === 1) {
+        const [ext] = extensions;
+        for (const node of el.querySelectorAll('.fx-Attachment__content > span')) {
+          if (!node.childElementCount && clean(node.textContent)) values.push(clean(node.textContent) + ext);
+        }
+      }
+    }
     return [...new Set(values.flatMap(extractNames).filter(Boolean))];
   };
   const styleOk = x => {
@@ -2422,7 +2448,10 @@ function Invoke-KoseiSetFileInputFile {
                 if (-not $r.error -and $r.result -and $r.result.nodeId) { $found = [int]$r.result.nodeId }
                 if ($found -gt 0) { $nodeId = $found; $via = 'selector:' + [string]$sel; break }
             }
-            if ($nodeId -le 0) {
+            # The M365 composer can expose unrelated generic file inputs.
+            # Use its attachment menu first when no configured selector matches.
+            $preferChooser = ([Uri][string]$Settings.copilot_url).Host -in @('copilot.cloud.microsoft','m365.cloud.microsoft')
+            if ($nodeId -le 0 -and !$preferChooser) {
                 # same-origin iframe / Shadow DOM 内、またはセレクタが変わった file input をページ内JSで探す。
                 $nodeId = Find-KoseiFileInputNodeOnSocket -WebSocket $ws -Settings $Settings -File $File -Selectors @($selector, $fallback)
                 if ($nodeId -gt 0) { $via = 'runtime-search' }
@@ -2491,7 +2520,8 @@ function Wait-KoseiAttachmentChip {
         }
         try {
             $snap = Get-KoseiAttachmentSnapshot -WsUrl $WsUrl -Settings $Settings -ExpectedNames @($Expected)
-            if (Test-KoseiAttachmentSnapshotHasName -Snapshot $snap -Expected $Expected) {
+            if ((Test-KoseiAttachmentSnapshotHasName -Snapshot $snap -Expected $Expected) -and
+                !@($snap.items | Where-Object { $_.busy }).Count) {
                 return [pscustomobject]@{ ok=$true; cancelled=$false; expected=$Expected; snapshot=$snap }
             }
         } catch {
@@ -2704,7 +2734,7 @@ function Invoke-KoseiCopilotAttachFiles {
             if ($candidateIndex -lt 0) { continue }
             $null = $usedItemIndexes.Add($candidateIndex)
             $x = $items[$candidateIndex]
-            if ($x.live -and $doneRe.IsMatch([string]$x.live)) {
+            if (!$x.busy -and $x.live -and $doneRe.IsMatch([string]$x.live)) {
                 $doneNames += $n; $stableCounts[$n]=0; $doneBy='live-pattern'
             } elseif (-not $x.busy -and -not ($x.live -and $failRe.IsMatch([string]$x.live)) -and
                 -not ($x.live -and [regex]::IsMatch([string]$x.live, 'upload|アップロード|processing|処理中|pending|準備中|loading|読み込み|添付中|進行中', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase))) {
@@ -4513,6 +4543,20 @@ function Invoke-KoseiCopilotReviewRequest {
         # 並列時は、呼び出し側が Target.createTarget で作ったページを渡すこと。
         $Page = $null
     )
+    $singleLiveTurn = $env:PDF_KOSEI_VERIFY_MODE -eq 'live'
+    if ($singleLiveTurn) {
+        $budget = Join-Path (Get-KoseiSubDir 'runtime') 'verify-live-turn'
+        $textAttachments = @($AttachPaths | Where-Object { [IO.Path]::GetExtension($_) -ieq '.txt' })
+        if ([string]$Settings.copilot_url -ne 'https://copilot.cloud.microsoft/' -or
+            [string]$Settings.copilot_attach_mode -ne 'masked-text' -or
+            @($AttachPaths).Count -ne 2 -or $textAttachments.Count -ne 2) {
+            throw 'Live verification requires the dedicated M365 endpoint and the two masked-text review attachments.'
+        }
+        try {
+            $claim = [IO.File]::Open($budget, [IO.FileMode]::CreateNew)
+            $claim.Dispose()
+        } catch [IO.IOException] { throw 'Live verification already used its single Copilot turn.' }
+    }
     # CDP接続エラーを報告するとき「どの段階で切れたか」を添えるために、最後に通知した段階を覚えておく。
     $script:KoseiRequestPhase = 'preparing'
     $report = {
@@ -4540,6 +4584,7 @@ function Invoke-KoseiCopilotReviewRequest {
 
         # Reuse は現在のチャットを維持し、新規チャット遷移・2回目ゲート・モデル選択・添付を省略する（§7.1）。
         # New / RestartWithContext は従来どおり全て実行する（既定 New は v94 と同一挙動）。
+        $promptPrepared = $false
         if ($ChatMode -ne 'Reuse') {
             # 前回この窓で添付が進まなかったなら、チャットを変えるだけでは足りない。
             # ページごと入れ直してから始める（Invoke-KoseiFreshChat の注記を参照）。
@@ -4565,6 +4610,10 @@ function Invoke-KoseiCopilotReviewRequest {
 
             if ($AttachPaths.Count -gt 0) {
                 & $report 'attaching'
+                if (([Uri][string]$Settings.copilot_url).Host -in @('copilot.cloud.microsoft','m365.cloud.microsoft')) {
+                    Invoke-KoseiInsertPrompt -WsUrl $wsUrl -Settings $Settings -Prompt $Prompt -ShouldCancel $ShouldCancel
+                    $promptPrepared = $true
+                }
                 $phaseWatch.Restart();$attachResult = Invoke-KoseiCopilotAttachFiles -WsUrl $wsUrl -Settings $Settings -Files $AttachPaths -ShouldCancel $ShouldCancel;$phaseTimes.attach_ms=[int]$phaseWatch.ElapsedMilliseconds
                 if ($attachResult.completedBy -eq 'cancelled') { return (New-KoseiCancelledRequestResult) }
             }
@@ -4576,7 +4625,11 @@ function Invoke-KoseiCopilotReviewRequest {
         # 送信**前**の最新回答を控える（送信後に読むと、即時に返った拒否・高速応答がベースライン扱いになる）。
         # 読めなかったときは $null を渡し、待機側で従来どおり読ませる。
         $baselineAssistant = Get-KoseiPreSendAssistantBaseline -WsUrl $wsUrl
-        Invoke-KoseiInsertPrompt -WsUrl $wsUrl -Settings $Settings -Prompt $Prompt -ShouldCancel $ShouldCancel
+        if (!$promptPrepared) {
+            Invoke-KoseiInsertPrompt -WsUrl $wsUrl -Settings $Settings -Prompt $Prompt -ShouldCancel $ShouldCancel
+        } elseif ((Get-KoseiChatInputTextLength -WsUrl $wsUrl -Settings $Settings) -ne (Get-KoseiNormalizedPromptLength -Text $Prompt)) {
+            throw '添付後の入力欄で依頼文の長さが一致しません。'
+        }
         # 添付の後処理中は送信ボタンが一時的に無効なことがあるためリトライする
         $sendDeadline = (Get-Date).AddSeconds(20)
         $sent = $false
@@ -4603,7 +4656,7 @@ function Invoke-KoseiCopilotReviewRequest {
 
         & $report 'waiting'
         $phaseWatch.Restart();$wait = Wait-KoseiCopilotReviewResponse -WsUrl $wsUrl -Settings $Settings -BaselineLength $baseline -BaselineAssistantText $baselineAssistant -Marker $Marker -TimeoutSeconds ([int]$Settings.request_timeout) -ShouldCancel $ShouldCancel -OnProgress $OnWaitProgress -ExpectedPages $ExpectedPages -ExpectedPacketId $ExpectedPacketId -TargetId $targetId;$phaseTimes.response_wait_ms=[int]$phaseWatch.ElapsedMilliseconds
-        if(@('copilot-refusal','no-json-idle') -contains [string]$wait.completedBy){
+        if (!$singleLiveTurn -and @('copilot-refusal','no-json-idle') -contains [string]$wait.completedBy) {
             Write-KoseiRefusalStat -CompletedBy ([string]$wait.completedBy) -ElapsedMs ([int]$wait.elapsedMs)
             $salvage=[string]$wait.salvageText
             # 再試行の基準も、再試行の操作**前**に控える（直後に返った応答を基準にしてしまわないように）。

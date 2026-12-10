@@ -115,6 +115,9 @@ function Repair-KoseiSendToShortcut {
     #    共有フォルダ上の入口を指していれば、手元の入口へ向け直す。
     #  - 開発用の作業コピーどうしでは、新しい版を古い版で上書きしない。
     param([string]$Launcher=(Get-KoseiLauncherPath),[string]$SendToFolder=[Environment]::GetFolderPath('SendTo'))
+    if ($env:PDF_KOSEI_VERIFY_MODE -in 'fast','live' -and $env:PDF_KOSEI_INSTALL_DIR -and $env:PDF_KOSEI_DATA_DIR) {
+        return @{ok=$true;action='isolated'}
+    }
     try {
         $path=Get-KoseiSendToPath $SendToFolder
         if(![IO.File]::Exists($path)){return @{ok=$true;action='unregistered'}}

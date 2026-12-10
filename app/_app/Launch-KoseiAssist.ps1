@@ -1,6 +1,7 @@
 ﻿[CmdletBinding(PositionalBinding=$false)]
 param(
     [ValidateSet('App','Drop','Setup')][string]$Entry='App',
+    [switch]$NoTray,
     [Parameter(ValueFromRemainingArguments=$true)][string[]]$Paths
 )
 
@@ -443,6 +444,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     if ($Entry -ne 'Drop') { $script:KoseiSplash = Show-KoseiLauncherSplash 'PDF校正アシストを起動しています…' }
     $progress = {
         param([int]$Done, [int]$Total)
+        if ($Entry -eq 'Drop' -and $NoTray) { return }
         if (-not $script:KoseiSplash) { $script:KoseiSplash = Show-KoseiLauncherSplash 'アプリを準備しています…' }
         if ($Done -eq 1 -or $Done % 10 -eq 0 -or $Done -eq $Total) { Set-KoseiLauncherSplashText $script:KoseiSplash ('新しい版を準備しています（' + $Done + ' / ' + $Total + '）') }
     }
@@ -458,7 +460,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         $message = $_.Exception.Message
         Write-KoseiLauncherLog ('launch failed: ' + $message)
         try { [Console]::Error.WriteLine($message) } catch {}
-        try { Add-Type -AssemblyName PresentationFramework -ErrorAction Stop; [void][System.Windows.MessageBox]::Show($message, 'PDF校正アシスト') } catch {}
+        if (!($Entry -eq 'Drop' -and $NoTray)) {
+            try { Add-Type -AssemblyName PresentationFramework -ErrorAction Stop; [void][System.Windows.MessageBox]::Show($message, 'PDF校正アシスト') } catch {}
+        }
         exit 1
     }
     # 初回セットアップと「送る」では、次の画面（選ぶ画面・進み具合・トレイ）が出るまで小さい窓を残す。
@@ -467,7 +471,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     $global:KoseiLauncherSplash = $script:KoseiSplash
     $entryScript = Join-Path $resolved.Root $script:KoseiEntryScripts[$Entry]
     try {
-        if ($Entry -eq 'Drop') { & $entryScript -Paths $Paths } else { & $entryScript }
+        if ($Entry -eq 'Drop') {
+            if ($NoTray) { & $entryScript -Paths $Paths -NoTray }
+            else { & $entryScript -Paths $Paths }
+        } else { & $entryScript }
     } finally {
         Clear-KoseiDeferredManifestHandles
         if ($global:KoseiLauncherSplash) { Close-KoseiLauncherSplash $global:KoseiLauncherSplash; $global:KoseiLauncherSplash = $null }

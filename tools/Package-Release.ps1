@@ -21,6 +21,9 @@
 .PARAMETER SkipVerify
     tools\Verify-Repo.ps1 の実行を省略する。通常は指定しない。
 
+.PARAMETER SkipEvidenceGate
+    配布テストから循環を避けるために使う。通常の配布では指定しない。
+
 .PARAMETER DeployTo
     配布先の共有フォルダー（例: \\fileserver\共有\PDF校正アシスト）。ZIPと同じ中身を上書きで配置する。
     release-manifest.json は最後に書くので、配置の途中で起動した利用者は前の版のまま動く。
@@ -35,11 +38,15 @@
 param(
     [string]$Version = '',
     [switch]$SkipVerify,
+    [switch]$SkipEvidenceGate,
     [string]$OutputDirectory = '',
     [string]$DeployTo = ''
 )
 
 $ErrorActionPreference = 'Stop'
+if ($SkipEvidenceGate -and -not [string]::IsNullOrWhiteSpace($DeployTo)) {
+    throw '-SkipEvidenceGate cannot be combined with -DeployTo.'
+}
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 $RepoRoot    = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -60,6 +67,32 @@ function Test-KoseiReleasePath {
     if ($p -match '^_app/src/[^/]+\.ps1$') { return $true }
     if ($p -match '^_app/(?:pdfjs|pdflib)/.+$') { return $true }
     return $false
+}
+
+function Assert-KoseiTemporaryPath([string]$FullPath) {
+    if ($tempRoot.StartsWith('\\') -or !$FullPath.StartsWith($tempRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw '-SkipEvidenceGate requires destinations below the local OS temporary directory.'
+    }
+    $current = $FullPath
+    while ($current.Length -ge $tempRoot.Length) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw '-SkipEvidenceGate does not allow reparse points in destination paths.'
+        }
+        $current = [IO.Path]::GetDirectoryName($current)
+    }
+}
+
+if ($SkipEvidenceGate) {
+    if (!$PSBoundParameters.ContainsKey('OutputDirectory') -or [string]::IsNullOrWhiteSpace($OutputDirectory)) {
+        throw '-SkipEvidenceGate requires an explicit OutputDirectory.'
+    }
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    $DistDir = $DistDir.TrimEnd('\')
+    Assert-KoseiTemporaryPath $DistDir
+    if ($Version.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+        throw '-SkipEvidenceGate requires a valid filename component for Version.'
+    }
 }
 
 function Write-Step([string]$Message) { Write-Host ('[package] ' + $Message) -ForegroundColor Cyan }
@@ -85,11 +118,12 @@ if (-not $SkipVerify) {
 }
 
 # --- 2. ステージング ---
-$stampedName = '{0}_{1}_{2}' -f $ReleaseName, $Version, (Get-Date).ToString('yyyyMMdd-HHmm')
+$stampedName = '{0}_{1}_{2}' -f $ReleaseName, $Version, (Get-Date).ToString('yyyyMMdd-HHmmssfff')
 $stageRoot   = Join-Path ([System.IO.Path]::GetTempPath()) ('kosei-pkg-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $stageApp    = Join-Path $stageRoot $ReleaseName
 New-Item -ItemType Directory -Path $stageApp -Force | Out-Null
 
+$zipPath = $null
 try {
     Write-Step ('ステージングへコピーします: ' + $stageApp)
     $sourceFiles = @(Get-ChildItem -LiteralPath $AppDir -Recurse -File)
@@ -231,6 +265,22 @@ try {
         $offset+=46+$nameLength+$extraLength+$commentLength
     }
 
+    if (!$SkipEvidenceGate) {
+        $artifactForGate = $zipPath
+        if (!$artifactForGate.StartsWith($RepoRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $mirror = Join-Path $RepoRoot ('.verify-evidence\artifacts\' + [guid]::NewGuid().ToString('N'))
+            [void][IO.Directory]::CreateDirectory($mirror)
+            $artifactForGate = Join-Path $mirror ([IO.Path]::GetFileName($zipPath))
+            [IO.File]::Copy($zipPath, $artifactForGate)
+        }
+        $verifyHarness = Join-Path $RepoRoot '.agents\skills\verify-pdf-kosei-assist\scripts\Invoke-Verify.ps1'
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $verifyHarness -Tier Fast -ArtifactPath $artifactForGate
+        if ($LASTEXITCODE) { throw "Fast evidence run failed (exit $LASTEXITCODE)" }
+        $gate = Join-Path $env:USERPROFILE '.agents\skills\assert-evidence\scripts\Test-VerifyEvidence.ps1'
+        & $gate -RepoRoot $RepoRoot -RequiredTier fast -RequiredFeatureIds 'F-01','F-02'
+        if ($LASTEXITCODE) { throw "Fast evidence gate failed (exit $LASTEXITCODE)" }
+    }
+
     $sizeMb = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
     Write-Host ''
     Write-Host ('完成: {0}  ({1} MB)' -f $zipPath, $sizeMb) -ForegroundColor Green
@@ -253,7 +303,7 @@ try {
         Write-Host '初めて使う人は、共有フォルダーの PDF校正アシスト_初回セットアップ.cmd を1回ダブルクリックします。' -ForegroundColor Green
     }
 } catch {
-    if($zipPath -and [IO.File]::Exists($zipPath)){[IO.File]::Delete($zipPath)}
+    if ($zipPath -and [IO.File]::Exists($zipPath)) { [IO.File]::Delete($zipPath) }
     throw
 } finally {
     if (Test-Path -LiteralPath $stageRoot) {

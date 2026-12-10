@@ -9,7 +9,12 @@ $root=$PSScriptRoot
 . (Join-Path $root 'src/Paths.ps1')
 Set-KoseiRoot $root
 foreach($module in @('Settings','CopilotClient','SendToShortcut','DropFiles','DropReview','DesktopUi')) { . (Join-Path $root ('src/'+$module+'.ps1')) }
-$mutex=[Threading.Mutex]::new($false,'Local\PdfKoseiAssistDropReview')
+$mutexName='Local\PdfKoseiAssistDropReview'
+if ($env:PDF_KOSEI_VERIFY_MODE -in 'fast','live' -and $env:PDF_KOSEI_DATA_DIR) {
+    $isolation=[IO.Path]::GetFileName([IO.Path]::GetDirectoryName($env:PDF_KOSEI_DATA_DIR))
+    if ($isolation -match '^verify-run-[a-f0-9]{32}$') { $mutexName += '_' + $isolation }
+}
+$mutex=[Threading.Mutex]::new($false,$mutexName)
 $held=$false
 $shared=[hashtable]::Synchronized(@{NoTray=[bool]$NoTray;Status='準備中';ExitCode=1;Finished=$false;CancelRequested=$false;ShowCopilot=$false;Error='';RoleChoice=$null;Answer=$null;Notification='';CompletionTitle='';CompletionNotice='';TargetName='';ShowStatusWindow=$false;NotificationAppId='';Session='';Result='';Url=''})
 # 完了のトーストの差出人を「PDF校正アシスト」として登録する。窓を1つも作る前に行う。

@@ -13117,6 +13117,23 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
         if (!response.ok) throw new Error(`レポートを保存できません (${response.status})`);
         return { ok: true, bytes: zipBytes.byteLength, ...result };
       },
+      async importedAnswerSummary() {
+        const records = [];
+        for (const [packetId, slots] of autoImportRawAnswers) {
+          for (const raw of slots.filter(Boolean)) {
+            const answer = JSON.parse(raw);
+            if (answer.packet_id !== packetId || !Array.isArray(answer.findings)) {
+              throw new Error("Invalid imported Copilot JSON");
+            }
+            records.push({
+              packet_id: packetId,
+              findings_count: answer.findings.length,
+              sha256: await sha256HexBytes(encodeUtf8(raw)),
+            });
+          }
+        }
+        return records;
+      },
       report() { return buildReportData(); },
       // ハイライト付きの書き出しデータ。ZIPを落とさずに照合結果だけ測るために使う
       // （CDPのクリックはユーザー操作扱いにならず、2回目以降のダウンロードはEdgeが止める）。
