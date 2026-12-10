@@ -1,0 +1,26 @@
+{
+  "app": "pdf-kosei-assist",
+  "entrypoints": {
+    "fast": "_app/Launch-KoseiAssist.ps1 -Entry Drop",
+    "live": "_app/Launch-KoseiAssist.ps1 -Entry Drop"
+  },
+  "requiredFeatures": {
+    "fast": [
+      "F-01",
+      "F-02"
+    ],
+    "live": [
+      "F-02"
+    ]
+  },
+  "stepTimeoutSec": {
+    "02-Doctor": 45,
+    "fast": 275,
+    "live": 740
+  },
+  "stallTimeoutSec": {
+    "fast": 30,
+    "live": 180
+  },
+  "processMatch": "verify-run-<guid>"
+}

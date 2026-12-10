@@ -154,6 +154,11 @@ const rootChipJs = makeJs(
 await p.setContent(`<style>[data-overflow-item="true"] { display:block; min-width:1px; min-height:1px; }</style>
   <div focusgroup="toolbar inline" aria-label="attachment packet.pdf" data-overflow-item="true"></div>`);
 const rootChipNames = JSON.parse(await p.evaluate(rootChipJs));
+await p.setContent(`<div class="list">
+  <div class="fx-Attachment"><span class="fx-Attachment__content"><span>packet</span><span>packet</span></span><span class="fx-Attachment__secondaryContent">テキスト ファイル</span><div role="progressbar"></div></div>
+  <div class="fx-Attachment"><span class="fx-Attachment__content"><span>other</span></span><span class="fx-Attachment__secondaryContent">PDF file</span></div>
+</div>`);
+const home = JSON.parse(await p.evaluate(makeJs(["packet.txt", "packet.pdf", "other.txt"], [".fx-Attachment"])));
 await b.close();
 
 let bad = 0;
@@ -205,6 +210,10 @@ t("現行M365のsemantic子チップをwrapperではなく2件として検出す
   && /data-overflow-item/.test(currentDomNames.usedItemSelector), currentDomNames);
 t("semantic list自身がチップでもcount=1として検出する",
   rootChipNames.count === 1 && rootChipNames.items[0]?.names?.includes("packet.pdf"), rootChipNames);
+
+t("拡張子省略時は同一チップの種類・名前・進捗を照合する",
+  home.items[0]?.busy && JSON.stringify(home.items[0]?.names) === '["packet.txt"]'
+  && !home.items.some(x => x.names.includes("other.txt") || x.names.includes("packet.pdf")), home);
 
 const threeExpected = assignExpected(fallbackNames.items, ["target.pdf","reference.txt","instructions.docx"]);
 const missingOne = assignExpected(fallbackNames.items.filter(item => !item.names?.includes("reference.txt")), ["target.pdf","reference.txt","instructions.docx"]);

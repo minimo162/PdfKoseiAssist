@@ -176,7 +176,14 @@ function Invoke-KoseiDropReview {
         Assert-DropContinue
         $ready=Invoke-DropHttp '/api/ready-state';if($ready.job_running){throw '別の校正を実行中です。終わってから、もう一度「送る」を実行してください。'}
         $Shared.Status='準備中'
-        $null=Invoke-DropApp $(if($japaneseOnly){'window.__koseiAutomation.startDocumentCheck()'}else{'window.__koseiAutomation.startFull()'})
+        $isolatedVerification = $env:PDF_KOSEI_VERIFY_MODE -in 'fast','live' -and $Shared.NoTray
+        $singleLiveTurn = $isolatedVerification -and $env:PDF_KOSEI_VERIFY_MODE -eq 'live'
+        $startAction = if ($singleLiveTurn -and $refIndex -ge 0) {
+            'window.__koseiAutomation.startConsistency({sectionWidth:1, overlap:0, combined:true, profile:"consistency1"})'
+        } elseif ($japaneseOnly) { 'window.__koseiAutomation.startDocumentCheck()' }
+        elseif ($singleLiveTurn) { 'window.__koseiAutomation.startProofread({samples:1})' }
+        else { 'window.__koseiAutomation.startFull()' }
+        $null=Invoke-DropApp $startAction
         $started=Get-Date;$pollDeadline=$started.AddMinutes($TimeoutMinutes);$seenRunning=$false;$lastStatus='';$visibilityShown=$false
         while($true){
             Assert-DropContinue
@@ -190,6 +197,7 @@ function Invoke-KoseiDropReview {
             $isVisibilityPhase=($status.progress -and [string]$status.progress.phase -eq 'needs_user_visibility')
             $needsVisibility=[bool]$status.needs_user_visibility -or $isVisibilityPhase -or ($status.running -and $description -match 'needs_user_visibility|クリックしてください|表示操作')
             if($needsVisibility){
+                if ($isolatedVerification) { throw 'Verification requires Copilot to stay offscreen.' }
                 if(!$visibilityShown){
                     $null=Show-KoseiCopilotEdgeWindow -Settings $settings
                     $visibilityShown=$true
@@ -213,10 +221,22 @@ function Invoke-KoseiDropReview {
         $Shared.Status='レポートを作成しています'
         $packets=Invoke-DropApp 'window.__koseiAutomation.packets()'
         $failed=@($packets|Where-Object{$_.status -ne 'done' -and $_.status -ne 'completed' -and $_.status -ne 'success' -and $_.status -ne 'warning'}).Count
+        if ($isolatedVerification -and !$failed) {
+            if ($ownJobId -notmatch '^[0-9a-f]{32}$') { throw 'Verification did not observe a review job.' }
+            # The app releases the server result after successful import.
+            $observed = @(Invoke-DropApp 'window.__koseiAutomation.importedAnswerSummary()')
+            if (!$observed.Count -or ($singleLiveTurn -and $observed.Count -ne 1)) {
+                throw 'Verification did not recover the required Copilot JSON response.'
+            }
+            $audit = Join-Path (Get-KoseiSubDir 'runtime') 'verify-responses.json'
+            [IO.File]::WriteAllText($audit,(ConvertTo-Json -InputObject $observed -Depth 4),[Text.UTF8Encoding]::new($false))
+        }
         $report=Invoke-DropApp ("window.__koseiAutomation.exportReportZip('/api/drop/$id/report')") 300
         $result=Expand-KoseiDropReport -ZipPath (Join-Path $session 'report.zip') -TargetPath $inputs[$targetIndex] -Incomplete:($failed -gt 0)
         $Shared.Result=$result.path
-        if($settings.drop_open_report -ne $false){
+        if ($env:PDF_KOSEI_VERIFY_MODE -in 'fast','live' -and $Shared.NoTray) {
+            Write-KoseiLog "drop id=$id verified output ready"
+        } elseif($settings.drop_open_report -ne $false){
             $null=Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',('"'+(Join-Path $result.path '_data/report-server.ps1')+'"'))
         }else{$null=Start-Process explorer.exe -ArgumentList ('"'+$result.path+'"')}
         # 完了の知らせは組み立ててから1回で渡す（途中の文を通知にしない）。通知センターに残る形で出す（DesktopUi）。

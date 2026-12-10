@@ -7,10 +7,18 @@ $marker = 'KOSEI_SECRET_MUST_NOT_SHIP_' + [guid]::NewGuid().ToString('N')
 $probeDir = Join-Path $repo 'app\_app\docs\benchmarks\.tmp'
 $probe = Join-Path $probeDir 'package-secret-probe.pdf'
 
+$share = Join-Path $out 'share 共有'
+
 try {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $package -Version deploy-rejected -SkipVerify -SkipEvidenceGate -OutputDirectory $out -DeployTo $share
+    if ($LASTEXITCODE -eq 0) { throw 'DeployTo accepted SkipEvidenceGate' }
+    if ((Test-Path -LiteralPath $share) -or (Test-Path -LiteralPath $out)) {
+        throw 'Rejected DeployTo created deployment or package output'
+    }
+
     New-Item -ItemType Directory -Path $probeDir -Force | Out-Null
     [System.IO.File]::WriteAllText($probe, $marker, [System.Text.Encoding]::UTF8)
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $package -Version test -SkipVerify -OutputDirectory $out
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $package -Version test -SkipVerify -SkipEvidenceGate -OutputDirectory $out
     if ($LASTEXITCODE -ne 0) { throw "Package-Release.ps1 failed: $LASTEXITCODE" }
     $zipPath = @(Get-ChildItem -LiteralPath $out -Filter '*.zip' -File)
     if ($zipPath.Count -ne 1) { throw "ZIP count must be 1, actual=$($zipPath.Count)" }
@@ -78,7 +86,6 @@ try {
     } finally { $zip.Dispose() }
 
     # -DeployTo: 共有フォルダーへ直接配置する。管理者の config\settings.json はそのまま残す。
-    $share = Join-Path $out 'share 共有'
     New-Item -ItemType Directory -Path (Join-Path $share '_app\config') -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $share '_app\config\settings.json'), '{"admin":true}')
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $package -Version deploy -SkipVerify -OutputDirectory $out -DeployTo $share
@@ -92,7 +99,7 @@ try {
     if(Test-Path -LiteralPath $vbsProbe){throw 'VBS probe path already exists'}
     try {
         [IO.File]::WriteAllText($vbsProbe,'test fixture')
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $package -Version reject-vbs -SkipVerify -OutputDirectory $out
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $package -Version reject-vbs -SkipVerify -SkipEvidenceGate -OutputDirectory $out
         if($LASTEXITCODE -eq 0){throw 'VBS contamination was not rejected'}
     }finally{[IO.File]::Delete($vbsProbe)}
     Write-Host 'Test-PackageRelease: PASS' -ForegroundColor Green
