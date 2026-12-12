@@ -9,6 +9,8 @@ $env:PDF_KOSEI_EDGE_PROFILE_DIR = $run.profile
 $env:PDF_KOSEI_VERIFY_MODE = $run.tier
 $env:PDF_KOSEI_VERIFY_ORIGIN = $null
 $mock = $null
+$script:edgeStarted = $false
+$seenDropTargets = [Collections.Generic.HashSet[string]]::new()
 $features = [Collections.Generic.List[object]]::new()
 
 function Quote-Argument([string]$Value) { return '"' + $Value + '"' }
@@ -25,6 +27,12 @@ function Close-RunEdge {
     $browser = $null
     try { $browser = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$cdpPort/json/version" -TimeoutSec 2 } catch {}
     if ($browser.webSocketDebuggerUrl) {
+        $portArg = '(?:^|\s)--remote-debugging-port=' + $cdpPort + '(?:\s|$)'
+        $profileArg = '(?:^|\s)"?--user-data-dir="?' + [regex]::Escape($run.profile) + '"?(?:\s|$)'
+        $owners = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object {
+            $_.CommandLine -match $portArg -and $_.CommandLine -match $profileArg -and $_.CommandLine -notmatch '\s--type='
+        })
+        if ($owners.Count -ne 1) { throw 'Cannot confirm exclusive Edge profile and port ownership.' }
         try { $null = Invoke-KoseiCdpMethod -WebSocketUrl $browser.webSocketDebuggerUrl -Method 'Browser.close' -TimeoutSeconds 5 } catch {}
     }
     # A cold, isolated profile can still have renderer and crashpad processes after 12 s.
@@ -100,6 +108,7 @@ function Invoke-PackagedDrop([string]$Target,[string]$Reference,[string]$Label) 
     $responseEvidence = Join-Path $env:PDF_KOSEI_DATA_DIR 'runtime\verify-responses.json'
     if ([IO.File]::Exists($responseEvidence)) { [IO.File]::Delete($responseEvidence) }
     $job = Start-Process "$PSHOME\powershell.exe" -WindowStyle Hidden -PassThru -ArgumentList $launchArgs
+    $script:edgeStarted = $true
     $healthObserved = $false
     $appObserved = $false
     $screenshot = Join-Path $run.dir "$Label-ui.png"
@@ -117,9 +126,10 @@ function Invoke-PackagedDrop([string]$Target,[string]$Reference,[string]$Label) 
             }
             if ($healthObserved -and !$appObserved) {
                 try {
-                    $tab = Get-KoseiCdpTargets -Port $cdpPort | Where-Object { $_.url.StartsWith($url + '?drop=') } | Select-Object -First 1
+                    $tab = Get-KoseiCdpTargets -Port $cdpPort | Where-Object { $_.id -and !$seenDropTargets.Contains($_.id) -and $_.url.StartsWith($url + '?drop=') } | Select-Object -First 1
                     if ($tab -and (Invoke-KoseiCdpEval -WebSocketUrl $tab.webSocketDebuggerUrl -Expression 'window.__koseiAutomation?.status().total_pages === 1' -TimeoutSeconds 3)) {
                         Save-Png $tab.webSocketDebuggerUrl $screenshot
+                        [void]$seenDropTargets.Add($tab.id)
                         $appObserved = $true
                         Write-Output "UI $Label Drop page initialized" | Out-Host
                     }
@@ -148,7 +158,7 @@ function Invoke-PackagedDrop([string]$Target,[string]$Reference,[string]$Label) 
         if (!$responses.Count) { throw 'Copilot response evidence is empty.' }
         if ($run.tier -eq 'live' -and $responses.Count -ne 1) { throw 'Live must capture exactly one Copilot response.' }
         [IO.File]::Copy($responseEvidence,(Join-Path $run.dir "$Label-responses.json"))
-    } finally { $job.Dispose(); Close-RunEdge }
+    } finally { $job.Dispose() }
 }
 try {
     $fixture = Join-Path $run.temp 'fixtures'
@@ -206,6 +216,10 @@ try {
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     Invoke-PackagedDrop $target $reference 'paired'
+    # Keep the isolated browser warm across independent launcher invocations.
+    # Each Drop must present a distinct page. Close before recording a pass.
+    $script:edgeStarted = $false
+    Close-RunEdge
     $pairedHash = Assert-Report $folder $target $reference 'paired'
     $features.Add(@{id='F-02';name='日英照合とレポート保存';status='PASS';duration_ms=$timer.ElapsedMilliseconds
         assertions_passed=8;evidence_files=@('drive.log','paired-ui.png','paired.json','paired-responses.json');output_sha256=@{'paired.html'=$pairedHash}})
@@ -218,5 +232,6 @@ try {
         if (!$mock.HasExited) { $mock.Kill(); $mock.WaitForExit() }
         $mock.Dispose()
     }
+    if ($script:edgeStarted) { Close-RunEdge }
 }
 exit 0
