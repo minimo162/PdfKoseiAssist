@@ -583,6 +583,12 @@ function Start-KoseiCopilotEdge {
         '--disable-renderer-backgrounding',
         '--disable-features=CalculateNativeWinOcclusion,msEdgeTranslate'
     )
+    # Only the offline fixture uses a disposable browser. No product or live profile changes.
+    if ((Test-KoseiVerificationOrigin $url) -and $userData -match '\\verify-run-[a-f0-9]{32}\\data\\edge-profile$' -and
+        $userData.StartsWith(([IO.Path]::GetTempPath().TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+        $args += @('--disable-background-mode', '--disable-background-networking', '--disable-component-update',
+                   '--disable-extensions', '--disable-breakpad', '--disable-crash-reporter', '--disable-crashpad-for-testing')
+    }
     $display = 'minimized'; try { $display = [string]$Settings.browser_display_mode } catch {}
     if ($display -notin @('foreground','offscreen')) { $display = 'minimized' }
     if ($display -in @('minimized','offscreen')) { $args += '--window-position=-32000,-32000'; $args += '--window-size=1280,900' }
