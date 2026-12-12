@@ -27,14 +27,21 @@ function Close-RunEdge {
     if ($browser.webSocketDebuggerUrl) {
         try { $null = Invoke-KoseiCdpMethod -WebSocketUrl $browser.webSocketDebuggerUrl -Method 'Browser.close' -TimeoutSeconds 5 } catch {}
     }
-    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+    # A cold, isolated profile can still have renderer and crashpad processes after 12 s.
+    # Bound the wait and require the entire profile to exit without a forced stop.
+    $timerClose = [Diagnostics.Stopwatch]::StartNew()
+    $lastCount = -1
     do {
         $owned = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object {
             $_.CommandLine -and $_.CommandLine.IndexOf($run.profile,[StringComparison]::OrdinalIgnoreCase) -ge 0
         })
+        if ($owned.Count -ne $lastCount) {
+            $lastCount = $owned.Count
+            Write-Host ("EDGE close elapsed_ms={0} remaining={1}" -f $timerClose.ElapsedMilliseconds,$lastCount)
+        }
         if (!$owned.Count) { return }
         Start-Sleep -Milliseconds 250
-    } while ([DateTime]::UtcNow -lt $deadline)
+    } while ($timerClose.Elapsed.TotalSeconds -lt 35)
     throw 'Dedicated Edge did not exit after Browser.close.'
 }
 function Get-PdfPayloadHash([string]$Folder,[string]$Prefix) {
