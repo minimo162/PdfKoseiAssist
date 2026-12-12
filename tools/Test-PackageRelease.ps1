@@ -88,8 +88,12 @@ try {
     # -DeployTo: 共有フォルダーへ直接配置する。管理者の config\settings.json はそのまま残す。
     New-Item -ItemType Directory -Path (Join-Path $share '_app\config') -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $share '_app\config\settings.json'), '{"admin":true}')
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $package -Version deploy -SkipVerify -OutputDirectory $out -DeployTo $share
-    if ($LASTEXITCODE -ne 0) { throw "Package-Release.ps1 -DeployTo failed: $LASTEXITCODE" }
+    # Exercise the actual copy operation on an extracted test ZIP, without touching local evidence.
+    . (Join-Path $PSScriptRoot 'Copy-KoseiReleaseFiles.ps1')
+    $expanded = Join-Path $out 'expanded'
+    [IO.Compression.ZipFile]::ExtractToDirectory($zipPath[0].FullName, $expanded)
+    $copied = Copy-KoseiReleaseFiles -StageApp (Join-Path $expanded $releaseName) -DeployTo $share
+    if ($copied -ne $names.Count) { throw 'Unexpected number of deployed files' }
     if ([IO.File]::ReadAllText((Join-Path $share '_app\config\settings.json')) -ne '{"admin":true}') { throw 'DeployTo overwrote the admin settings' }
     foreach ($need in @('PDF校正アシスト_初回セットアップ.cmd', '_app\Launch-KoseiAssist.ps1', '_app\index.html', '_app\js\cancel-review-ux.js', '_app\src\RuntimeReviewFixes.ps1')) {
         if (-not (Test-Path -LiteralPath (Join-Path $share $need) -PathType Leaf)) { throw "DeployTo missing: $need" }

@@ -288,15 +288,9 @@ try {
     # --- 6. 共有フォルダーへの配置（-DeployTo） ---
     if (-not [string]::IsNullOrWhiteSpace($DeployTo)) {
         Write-Step ('共有フォルダーへ配置します: ' + $DeployTo)
-        $manifestRelative = '_app\release-manifest.json'
-        $deployFiles = @(Get-ChildItem -LiteralPath $stageApp -Recurse -File | ForEach-Object { $_.FullName.Substring($stageApp.Length).TrimStart('\', '/') } | Where-Object { $_.Replace('/', '\') -ne $manifestRelative })
-        foreach ($relative in @($deployFiles) + @($manifestRelative)) {
-            $target = Join-Path $DeployTo $relative
-            $targetDir = Split-Path -Parent $target
-            if (-not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Path $targetDir -Force | Out-Null }
-            Copy-Item -LiteralPath (Join-Path $stageApp $relative) -Destination $target -Force
-        }
-        Write-Host ('配置しました: {0}（{1} ファイル。config\settings.json はそのまま）' -f $DeployTo, (@($deployFiles).Count + 1)) -ForegroundColor Green
+        . (Join-Path $PSScriptRoot 'Copy-KoseiReleaseFiles.ps1')
+        $deployCount = Copy-KoseiReleaseFiles -StageApp $stageApp -DeployTo $DeployTo
+        Write-Host ('配置しました: {0}（{1} ファイル。config\settings.json はそのまま）' -f $DeployTo, $deployCount) -ForegroundColor Green
         Write-Host '利用者は、次に「送る」やアプリを起動したときに新しい版へ切り替わります。' -ForegroundColor Green
     } else {
         Write-Host 'ZIPの中身（PDF校正アシスト フォルダーの中）を、共有フォルダーへ上書きで展開してください。' -ForegroundColor Green
