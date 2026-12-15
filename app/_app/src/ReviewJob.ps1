@@ -2549,6 +2549,7 @@ function Invoke-KoseiPacket {
         $prompt = [System.IO.File]::ReadAllText([string]$Packet.prompt_path, [System.Text.Encoding]::UTF8)
         $attach = @()
         $message = $prompt
+        $marker = New-KoseiTurnMarker -JobId $State.id -PacketIndex $PacketIndex -TurnIndex 0 -BaseMarker $Settings.response_end_marker
         if ($State.attach_mode -eq 'pdf') {
             # 手動フローと同じく、依頼文(PROMPT)はファイルとして添付し、
             # チャットには短い定型指示だけを入力する。
@@ -2558,7 +2559,6 @@ function Invoke-KoseiPacket {
             $promptName = [System.IO.Path]::GetFileName([string]$Packet.prompt_path)
             $textName = ''
             if (-not [string]::IsNullOrWhiteSpace([string]$Packet.text_path)) { $textName = [System.IO.Path]::GetFileName([string]$Packet.text_path) }
-            $marker = [string]$Settings.response_end_marker
             $lines = @()
             $lines += ("添付の「{0}」が校正指示書です。この指示書のルールに厳密に従って校正してください。" -f $promptName)
             if (-not [string]::IsNullOrWhiteSpace($textName)) {
@@ -2585,7 +2585,6 @@ function Invoke-KoseiPacket {
             $promptName = [System.IO.Path]::GetFileName([string]$Packet.prompt_path)
             $textName = ''
             if (-not [string]::IsNullOrWhiteSpace([string]$Packet.text_path)) { $textName = [System.IO.Path]::GetFileName([string]$Packet.text_path) }
-            $marker = [string]$Settings.response_end_marker
             $lines = @()
             $lines += ("添付の「{0}」が校正指示書です。この指示書のルールに厳密に従って校正してください。" -f $promptName)
             if (-not [string]::IsNullOrWhiteSpace($textName)) {
@@ -2686,9 +2685,19 @@ function Invoke-KoseiPacket {
         $invokeRequestWithCdpRecovery = {
             param([hashtable]$RequestArgs)
             $cdpAttempt = 0
+            $originalPrompt=$RequestArgs.Prompt
             while ($true) {
                 try {
-                    return (Invoke-KoseiCopilotReviewRequest @RequestArgs -Page $Page)
+                    # 添付指示のマーカーだけを更新し、原文の KOSEI_END は変更しない。
+                    $RequestArgs.Marker=New-KoseiTurnMarker -JobId $State.id -PacketIndex $PacketIndex -TurnIndex 0 -BaseMarker $Settings.response_end_marker
+                    if ($State.attach_mode -in 'pdf','masked-text') {
+                        $RequestArgs.Prompt=$originalPrompt.Replace($marker,$RequestArgs.Marker)
+                    } else {
+                        $RequestArgs.Prompt=$originalPrompt+[Environment]::NewLine+"回答JSONの直後の行に $($RequestArgs.Marker) とだけ出力してください。"
+                    }
+                    $result=Invoke-KoseiCopilotReviewRequest @RequestArgs -Page $Page
+                    $result | Add-Member -NotePropertyName turnMarker -NotePropertyValue $RequestArgs.Marker -Force
+                    return $result
                 } catch {
                     $cdpKind = Get-KoseiPacketCdpFailureKind -ErrorRecord $_
                     if (-not $cdpKind -or [bool]$State.cancel_requested -or -not (& $CanCommit)) { throw }
@@ -2923,7 +2932,7 @@ function Invoke-KoseiPacket {
             $sched = Get-KoseiPassSchedule -Profile $reviewProfile -HasRef ([bool]$Packet.has_ref) -GapPass ([bool]$ReviewFlags.review_gap_pass) -MaxPasses ([int]$Settings.review_max_passes)
             $pageRange = (@($Packet.target_pages) -join ',')
             # pass0(broad) = 既存 pass1 結果を passes[0] として記録
-            $Packet.passes = @([pscustomobject]@{ pass_id='0'; kind='broad'; lens='broad'; marker=[string]$Settings.response_end_marker; raw_answer=[string]$Packet.raw_answer; completed_by=[string]$Packet.completed_by; findings_count=[int]$Packet.findings_count; elapsed_ms=[int]$Packet.total_elapsed_ms; response_wait_ms=[int]$Packet.response_wait_ms })
+            $Packet.passes = @([pscustomobject]@{ pass_id='0'; kind='broad'; lens='broad'; marker=[string]$wait.turnMarker; raw_answer=[string]$Packet.raw_answer; completed_by=[string]$Packet.completed_by; findings_count=[int]$Packet.findings_count; elapsed_ms=[int]$Packet.total_elapsed_ms; response_wait_ms=[int]$Packet.response_wait_ms })
             Write-KoseiLog ("multipass開始 profile=$reviewProfile kind=$($Packet.kind) hasRef=$($Packet.has_ref) passes=$(@($sched.passes).Count) lenses=$(@($sched.passes | ForEach-Object { $_.lens }) -join ',') job=$($State.id) packet=$($Packet.packet_id)") 'INFO'
             foreach ($sk in @($sched.skipped)) { Write-KoseiLog ("multipass skip lens=$($sk.lens) reason=$($sk.reason)") 'INFO' }
             foreach ($sp in @($sched.passes)) {
@@ -3126,6 +3135,7 @@ function Invoke-KoseiSupervisedSequentialPackets {
             Write-KoseiJobJournal -State $State
         }
         $canCommit = { return [bool]$Shared.active[[string]$WorkerIndex] }
+        try {
         foreach ($i in @($Indices)) {
             if ($State.cancel_requested -or $Shared.worker_stop[[string]$WorkerIndex]) { break }
             $p = $State.per_packet[[int]$i]
@@ -3144,6 +3154,7 @@ function Invoke-KoseiSupervisedSequentialPackets {
                 Write-KoseiLog ("パケット失敗 job=" + $State.id + " packet=" + $p.packet_id + ': ' + $_.Exception.Message) 'ERROR'
             }
         }
+        } finally { Close-KoseiBridgeConnection }
     }
     $powerShell = [powershell]::Create()
     $null = $powerShell.AddScript($packetWorker).AddArgument($Root).AddArgument($State).AddArgument($Settings).AddArgument($ReviewFlags).
@@ -3475,14 +3486,27 @@ function Start-KoseiReviewJob {
                     Write-KoseiLog ("並列実行 stage=$stageIndex workers=$maxWorkers packets=$($stageIndices.Count)") 'INFO'
                 # ワーカーごとに別ウィンドウの Copilot を用意する（§6.4 #1）。
                 # ⚠️ 用意した窓は、この下の「ワーカー用ウィンドウの後始末」で必ず閉じること。
-                try {
-                    $workerPages = New-KoseiCopilotWorkerPages -Settings $settings -Count $maxWorkers
-                } catch {
-                    $parallelSetupError = "並列ワーカー用Edge窓を用意できないため実行できません。Edge/Copilotを確認して同じパケットをリトライしてください: " + $_.Exception.Message
-                    Write-KoseiLog $parallelSetupError 'ERROR'
-                    $workerPages = $null
+                $setupRetryLimit = 2
+                for ($retry = 0; $retry -le $setupRetryLimit -and -not $State.cancel_requested; $retry++) {
+                    try {
+                        $workerPages = New-KoseiCopilotWorkerPages -Settings $settings -Count $maxWorkers
+                        break
+                    } catch {
+                        $reason = $_.Exception.GetBaseException().Message
+                        if ($State.cancel_requested) { break }
+                        if ($reason -cnotin 'host_start_failed','host_start_timeout' -or $retry -eq $setupRetryLimit) {
+                            $parallelSetupError = "並列ワーカー用Edge窓を用意できないため実行できません。Edge/Copilotを確認して同じパケットをリトライしてください: " + $_.Exception.Message
+                            Write-KoseiLog $parallelSetupError 'ERROR'
+                            break
+                        }
+                        Write-KoseiLog ("Bridge startup stage=$stageIndex retry=$($retry + 1)/$setupRetryLimit cause=$reason") 'WARN'
+                        try { Close-KoseiBridgeConnection }
+                        catch { Write-KoseiLog $_.Exception.Message 'WARN' }
+                        Start-Sleep -Seconds 1
+                    }
                 }
-                if ($null -eq $workerPages -or @($workerPages).Count -lt $maxWorkers) {
+                if ($State.cancel_requested -and !$workerPages) { $maxWorkers = 0 }
+                elseif ($null -eq $workerPages -or @($workerPages).Count -lt $maxWorkers) {
                     if ([string]::IsNullOrWhiteSpace($parallelSetupError)) {
                         $parallelSetupError = '並列ワーカー用Edge窓の数が不足しているため実行できません。Edge/Copilotを確認して同じパケットをリトライしてください。'
                         Write-KoseiLog $parallelSetupError 'ERROR'

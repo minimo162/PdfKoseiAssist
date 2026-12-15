@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $relativeRoot = 'output\test-runner-selftest-' + [guid]::NewGuid().ToString('N')
 $testRoot = Join-Path $repoRoot $relativeRoot

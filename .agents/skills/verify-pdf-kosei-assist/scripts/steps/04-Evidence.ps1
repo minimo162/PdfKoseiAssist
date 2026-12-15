@@ -2,7 +2,7 @@
 if ((Get-FileHash -LiteralPath $Run.artifact).Hash -ne $Run.hash) { throw 'Distribution ZIP changed during the run.' }
 $features = Get-Content -LiteralPath (Join-Path $Run.dir 'features.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $source = Get-ChildItem -LiteralPath $Run.repo -Force |
-    Where-Object Name -NotIn @('.git','.verify-evidence','node_modules','.claude') |
+    Where-Object Name -NotIn @('.git','.takt','.verify-evidence','node_modules','.claude') |
     ForEach-Object {
         if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -Force -Recurse -File } else { $_ }
     } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1

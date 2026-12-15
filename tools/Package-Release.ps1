@@ -65,6 +65,7 @@ function Test-KoseiReleasePath {
     if ($p -eq '_app/js/cancel-review-ux.js') { return $true }
     if ($p -match '^_app/js/[^/]+\.mjs$') { return $true }
     if ($p -match '^_app/src/[^/]+\.ps1$') { return $true }
+    if ($p -match '^_app/copilot-bridge/(?:[^/]+\.(?:ps1|cs|js)|COPILOT_BRIDGE\.SOURCE\.txt)$') { return $true }
     if ($p -match '^_app/(?:pdfjs|pdflib)/.+$') { return $true }
     return $false
 }

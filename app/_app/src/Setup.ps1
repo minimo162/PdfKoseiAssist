@@ -54,7 +54,7 @@ function Invoke-KoseiSetup {
                 elseif($result.state -eq 'ready'){$Shared.ExitCode=0}
                 else{Write-KoseiLog ('setup warmup '+[string]$result.state+': '+[string]$result.detail) 'WARN';$Shared.Error='サインインを確認できませんでした。もう一度「PDF校正アシスト_初回セットアップ.cmd」をダブルクリックし、「登録し直す」を選んで、開いた Edge でサインインしてください。「送る」の登録は残しています。'}
             }finally{
-                try{$page=Get-KoseiCopilotPage -Settings $settings;$null=Set-KoseiEdgeWindowMinimized -Settings $settings -Page $page -Reason 'setup-complete'}catch{}
+                Close-KoseiBridgeConnection
             }
         }
         Invoke-KoseiDesktopWorker -Shared $shared -Worker $worker -WorkerArguments @($root,$shared,[bool]$existing) -ProgressTitle 'PDF校正アシスト：初回セットアップ'

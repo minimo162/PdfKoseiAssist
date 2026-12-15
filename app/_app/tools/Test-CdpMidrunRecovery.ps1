@@ -74,63 +74,24 @@ function Get-Kind($ErrorRecord) {
     . (Join-Path $src 'Settings.ps1')
     $settings = Get-KoseiDefaultSettings
     function Write-KoseiLog {}
-    function Start-Sleep {}
-    function Start-KoseiCopilotEdge {}
-    function Wait-KoseiCopilotScreenReady { [pscustomobject]@{ ok = $true; cancelled = $false } }
-    function Invoke-KoseiFreshChat { throw 'CDPエラー: {"code":-32000,"message":"Execution context was destroyed."}' }
-    $page = [pscustomobject]@{ id = 'worker-1'; webSocketDebuggerUrl = 'ws://test/worker-1' }
+    function New-CopilotBridgeSession { throw 'host_unavailable' }
+    $page = @{Connection=@{pid=$PID;startTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime()};SessionId=$null}
     $failure = $null
     try { $null = Invoke-KoseiCopilotReviewRequest -Settings $settings -Page $page -ChatMode 'New' -Prompt 'x' } catch { $failure = $_ }
     Assert-Case ($null -ne $failure -and (Get-Kind $failure) -eq 'cdp_transport' -and [string]$failure.Exception.Data['KoseiCdpPhase'] -eq 'new_chat' -and -not [bool]$failure.Exception.Data['KoseiPromptSent']) 'pre-send CDP failure is typed with phase and sent=false'
     Assert-Case ($failure.Exception.Message -like '*Copilot（Edge）との接続*new_chat*') 'pre-send CDP failure message names the stage'
 }
 
-# --- 4. ページ復旧: 生きていれば再利用、消えていれば新しい窓へ差し替え ------------------
-foreach ($case in @('same-target', 'target-gone')) {
-    & {
-        . (Join-Path $src 'CopilotClient.ps1')
-        . (Join-Path $src 'Settings.ps1')
-        $settings = Get-KoseiDefaultSettings
-        function Write-KoseiLog {}
-        function Start-Sleep {}
-        $script:edgeStarts = 0; $script:closed = @(); $script:created = 0; $script:descriptorTarget = ''
-        function Start-KoseiCopilotEdge { $script:edgeStarts++ }
-        function Get-KoseiCopilotPageById {
-            param($Settings, $TargetId)
-            if ($TargetId -eq 'old' -and $case -eq 'same-target') { return [pscustomobject]@{ id = 'old'; url = 'https://m365.cloud.microsoft/chat/'; webSocketDebuggerUrl = 'ws://test/old' } }
-            if ($TargetId -eq 'new' -and $script:created -gt 0) { return [pscustomobject]@{ id = 'new'; url = 'https://m365.cloud.microsoft/chat/'; webSocketDebuggerUrl = 'ws://test/new' } }
-            throw ("CDPターゲット " + $TargetId + " が見つかりません（ウィンドウが閉じられた可能性があります）。")
-        }
-        function Get-KoseiMainText { param($WsUrl) 'ok' }
-        function Invoke-RestMethod {
-            param($Uri, $TimeoutSec, [switch]$UseBasicParsing)
-            if ([string]$Uri -like '*/json/close/*') { $script:closed += ([string]$Uri).Split('/')[-1]; return 'Target is closing' }
-            if ([string]$Uri -like '*/json/version') { return [pscustomobject]@{ webSocketDebuggerUrl = 'ws://test/browser' } }
-            throw "unexpected $Uri"
-        }
-        function Invoke-KoseiCdpMethod {
-            param($WebSocketUrl, $Method, $Params, $TimeoutSeconds)
-            if ($Method -ne 'Target.createTarget') { throw "unexpected $Method" }
-            $script:created++
-            [pscustomobject]@{ result = [pscustomobject]@{ targetId = 'new' } }
-        }
-        function Wait-KoseiCopilotInputReady { $true }
-        function Get-KoseiCopilotLaunchContext { [pscustomobject]@{ present = $true; valid = $true; id = ('a' * 32) } }
-        function Get-KoseiCopilotSessionDescriptor { [pscustomobject]@{ target_id = 'old'; launch_id = ('a' * 32) } }
-        function Write-KoseiCopilotSessionDescriptor { param($Settings, $TargetId, $LaunchId) $script:descriptorTarget = $TargetId }
-        $page = [pscustomobject]@{ id = 'old'; url = 'https://m365.cloud.microsoft/chat/'; webSocketDebuggerUrl = 'ws://test/old' }
-        $workerPages = @($page)
-        $result = Restore-KoseiCopilotPage -Settings $settings -Page $page
-        if ($case -eq 'same-target') {
-            Assert-Case (-not $result.replaced -and $page.id -eq 'old' -and $script:created -eq 0 -and $script:closed.Count -eq 0 -and $script:edgeStarts -eq 1) 'restore reuses a live, readable target'
-        } else {
-            Assert-Case ($result.replaced -and $script:created -eq 1 -and $script:closed -contains 'old') 'restore opens one new window and closes the dead target'
-            Assert-Case ($workerPages[0].id -eq 'new' -and $workerPages[0].webSocketDebuggerUrl -eq 'ws://test/new') 'restore rewrites the shared page object for later packets and cleanup'
-            Assert-Case ($script:descriptorTarget -eq 'new') 'launch-owned descriptor follows the replacement window'
-        }
-    }
+& {
+    . (Join-Path $src 'CopilotClient.ps1')
+    $page=@{Connection=@{leaseId='test';pid=$PID;startTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime()};SessionId='active'}
+    function Get-CopilotBridgeSession { @{leaseId='test'} }
+    $r=Restore-KoseiCopilotPage -Page $page -Settings @{}
+    Assert-Case (!$r.replaced -and $page.SessionId -eq 'active') 'live session retained'
+    function Get-CopilotBridgeSession { throw 'Bridge HTTP 404' }
+    $r=Restore-KoseiCopilotPage -Page $page -Settings @{}
+    Assert-Case (!$page.SessionId) 'lost session cleared for reattachment'
 }
-
 # --- 5. パケット: CDP エラーは復旧して続行、使い切ったら入力保持・ワーカー停止 ----------
 . (Join-Path $src 'Paths.ps1'); Set-KoseiRoot $root
 . (Join-Path $src 'CopilotClient.ps1')
@@ -156,6 +117,9 @@ try {
     $okJson = '{"packet_id":"SEC_001","findings":[],"checked_pages":[1,2],"checked_pages_all":true}'
     function Invoke-KoseiCopilotReviewRequest {
         param($Settings, $Prompt, $AttachPaths, $ChatMode, $OnPhase, $ShouldCancel, $OnWaitProgress, $ExpectedPages, $ExpectedPacketId, $Page, $Marker)
+        if (!$Marker -or !$Prompt.Contains($Marker) -or $Marker -eq $script:lastMarker) { throw 'invalid turn marker' }
+        $script:lastMarker=$Marker
+        if ($AttachPaths.Count -ne 2 -or $AttachPaths[0] -ne $promptPath -or $AttachPaths[1] -ne $textPath) { throw 'retry lost masked attachments' }
         $script:requests++
         $script:pagesSeen += [string]$Page.id
         if ($script:requests -le $script:failFirst) {
@@ -195,6 +159,11 @@ try {
     $packet = & $newPacket; $state = & $newState; $state.cancel_requested = $true
     $null = Invoke-KoseiPacket -Packet $packet -State $state -Settings $settings -ReviewFlags ([pscustomobject]@{ review_engine='legacy' }) -AnswersDir $answers -PacketIndex 1 -Page $page
     Assert-Case ($script:requests -eq 1 -and $script:restores -eq 0) 'cancel request suppresses reconnect attempts'
+
+    $script:requests = 0; $script:restores = 0
+    $packet = & $newPacket; $state = & $newState
+    $null = Invoke-KoseiPacket -Packet $packet -State $state -Settings $settings -ReviewFlags ([pscustomobject]@{ review_engine='legacy' }) -AnswersDir $answers -PacketIndex 1 -Page $page -CanCommit { $false }
+    Assert-Case ($script:requests -eq 1 -and $script:restores -eq 0) 'expired worker cannot retry'
 
     # 5d. 打ち切ったワーカーの残りパケットは「CDP を復旧できなかった」と分かる文言になる。
     $shared = [hashtable]::Synchronized(@{ worker_stop=[hashtable]::Synchronized(@{}); stop_reasons=[hashtable]::Synchronized(@{ '0'='cdp_unrecoverable' }); heartbeats=[hashtable]::Synchronized(@{ '0'=(Get-Date).ToString('o') }); active=[hashtable]::Synchronized(@{ '0'=$true }) })

@@ -1,0 +1,141 @@
+﻿function Read-BridgeFields($Object,$Allowed) {
+    if ($Object -isnot [pscustomobject]) { throw 'invalid_job' }
+    $fields=@{}
+    foreach ($p in $Object.PSObject.Properties) {
+        if ($p.Name -cnotin $Allowed -or $null -eq $p.Value) { throw 'invalid_job' }
+        $fields[$p.Name]=$p.Value
+    }
+    $fields
+}
+
+function Test-BridgeShare([uri]$Uri) {
+    $Uri.IsAbsoluteUri -and $Uri.Scheme -eq 'https' -and !$Uri.UserInfo -and $Uri.Port -eq 443 -and
+        $Uri.Host -match '^([a-z0-9-]+\.sharepoint\.com|1drv\.ms|onedrive\.live\.com)$'
+}
+
+function Resolve-BridgeSaveDirectory($Path) {
+    if ($Path -isnot [string] -or $Path -notmatch '^[a-z]:[\\/][^:]*$' -or $Path -match '[\x00-\x1f*?"<>|]') { throw 'invalid_job' }
+    $dir=[IO.DirectoryInfo]::new([IO.Path]::GetFullPath($Path))
+    if ([IO.DriveInfo]::new($dir.Root.FullName).DriveType -notin 'Fixed','Removable','Ram') { throw 'invalid_job' }
+    for ($item=$dir; $item; $item=$item.Parent) {
+        if ([IO.File]::Exists($item.FullName) -or ($item.Exists -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { throw 'invalid_job' }
+    }
+    $dir.FullName
+}
+
+function Resolve-BridgeAttachments($Files,$Plain,[long]$MaxAttachmentBytes) {
+    if ($Files -isnot [array] -or $Files.Count -gt 20) { throw 'invalid_files' }
+    $total=0L
+    foreach ($entry in $Files) {
+        $path=$entry
+        $label=''
+        $opaque=$false
+        if ($entry -is [pscustomobject]) {
+            try { $fields=Read-BridgeFields $entry path,url,name }
+            catch { throw 'invalid_files' }
+            if ($fields.ContainsKey('path')) {
+                if ($fields.Count -ne 1 -or $fields.path -match '^https://') { throw 'invalid_files' }
+                $path=$fields.path
+            } else {
+                $path=$fields['url']
+                if ($path -notmatch '^https://') { throw 'invalid_files' }
+                if ($fields.ContainsKey('name')) {
+                    $label=$fields.name
+                    if ($label -isnot [string] -or !$label.Trim() -or $label -match '[\\/:\x00-\x1f]') { throw 'invalid_files' }
+                }
+            }
+        }
+        if ($path -isnot [string] -or $path -match '[\x00-\x1f]') { throw 'invalid_files' }
+        $remote=$path -match '^https://'
+        $folder=$false
+        if ($remote) {
+            $uri=$null
+            if (![uri]::TryCreate($path,'Absolute',[ref]$uri) -or !(Test-BridgeShare $uri)) { throw 'invalid_files' }
+            $decoded=[uri]::UnescapeDataString($uri.AbsolutePath)
+            $folder=$decoded -match '/:f:(/|$)'
+            if ($folder -and !$Plain) { throw 'invalid_files' }
+            $name=$decoded.TrimEnd('/').Split('/')[-1]
+            $opaque=$decoded -match '/:[a-z]:/g/personal/(?:[^/]+/)+[^/]+/?$' -or
+                (!$label -and !$folder -and $name -notmatch '\.[A-Za-z0-9]{1,8}$')
+            if (@($name,$label) -match '\.(exe|bat|cmd|ps1|vbs|js|msi|scr|com|hta)$') { throw 'invalid_files' }
+            if ($label) { $name=$label }
+            elseif ($opaque) { $name='' }
+        } else {
+            if ($path -notmatch '^[a-z]:\\[^:]+$' -or $path -notmatch '\.(pdf|docx|pptx|xlsx|xlsm|xls|csv|tsv|json|txt|md|html|xml|png|jpe?g|webp|mp3|wav|m4a|mp4|mov|webm|mkv|zip)$' -or
+                ![IO.File]::Exists($path)) { throw 'invalid_files' }
+            $info=[IO.FileInfo]::new($path)
+            $total+=$info.Length
+            if ($total -gt $MaxAttachmentBytes -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'invalid_files' }
+            $name=$info.Name
+        }
+        @{path=$path;remote=$remote;plain=$folder;name=$name;opaque=$opaque}
+    }
+}
+
+function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
+    $r=Read-BridgeFields $Body prompt,promptMode,context,sessionId,leaseId,model,modelCandidates,fallbackOnLimit,attachments,allowPlainLinks,completion,artifacts
+    if ($r['prompt'] -isnot [string] -or !$r['prompt'].Trim()) { throw 'invalid_job' }
+    if (!$r.ContainsKey('promptMode')) { $r.promptMode='raw' }
+    if ($r.promptMode -isnot [string] -or $r.promptMode -cnotin 'raw','sanitize') { throw 'invalid_job' }
+    foreach ($key in 'sessionId','leaseId') {
+        if ($r.ContainsKey($key) -and ($r[$key] -isnot [string] -or $r[$key] -cnotmatch '^[a-f0-9]{32}$')) { throw 'invalid_job' }
+    }
+    $c=@{}
+    $t=@{}
+    $a=@{}
+    if ($r.ContainsKey('completion')) { $c=Read-BridgeFields $r['completion'] endMarker,appendEndMarkerInstruction,verifyInput,timeouts }
+    if ($c.ContainsKey('timeouts')) { $t=Read-BridgeFields $c['timeouts'] totalSec,stallSec,stableMs,incompleteStopSec,attachSec }
+    if ($r.ContainsKey('artifacts')) { $a=Read-BridgeFields $r['artifacts'] enabled,expectedNames,maxCount,gzb64Prefixes,inlineJsonFallback,saveDir,allowPartial,excludeNames }
+    if ($t.ContainsKey('attachSec') -and ($t.attachSec -isnot [int] -or $t.attachSec -lt 10 -or $t.attachSec -gt 3600)) { throw 'invalid_job' }
+    if ($a.ContainsKey('saveDir')) { $a.saveDir=Resolve-BridgeSaveDirectory $a.saveDir }
+    if ($c.ContainsKey('endMarker') -and ($c['endMarker'] -isnot [string] -or !$c['endMarker'].Trim() -or $c['endMarker'] -match '[\r\n]')) { throw 'invalid_job' }
+    if ($r.ContainsKey('modelCandidates')) {
+        if ($r.ContainsKey('model') -or !$r['modelCandidates'].Length) { throw 'invalid_job' }
+    } else {
+        if ($r.ContainsKey('model') -and $r['model'] -isnot [string]) { throw 'invalid_job' }
+        if (!$r.ContainsKey('model')) { $r['model']='Auto' }
+        $r['modelCandidates']=@($r['model'])
+    }
+    foreach ($list in @($r,$a)) {
+        foreach ($k in 'modelCandidates','expectedNames','excludeNames','gzb64Prefixes') {
+            if (!$list.ContainsKey($k)) { continue }
+            if ($list[$k] -isnot [array]) { throw 'invalid_job' }
+            foreach ($v in $list[$k]) {
+                if ($v -isnot [string] -or !$v.Trim() -or $v -match '[\r\n]') { throw 'invalid_job' }
+                if ($k -in 'expectedNames','excludeNames' -and $v -match '[\\/:]') { throw 'invalid_job' }
+            }
+        }
+    }
+    foreach ($v in @($r['fallbackOnLimit'],$r['allowPlainLinks'],$c['verifyInput'],$c['appendEndMarkerInstruction'],$a['enabled'],$a['allowPartial'],$a['inlineJsonFallback'])) {
+        if ($null -ne $v -and $v -isnot [bool]) { throw 'invalid_job' }
+    }
+    foreach ($v in @($t['totalSec'],$t['stallSec'],$t['stableMs'],$t['incompleteStopSec'],$a['maxCount'])) {
+        if ($null -ne $v -and ($v -isnot [int] -or $v -lt 1)) { throw 'invalid_job' }
+    }
+    if (!$t['incompleteStopSec']) { $t.incompleteStopSec=45 }
+    if (!$t['totalSec']) { $t['totalSec']=600 }
+    if (!$t['stallSec']) { $t['stallSec']=120 }
+    if (!$t['stableMs']) { $t['stableMs']=1800 }
+    if (!$a['maxCount']) { $a['maxCount']=20 }
+    if (!$a.ContainsKey('gzb64Prefixes')) { $a['gzb64Prefixes']=@('BRIDGE-ARTIFACT-GZB64') }
+    if (!$a.ContainsKey('expectedNames')) { $a['expectedNames']=@() }
+    if (!$c.ContainsKey('verifyInput')) { $c['verifyInput']=$true }
+    if (!$a.ContainsKey('allowPartial')) { $a.allowPartial=$false }
+    if (!$a.ContainsKey('excludeNames')) { $a.excludeNames=@() }
+    if (!$a.ContainsKey('enabled')) { $a.enabled=$false }
+    if (!$c.ContainsKey('endMarker')) { $c.endMarker='' }
+    $c['timeouts']=$t
+    $r['completion']=$c
+    $r['artifacts']=$a
+    if (!$r.ContainsKey('attachments')) { $r['attachments']=@() }
+    $r.maxAttachmentBytes=$MaxAttachmentBytes
+    $r['files']=@(Resolve-BridgeAttachments $r['attachments'] $r['allowPlainLinks'] $MaxAttachmentBytes)
+    $extra=''
+    if ($r.ContainsKey('context')) {
+        $extra=if ($r['context'] -is [string]) { $r['context'] } else { ConvertTo-Json -InputObject $r['context'] -Depth 64 -Compress }
+    }
+    $r['text']=ConvertTo-BridgePrompt $r['prompt'] $extra $r.promptMode
+    foreach ($file in $r['files']) { if ($file.plain) { $r['text']+=[Environment]::NewLine+$file.path } }
+    if ($c['appendEndMarkerInstruction'] -and $c['endMarker'] -and !$r['text'].Contains($c['endMarker'])) { $r['text']+=[Environment]::NewLine+'回答の末尾に次の文字列を一度だけ記載してください。'+$c['endMarker'] }
+    $r
+}

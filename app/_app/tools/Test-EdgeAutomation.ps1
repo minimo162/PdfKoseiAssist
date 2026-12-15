@@ -6,85 +6,6 @@ function Assert-Edge([bool]$Value,[string]$Name) {
     if(-not $Value){throw $Name}; $script:checks++; Write-Host "PASS $Name"
 }
 
-& {
-    . (Join-Path $src 'CopilotClient.ps1')
-    $settings=@{cdp_port=1;copilot_url='https://example.invalid/';browser_display_mode='minimized'}
-    $script:touched=@(); $script:failNext=$false
-    function Write-KoseiLog {}
-    function Get-KoseiCopilotPage { throw 'must not substitute primary' }
-    function Get-KoseiCdpTargets {
-        foreach($id in @('primary','worker-a','worker-b','retry')){
-            [pscustomobject]@{id=$id;type='page';url='https://example.invalid/';webSocketDebuggerUrl="ws://fixture/$id"}
-        }
-    }
-    function Invoke-RestMethod { [pscustomobject]@{webSocketDebuggerUrl='ws://fixture/browser'} }
-    function Connect-KoseiWebSocket { [IO.MemoryStream]::new() }
-    function Invoke-KoseiCdpOnSocket {
-        param($WebSocket,$Method,$Params,$TimeoutSeconds)
-        if($Method -eq 'Browser.getWindowForTarget'){
-            $script:touched += $Params.targetId
-            if($script:failNext){$script:failNext=$false;throw 'transient window error'}
-            return [pscustomobject]@{result=@{windowId=10}}
-        }
-        [pscustomobject]@{result=@{}}
-    }
-    Assert-Edge (Reset-KoseiEdgeWindowStateForDetection -Settings $settings -WsUrl 'ws://fixture/worker-a') 'reset worker-a'
-    Assert-Edge (-not (Reset-KoseiEdgeWindowStateForDetection -Settings $settings -WsUrl 'ws://fixture/worker-a')) 'successful same target reset suppressed'
-    Assert-Edge (Reset-KoseiEdgeWindowStateForDetection -Settings $settings -WsUrl 'ws://fixture/worker-b') 'different worker reset permitted'
-    Assert-Edge (($script:touched -join ',') -eq 'worker-a,worker-b') 'only requested workers touched'
-    $script:failNext=$true
-    Assert-Edge (-not (Reset-KoseiEdgeWindowStateForDetection -Settings $settings -WsUrl 'ws://fixture/retry')) 'failed reset reported'
-    Assert-Edge (Reset-KoseiEdgeWindowStateForDetection -Settings $settings -WsUrl 'ws://fixture/retry') 'failed reset can retry'
-    $count=$script:touched.Count
-    Assert-Edge (-not (Reset-KoseiEdgeWindowStateForDetection -Settings $settings -WsUrl 'ws://fixture/missing')) 'missing target not replaced'
-    $settings.browser_display_mode='foreground'
-    Assert-Edge (-not (Reset-KoseiEdgeWindowStateForDetection -Settings $settings -WsUrl 'ws://fixture/primary')) 'foreground left alone'
-    Assert-Edge ($script:touched.Count -eq $count) 'missing/foreground perform no window command'
-}
-
-foreach($case in @('success','descriptor-failure','discovery-failure','create-failure','cleanup-failure','reuse')) {
-    & {
-        . (Join-Path $src 'CopilotClient.ps1')
-        $settings=@{cdp_port=1;copilot_url='https://example.invalid/';browser_display_mode='foreground'}
-        $script:created=0; $script:closed=@()
-        function Write-KoseiLog {}
-        function Start-Sleep {}
-        function Get-KoseiCopilotLaunchContext { [pscustomobject]@{present=($case -eq 'reuse');valid=$true;id='fixture'} }
-        function Get-KoseiCopilotSessionDescriptor { [pscustomobject]@{launch_id='fixture';target_id='owned'} }
-        function Test-KoseiDevTools { $true }
-        function Invoke-RestMethod { [pscustomobject]@{webSocketDebuggerUrl='ws://fixture/browser'} }
-        function Invoke-KoseiCdpMethod {
-            param($WebSocketUrl,$Method,$Params,$TimeoutSeconds)
-            if($Method -eq 'Target.createTarget'){
-                if($case -eq 'create-failure'){throw 'create failed'}
-                $script:created++; return [pscustomobject]@{result=@{targetId='owned'}}
-            }
-            if($Method -eq 'Target.closeTarget'){
-                $script:closed += $Params.targetId
-                if($case -eq 'cleanup-failure'){throw 'cleanup failed'}
-                return [pscustomobject]@{result=@{success=$true}}
-            }
-            throw "unexpected method $Method"
-        }
-        function Get-KoseiCdpTargets {
-            if($case -eq 'discovery-failure'){return @()}
-            [pscustomobject]@{id='owned';type='page';url='https://example.invalid/';webSocketDebuggerUrl='ws://fixture/owned'}
-        }
-        function Write-KoseiCopilotSessionDescriptor {
-            if($case -in @('descriptor-failure','cleanup-failure')){throw 'descriptor failed'}
-        }
-        $errorText=''; $result=$null
-        try{$result=New-KoseiCopilotLaunchTarget -Settings $settings}catch{$errorText=$_.Exception.Message}
-        switch($case){
-            'success' {Assert-Edge ($result.id -eq 'owned' -and $script:closed.Count -eq 0) 'successful launch retains target'}
-            'reuse' {Assert-Edge ($result.id -eq 'owned' -and $script:created -eq 0 -and $script:closed.Count -eq 0) 'reuse neither creates nor closes'}
-            'create-failure' {Assert-Edge ($errorText -eq 'create failed' -and $script:closed.Count -eq 0) 'failed create closes nothing'}
-            'discovery-failure' {Assert-Edge ($errorText -ne '' -and ($script:closed -join ',') -eq 'owned') 'discovery failure rolls back only new target'}
-            default {Assert-Edge ($errorText -eq 'descriptor failed' -and ($script:closed -join ',') -eq 'owned') "$case retains original error and rolls back"}
-        }
-    }
-}
-
 # Verify the exact argv Windows creates, including the standalone attach tool.
 $tempRoot=Join-Path ([IO.Path]::GetTempPath()) ('kosei-edge139-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot | Out-Null
@@ -108,10 +29,7 @@ try {
             function Test-KoseiDevTools { $false }
             function Wait-KoseiDevTools { $true }
             function Get-KoseiEdgePath { 'not-launched.exe' }
-            function Get-KoseiEdgeProfileDir { $profile }
-            function Register-KoseiExistingCopilotTarget {}
-            function Get-KoseiCopilotPage { $null }
-            function Set-KoseiEdgeWindowMinimized {}
+            function Get-KoseiSubDir($Name) { if ($Name -ne 'drop-edge-profile') { throw 'profile collision' }; $profile }
             function Start-Process {
                 param($FilePath,$ArgumentList,$WindowStyle)
                 $script:launches += [pscustomobject]@{args=@($ArgumentList)}

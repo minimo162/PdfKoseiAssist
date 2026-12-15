@@ -4,7 +4,7 @@
     リポジトリの状態を検査する。コミット前・パッケージング前に実行する。
 
 .DESCRIPTION
-    1. app\ 配下の全 .ps1 を PowerShell 標準Parserで構文検査
+    1. .takt を除くリポジトリ配下の全 .ps1 を PowerShell 標準Parserで構文検査
     2. .ps1 が UTF-8 BOM 付きであることを確認（PS5.1 の日本語処理のため）
     3. 必須ファイルの存在確認
     4. 実行時生成物・利用者固有設定が混入していないことを確認
@@ -34,7 +34,16 @@ function Write-Section([string]$Name) { Write-Host ('== ' + $Name) -ForegroundCo
 
 # --- 1. PowerShell 構文検査 ---
 Write-Section 'PowerShell 構文検査'
-$ps1Files = @(Get-ChildItem -LiteralPath $AppDir -Filter '*.ps1' -File -Recurse | Sort-Object FullName)
+function Get-RepositoryScripts([string]$Directory) {
+    foreach ($entry in Get-ChildItem -LiteralPath $Directory -Force) {
+        if ($entry.PSIsContainer) {
+            if ($entry.Name -notin '.git','.takt' -and !($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Get-RepositoryScripts $entry.FullName
+            }
+        } elseif ($entry.Extension -eq '.ps1') { $entry }
+    }
+}
+$ps1Files = @(Get-RepositoryScripts $RepoRoot | Sort-Object FullName)
 foreach ($file in $ps1Files) {
     $tokens = $null; $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)

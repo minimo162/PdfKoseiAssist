@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('fast','headless-integration','live-M365','all')]
     [string]$Suite = 'fast',
     [string]$ResultsDirectory = '',

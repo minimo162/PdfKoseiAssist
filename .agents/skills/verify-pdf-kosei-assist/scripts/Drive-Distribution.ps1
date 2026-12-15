@@ -7,8 +7,8 @@ $env:PDF_KOSEI_INSTALL_DIR = Join-Path $run.temp 'localappdata'
 $env:PDF_KOSEI_DATA_DIR = Join-Path $run.temp 'data'
 $env:PDF_KOSEI_EDGE_PROFILE_DIR = $run.profile
 $env:PDF_KOSEI_VERIFY_MODE = $run.tier
-$env:PDF_KOSEI_VERIFY_ORIGIN = $null
-$mock = $null
+$dropProfile=Join-Path $env:PDF_KOSEI_DATA_DIR 'drop-edge-profile'
+$env:PDF_KOSEI_BRIDGE_TRANSPORT='cdp'
 $script:edgeStarted = $false
 $seenDropTargets = [Collections.Generic.HashSet[string]]::new()
 $features = [Collections.Generic.List[object]]::new()
@@ -28,7 +28,7 @@ function Close-RunEdge {
     try { $browser = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$cdpPort/json/version" -TimeoutSec 2 } catch {}
     if ($browser.webSocketDebuggerUrl) {
         $portArg = '(?:^|\s)--remote-debugging-port=' + $cdpPort + '(?:\s|$)'
-        $profileArg = '(?:^|\s)"?--user-data-dir="?' + [regex]::Escape($run.profile) + '"?(?:\s|$)'
+        $profileArg = '(?:^|\s)"?--user-data-dir="?' + [regex]::Escape($dropProfile) + '"?(?:\s|$)'
         $owners = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object {
             $_.CommandLine -match $portArg -and $_.CommandLine -match $profileArg -and $_.CommandLine -notmatch '\s--type='
         })
@@ -41,7 +41,7 @@ function Close-RunEdge {
     $lastCount = -1
     do {
         $owned = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object {
-            $_.CommandLine -and $_.CommandLine.IndexOf($run.profile,[StringComparison]::OrdinalIgnoreCase) -ge 0
+            $_.CommandLine -and $_.CommandLine.IndexOf($dropProfile,[StringComparison]::OrdinalIgnoreCase) -ge 0
         })
         if ($owned.Count -ne $lastCount) {
             $lastCount = $owned.Count
@@ -172,16 +172,11 @@ try {
     do { $cdpPort = Get-FreePort } while ($serverPort -eq $cdpPort)
     $endpoint = 'https://copilot.cloud.microsoft/'
     if ($run.tier -eq 'fast') {
-        $portFile = Join-Path $run.temp 'mock.port'
-        $mock = Start-Process $python -WindowStyle Hidden -PassThru -ArgumentList @(
-            (Quote-Argument (Join-Path $run.skill 'fixtures\mock_copilot.py')),(Quote-Argument $portFile))
-        for ($poll=0; $poll -lt 40 -and ![IO.File]::Exists($portFile); $poll++) {
-            if ($mock.HasExited) { throw 'Loopback mock failed to start.' }
-            Start-Sleep -Milliseconds 250
-        }
-        $endpoint = 'http://127.0.0.1:' + [IO.File]::ReadAllText($portFile)
-        $env:PDF_KOSEI_VERIFY_ORIGIN = $endpoint
-        $endpoint += '/'
+        $env:PDF_KOSEI_BRIDGE_TRANSPORT='mock'
+        $env:COPILOT_BRIDGE_ALLOW_MOCK='1'
+        $env:COPILOT_BRIDGE_MOCK_ORIGIN=$endpoint
+        $env:COPILOT_BRIDGE_MOCK_SCENARIO=$null
+        $env:COPILOT_BRIDGE_MOCK_REPLY='{"findings":[],"checked_pages":[1],"pages_checked":[1],"no_findings_reason":"Synthetic fixture","checked_page_summaries":[{"page":1,"summary":"Checked the synthetic observatory document."}],"page_checks":[{"page":1,"status":"checked"}]}'
     }
     $settings = @{
         server_ports=@($serverPort);cdp_port=$cdpPort;copilot_url=$endpoint;copilot_model=''
@@ -189,6 +184,7 @@ try {
         copilot_attach_mode='masked-text'
         request_timeout=$(if ($run.tier -eq 'fast') {20} else {155})
     }
+    if ($run.tier -eq 'fast') { $settings.response_stable_accept_seconds=2 }
     if ($run.tier -eq 'live') {
         $settings.review_engine = 'legacy'
         $settings.review_gap_pass = $false
@@ -228,10 +224,6 @@ try {
     Write-Output ('[DRIVE_ASSERT_FAILED] ' + $_.Exception.Message)
     exit 30
 } finally {
-    if ($mock) {
-        if (!$mock.HasExited) { $mock.Kill(); $mock.WaitForExit() }
-        $mock.Dispose()
-    }
     if ($script:edgeStarted) { Close-RunEdge }
 }
 exit 0

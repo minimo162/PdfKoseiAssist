@@ -31,7 +31,7 @@ param(
     [int]$TimeoutMinutes = 120,
     [switch]$CheckOnly,
     # 無人で走らせる間、Copilot画面が見えないと何が起きているか分からない。
-    # 既定で表示する（アプリ本体の最小化動作は copilot-user-visible.flag で抑止される）。
+    # 既定で bridge のサインイン画面を表示する。
     [switch]$HideBrowser,
     # 他の作業が同じ Copilot を使っていても止めずに走る。
     # ⚠️ 測定には使わないこと。取り合うと応答が中断され、数字が下振れする（下の説明を参照）。
@@ -57,8 +57,9 @@ $port = [int]$settings.cdp_port
 # Copilot画面を見えるところに出す。添付やサインインで止まったとき、
 # わざわざ[Copilot画面を表示]を押しに行かないと確認できないのは無人実行に向かない。
 if (-not $HideBrowser) {
-    try { $null = Show-KoseiCopilotEdgeWindow -Settings $settings; Write-Step 'Copilot画面を表示しました（-HideBrowser で抑止できます）' }
+    try { $null = Show-KoseiCopilotEdgeWindow -Settings $settings; Complete-KoseiSignin; Write-Step 'Copilot画面を表示しました（-HideBrowser で抑止できます）' }
     catch { Write-Step ('Copilot画面の表示に失敗（処理は継続）: ' + $_.Exception.Message) }
+    finally { Close-KoseiBridgeConnection }
 }
 
 $urlFile = Get-KoseiLocalAppUrlPath
@@ -80,6 +81,7 @@ function Get-AppPageWs {
     return ''
 }
 
+Start-KoseiCopilotEdge -Settings $settings
 $pageWs = Get-AppPageWs -Url $appUrl -Port $port
 if ([string]::IsNullOrWhiteSpace($pageWs)) {
     Write-Step 'CDP側にアプリのタブが無いので新しく開きます'
@@ -105,32 +107,6 @@ if ([string]::IsNullOrWhiteSpace($pageWs)) {
 }
 if ([string]::IsNullOrWhiteSpace($pageWs)) { throw 'アプリのタブをCDPで見つけられませんでした。' }
 
-# --- Copilotのタブが見えているか確認する -------------------------------
-# 非アクティブなタブはレイアウトが更新されない。この状態では添付一覧の実寸が0になり、
-# 回答本体の innerText も空になる（＝画面には見えているのにアプリは何も読めない）。
-# 静かに壊れて40分が無駄になるので、走らせる前に必ず確かめる。
-function Get-CopilotVisibility {
-    try {
-        $page = Get-KoseiCopilotPage -Settings $settings
-        $js = "(() => JSON.stringify({ state: document.visibilityState, w: innerWidth, h: innerHeight }))()"
-        return [string](Invoke-KoseiCdpEval -WebSocketUrl ([string]$page.webSocketDebuggerUrl) -Expression $js -TimeoutSeconds 15)
-    } catch { return '' }
-}
-$vis = Get-CopilotVisibility
-if ($vis -like '*hidden*' -or $vis -like '*"w":0*') {
-    Write-Step ('Copilotのタブが非表示です（' + $vis + '）。前面に出し直します。')
-    try {
-        $page = Get-KoseiCopilotPage -Settings $settings
-        $null = Invoke-KoseiCdpMethod -WebSocketUrl ([string]$page.webSocketDebuggerUrl) -Method 'Page.bringToFront' -TimeoutSeconds 15
-    } catch { Write-Step ('  前面化に失敗（処理は継続）: ' + $_.Exception.Message) }
-    Start-Sleep -Seconds 1
-    $vis = Get-CopilotVisibility
-}
-Write-Step ('Copilotタブの表示状態: ' + $vis)
-if ($vis -like '*hidden*') {
-    Write-Step '  警告: Copilotのタブが非表示のままです。添付一覧も回答本体も読めない可能性があります。'
-    Write-Step '        Edge で Copilot のタブをクリックして手前にしてから実行し直してください。'
-}
 
 # パケット作成は pdf.js の page.render() を待つ。**Chromium は背面タブの描画を止めるので、
 # アプリのタブが背面だとこの Promise が返らず、そこで永久に止まる。**

@@ -44,13 +44,26 @@
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
-# ---- URL・セレクタ定義: 本体（src\Settings.ps1 の既定値）をそのまま使う ----
-# 以前はここに同じ定義を書き写していたため、本体だけ直すと検証ツールが古いセレクタのまま残った。
-# Settings.ps1 は副作用の無い定義だけなので dot-source してよい（このツールの関数名とも重ならない）。
+ # 添付だけを行う独立検査のセレクタ。接続先は本体の業務版に限定する。
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\Settings.ps1')
 $KoseiDefaults = Get-KoseiDefaultSettings
 if ([string]::IsNullOrWhiteSpace($CopilotUrl)) { $CopilotUrl = [string]$KoseiDefaults.copilot_url }
-$defaultSelectors = $KoseiDefaults.selectors
+if (([uri]$CopilotUrl).GetLeftPart([UriPartial]::Authority) -notin 'https://copilot.cloud.microsoft','https://m365.cloud.microsoft') { throw 'untrusted_origin' }
+$defaultSelectors = [ordered]@{
+            file_input          = '#upload-file-button'
+            file_input_fallback = 'input[type="file"][accept*="pdf"]'
+            # M365 の現行DOMは opaque class を使い、添付リストを focusgroup、各チップを
+            # data-overflow-item + aria-label で表す。旧 .fai-* セレクタも後段で維持する。
+            # 日本語 aria-label は完全一致を先頭に残し、部分一致（*="添付"）をフォールバックに置く。
+            attachment_list_any = @('[focusgroup^="toolbar"][aria-label="添付ファイル"]', '[focusgroup^="toolbar"][aria-label*="添付"]', '[focusgroup^="toolbar"][aria-label*="attach" i]', 'div[role="toolbar"][aria-label="添付ファイル"]', '[role="toolbar"][aria-label*="添付"]', '[role="toolbar"][aria-label*="attach" i]', '.fai-AttachmentList', '.fx-AttachmentList')
+            attachment_item_any = @('[data-testid="attachment-chip"]', '[data-testid*="attachment"][role="listitem"]', '[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment', '.fai-Attachment', '.fx-Attachment', '[class*="Attachment"][data-overflow-item]')
+            attachment_name_any = @('[data-overflow-item="true"][aria-label]', '.fai-BebopAttachment__content > span:first-child', '.fai-Attachment__content span')
+            upload_done_pattern = '完了しました|upload(ed)?\s*(complete|finished)'
+            upload_fail_pattern = '失敗|エラー|failed|error'
+            model_switcher      = '#gptModeSwitcher'
+            # 先頭3つが実機で動いている既存のもの。後ろはフォールバック（コンポーザー親の contenteditable、textarea 型 UI）。
+            chat_input_any      = @('#m365-chat-editor-target-element', '[data-lexical-editor="true"][contenteditable]', '[role="textbox"][contenteditable]', '#m365-chat-input-shared-container [contenteditable="true"]', '#m365-chat-input-shared-container textarea', 'textarea[aria-label*="Copilot" i]:not(#unauth-prompt-input)', 'textarea[aria-label*="メッセージ"]:not(#unauth-prompt-input)', 'textarea[aria-label*="message" i]:not(#unauth-prompt-input)')
+}
 $Selectors = @{
     file_input          = [string]$defaultSelectors.file_input
     file_input_fallback = [string]$defaultSelectors.file_input_fallback

@@ -16,16 +16,14 @@ try {
     . (Join-Path $root 'src/Settings.ps1')
     . (Join-Path $root 'src/CopilotClient.ps1')
     $settings=Get-KoseiDefaultSettings
-    $settings.cdp_port=$port; $settings.copilot_url='about:blank'; $settings.browser_display_mode='minimized'
-    Start-KoseiCopilotEdge -Settings $settings -FreshLaunchTarget
+    $settings.cdp_port=$port; $settings.browser_display_mode='offscreen'
+    Start-KoseiCopilotEdge -Settings $settings
     $version=Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 5
     $reply=Invoke-KoseiCdpMethod -WebSocketUrl $version.webSocketDebuggerUrl -Method 'Browser.getVersion'
     if($reply.error -or -not $reply.result.product){throw 'production CDP failed'}
     Write-Host 'PASS fresh Edge with spaced Unicode profile; production originless CDP works'
 
-    $settings.browser_display_mode='offscreen'
     $page=@(Get-KoseiCdpTargets -Port $port | Where-Object {$_.type -eq 'page'}) | Select-Object -First 1
-    if(-not (Set-KoseiEdgeWindowMinimized -Settings $settings -Page $page -Reason 'startup')){throw 'offscreen placement failed'}
     $window=Invoke-KoseiCdpMethod -WebSocketUrl $version.webSocketDebuggerUrl -Method 'Browser.getWindowForTarget' -Params @{targetId=[string]$page.id}
     $bounds=$window.result.bounds
     if($bounds.windowState -ne 'normal' -or $bounds.left -gt -10000){throw 'offscreen window was minimized or onscreen'}

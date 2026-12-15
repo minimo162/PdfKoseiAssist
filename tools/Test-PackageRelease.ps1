@@ -72,6 +72,38 @@ try {
         $appPrefix = $manifestEntry.FullName.Substring(0, $manifestEntry.FullName.Length - 'release-manifest.json'.Length)
         $appEntries = @($zip.Entries | Where-Object { $_.FullName.StartsWith($appPrefix, [System.StringComparison]::Ordinal) -and $_.FullName -ne $manifestEntry.FullName })
         if (@($manifest.files).Count -ne $appEntries.Count) { throw "manifest file count mismatch: $(@($manifest.files).Count) / $($appEntries.Count)" }
+        $bridgeFiles=@($manifest.files | Where-Object { $_.path -match '^copilot-bridge/[^/]+\.(ps1|cs|js)$' })
+        if ($bridgeFiles.Count -ne 17) { throw 'bridge file count' }
+        $reader=[IO.StreamReader]::new($zip.GetEntry($appPrefix+'copilot-bridge/COPILOT_BRIDGE.SOURCE.txt').Open())
+        try { $provenance=$reader.ReadToEnd() } finally { $reader.Dispose() }
+        if (!$provenance.Contains('v0.2.7') -or !$provenance.Contains('7502e4a986f1e5d63fc690f2943a59fba576c473')) { throw 'bridge source revision' }
+        $upstream=Join-Path (Split-Path -Parent $repo) 'copilot-bridge'
+        $revision='7502e4a986f1e5d63fc690f2943a59fba576c473'
+        $sources=@(git -C $upstream ls-tree --name-only "${revision}:src")
+        if ($LASTEXITCODE -or $sources.Count -ne 17) { throw 'cannot read pinned bridge tree' }
+        $mismatches=foreach ($name in $sources) {
+            $path="copilot-bridge/$name"
+            $git=[Diagnostics.ProcessStartInfo]::new('git.exe',"cat-file blob ${revision}:src/$name")
+            $git.WorkingDirectory=$upstream
+            $git.UseShellExecute=$false
+            $git.CreateNoWindow=$true
+            $git.RedirectStandardOutput=$true
+            $process=[Diagnostics.Process]::Start($git)
+            try {
+                $expected=(Get-FileHash -Algorithm SHA256 -InputStream $process.StandardOutput.BaseStream).Hash
+                $process.WaitForExit()
+                if ($process.ExitCode) { throw "cannot read pinned blob $name" }
+            } finally { $process.Dispose() }
+            $local=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repo "app/_app/$path")).Hash
+            $stream=$zip.GetEntry($appPrefix+$path).Open()
+            try { $packed=(Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash } finally { $stream.Dispose() }
+            if ($local -ne $expected -or $packed -ne $expected -or !$provenance.Contains("$expected  $name")) { $name }
+        }
+        if ($mismatches) { throw "pinned bridge blob mismatch ($(@($mismatches).Count)/17): $($mismatches -join ', ')" }
+        Write-Host 'PASS pinned bridge blobs, local files, ZIP and provenance 17/17'
+        foreach ($file in $bridgeFiles) {
+            if (!$provenance.Contains($file.sha256.ToUpperInvariant()+'  '+[IO.Path]::GetFileName($file.path))) { throw "bridge source mismatch: $($file.path)" }
+        }
         $sha = [System.Security.Cryptography.SHA256]::Create()
         try {
             foreach ($file in @($manifest.files)) {

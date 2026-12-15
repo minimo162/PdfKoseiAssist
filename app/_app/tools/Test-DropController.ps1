@@ -47,11 +47,11 @@ $script:processDisposed=0;$script:stoppedPids=New-Object 'System.Collections.Gen
 function Get-KoseiSettings { return [pscustomobject]@{server_ports=@(60001);cdp_port=60002;drop_open_report=$false} }
 function Get-KoseiAppVersion { return '95.5' }
 function Write-KoseiLog { param($Message,$Level) }
-function Show-KoseiCopilotEdgeWindow { param($Settings) $script:showCopilotCount++;$script:calls.Add('Show-KoseiCopilotEdgeWindow');return $true }
 function Stop-Process { param([int]$Id,[string]$ErrorAction) $script:stoppedPids.Add($Id);$script:calls.Add('Stop-Process:'+$Id) }
 function Invoke-RestMethod {
     param($Uri,$Method,$TimeoutSec,$Body,$Headers,$ContentType,[switch]$UseBasicParsing)
     $script:calls.Add([string]$Uri)
+    if($Uri -like '*/api/show-copilot' -and $Method -eq 'POST'){$script:showCopilotCount++;return @{ok=$true}}
     if($Uri -like '*/__health'){if($script:noServer -and !$script:serverLaunched){throw 'offline'};return @{ok=$true;version=$script:serverVersion}}
     if($Uri -like '*/__shutdown'){
         if($script:shutdownError){throw $script:shutdownError}
@@ -77,7 +77,7 @@ function Invoke-RestMethod {
 function Get-KoseiCdpTargets { param($Port) return @{id='target';webSocketDebuggerUrl='ws://page'} }
 $script:edgeRunning=$true;$script:edgeStarts=0
 function Test-KoseiDevTools { param($Port) return $script:edgeRunning }
-function Start-KoseiCopilotEdge { param($Settings,[switch]$FreshLaunchTarget) $script:edgeStarts++;$script:edgeRunning=$true }
+function Start-KoseiCopilotEdge { param($Settings) $script:edgeStarts++;$script:edgeRunning=$true }
 function Invoke-KoseiCdpMethod {
     param($WebSocketUrl,$Method,$Params,$TimeoutSeconds)
     $script:calls.Add($Method)

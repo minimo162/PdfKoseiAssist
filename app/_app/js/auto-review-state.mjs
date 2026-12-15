@@ -233,6 +233,7 @@ export function autoReviewWarningSummary(st, {
   targetPagesByPacket = new Map(),
   importedFindings = null,
   importedPages = null,
+  incompleteAction = "未完了の依頼を再試行してください。",
 } = {}) {
   const packets = Array.isArray(st?.per_packet) ? st.per_packet : [];
   const uncertainPackets = packets.filter(packet => ["warning", "error"].includes(String(packet?.status || "")));
@@ -288,7 +289,7 @@ export function autoReviewWarningSummary(st, {
     ? packetImpacts.map(packet => `${packet.packetId || "対象packet"}${packet.pageText ? `（P.${packet.pageText}）` : "（ページ不明）"}`).join("、")
     : "確認できなかったページを特定できません";
   const nextAction = uncertainPackets.length
-    ? "未完了の依頼を再試行してください。"
+    ? incompleteAction
     : "結果を確認してください。";
   // 「指摘0件でも確認が十分とは限らない」という注記（caution）は実測 2026-08-18 で廃止。
   // フィールド自体は index.html 側テンプレートがまだ参照しているため空文字で残す

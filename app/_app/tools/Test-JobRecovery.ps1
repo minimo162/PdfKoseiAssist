@@ -892,13 +892,5 @@ try {
     if (Test-Path $jobsRoot) { Remove-Item -LiteralPath $jobsRoot -Recurse -Force }
 }
 
-$copilotSource = [IO.File]::ReadAllText((Join-Path $root 'src\CopilotClient.ps1'), [Text.Encoding]::UTF8)
-if ($copilotSource -notmatch 'Start-KoseiCopilotEdge -Settings \$Settings' -or
-    $copilotSource -notmatch 'Get-KoseiCopilotPageById -Settings \$Settings -TargetId \$TargetId' -or
-    $copilotSource -notmatch "cdpReconnectAttempts -ge 2" -or
-    $copilotSource -notmatch "Kind 'cdp_reconnect_required'" -or
-    $copilotSource -notmatch "phase='cdp-error'") {
-    throw 'bounded same-target CDP reconnect/heartbeat contract is missing'
-}
 
 'Test-JobRecovery: PASS'
