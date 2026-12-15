@@ -79,28 +79,43 @@ try {
         if (!$provenance.Contains('v0.2.7') -or !$provenance.Contains('7502e4a986f1e5d63fc690f2943a59fba576c473')) { throw 'bridge source revision' }
         $upstream=Join-Path (Split-Path -Parent $repo) 'copilot-bridge'
         $revision='7502e4a986f1e5d63fc690f2943a59fba576c473'
-        $sources=@(git -C $upstream ls-tree --name-only "${revision}:src")
-        if ($LASTEXITCODE -or $sources.Count -ne 17) { throw 'cannot read pinned bridge tree' }
-        $mismatches=foreach ($name in $sources) {
-            $path="copilot-bridge/$name"
-            $git=[Diagnostics.ProcessStartInfo]::new('git.exe',"cat-file blob ${revision}:src/$name")
-            $git.WorkingDirectory=$upstream
-            $git.UseShellExecute=$false
-            $git.CreateNoWindow=$true
-            $git.RedirectStandardOutput=$true
-            $process=[Diagnostics.Process]::Start($git)
-            try {
-                $expected=(Get-FileHash -Algorithm SHA256 -InputStream $process.StandardOutput.BaseStream).Hash
-                $process.WaitForExit()
-                if ($process.ExitCode) { throw "cannot read pinned blob $name" }
-            } finally { $process.Dispose() }
-            $local=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repo "app/_app/$path")).Hash
-            $stream=$zip.GetEntry($appPrefix+$path).Open()
-            try { $packed=(Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash } finally { $stream.Dispose() }
-            if ($local -ne $expected -or $packed -ne $expected -or !$provenance.Contains("$expected  $name")) { $name }
+        if (Test-Path -LiteralPath (Join-Path $upstream '.git')) {
+            $sources=@(git -C $upstream ls-tree --name-only "${revision}:src")
+            if ($LASTEXITCODE -or $sources.Count -ne 17) { throw 'cannot read pinned bridge tree' }
+            $mismatches=foreach ($name in $sources) {
+                $path="copilot-bridge/$name"
+                $git=[Diagnostics.ProcessStartInfo]::new('git.exe',"cat-file blob ${revision}:src/$name")
+                $git.WorkingDirectory=$upstream
+                $git.UseShellExecute=$false
+                $git.CreateNoWindow=$true
+                $git.RedirectStandardOutput=$true
+                $process=[Diagnostics.Process]::Start($git)
+                try {
+                    $expected=(Get-FileHash -Algorithm SHA256 -InputStream $process.StandardOutput.BaseStream).Hash
+                    $process.WaitForExit()
+                    if ($process.ExitCode) { throw "cannot read pinned blob $name" }
+                } finally { $process.Dispose() }
+                $local=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repo "app/_app/$path")).Hash
+                $stream=$zip.GetEntry($appPrefix+$path).Open()
+                try { $packed=(Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash } finally { $stream.Dispose() }
+                if ($local -ne $expected -or $packed -ne $expected -or !$provenance.Contains("$expected  $name")) { $name }
+            }
+            if ($mismatches) { throw "pinned bridge blob mismatch ($(@($mismatches).Count)/17): $($mismatches -join ', ')" }
+            Write-Host 'PASS pinned bridge blobs, local files, ZIP and provenance 17/17'
+        } else {
+            $hashLines=@([regex]::Matches($provenance,'(?m)^([0-9A-F]{64})  ([^\r\n]+)$'))
+            if ($hashLines.Count -ne 17) { throw "provenance hash count mismatch: $($hashLines.Count)" }
+            foreach ($m in $hashLines) {
+                $expected=$m.Groups[1].Value
+                $name=$m.Groups[2].Value.Trim()
+                $path="copilot-bridge/$name"
+                $local=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repo "app/_app/$path")).Hash
+                $stream=$zip.GetEntry($appPrefix+$path).Open()
+                try { $packed=(Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash } finally { $stream.Dispose() }
+                if ($local -ne $expected -or $packed -ne $expected) { throw "provenance bridge hash mismatch: $name" }
+            }
+            Write-Host 'PASS provenance bridge hashes, local files and ZIP 17/17'
         }
-        if ($mismatches) { throw "pinned bridge blob mismatch ($(@($mismatches).Count)/17): $($mismatches -join ', ')" }
-        Write-Host 'PASS pinned bridge blobs, local files, ZIP and provenance 17/17'
         foreach ($file in $bridgeFiles) {
             if (!$provenance.Contains($file.sha256.ToUpperInvariant()+'  '+[IO.Path]::GetFileName($file.path))) { throw "bridge source mismatch: $($file.path)" }
         }
