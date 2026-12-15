@@ -103,11 +103,12 @@ try {
             if ($mismatches) { throw "pinned bridge blob mismatch ($(@($mismatches).Count)/17): $($mismatches -join ', ')" }
             Write-Host 'PASS pinned bridge blobs, local files, ZIP and provenance 17/17'
         } else {
-            $hashLines=@([regex]::Matches($provenance,'(?m)^([0-9A-F]{64})  ([^\r\n]+)$'))
+            $hashLines=@($provenance -split "`r?`n" | Where-Object { $_ -match '^([0-9A-F]{64})  (.+)$' })
             if ($hashLines.Count -ne 17) { throw "provenance hash count mismatch: $($hashLines.Count)" }
-            foreach ($m in $hashLines) {
-                $expected=$m.Groups[1].Value
-                $name=$m.Groups[2].Value.Trim()
+            foreach ($line in $hashLines) {
+                $parts=$line -split '  ',2
+                $expected=$parts[0]
+                $name=$parts[1].Trim()
                 $path="copilot-bridge/$name"
                 $local=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repo "app/_app/$path")).Hash
                 $stream=$zip.GetEntry($appPrefix+$path).Open()
