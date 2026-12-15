@@ -118,23 +118,23 @@ if ($NoWarmup) {
     Write-KoseiWarmupStatus -State 'unknown' -Detail '-NoWarmup で起動したためウォームアップしていません'
 }
 if (-not $NoWarmup) {
-    try { Remove-Item -LiteralPath (Join-Path (Get-KoseiSubDir 'runtime') 'copilot-user-visible.flag') -Force -ErrorAction SilentlyContinue } catch {}
     Write-KoseiWarmupStatus -State 'preparing' -Detail 'Edge起動中'
     $warmupWorker = {
-        param([string]$Root)
+        param([string]$Root,$BridgeState)
         $ErrorActionPreference = 'Stop'
         try {
             . (Join-Path (Join-Path $Root 'src') 'Paths.ps1')
             Set-KoseiRoot -Root $Root
             . (Join-Path (Join-Path $Root 'src') 'Settings.ps1')
             . (Join-Path (Join-Path $Root 'src') 'CopilotClient.ps1')
+            $script:KoseiBridgeState=$BridgeState
             $null = Invoke-KoseiCopilotWarmup
         } catch {
             try { Write-KoseiWarmupStatus -State 'error' -Detail $_.Exception.Message } catch {}
         }
     }
     $wps = [powershell]::Create()
-    $null = $wps.AddScript($warmupWorker).AddArgument($Root)
+    $null = $wps.AddScript($warmupWorker).AddArgument($Root).AddArgument($script:KoseiBridgeState)
     $wasync = $wps.BeginInvoke()
     $warmupHandle = [pscustomobject]@{ Kind = 'warmup'; PowerShell = $wps; Async = $wasync; Disposed = $false }
 }
@@ -180,5 +180,6 @@ try {
             $bgHandle.Disposed = $true
         }
     }
+    Close-KoseiBridgeConnection
     Write-KoseiLog (Get-KoseiLifecycleLogHeading -Phase '終了') 'INFO'
 }

@@ -2,6 +2,8 @@
 // races.  This intentionally avoids a browser so the error -> retry -> done
 // path stays covered on Linux as well.
 import { autoImportUiState, autoReviewAnnouncementState, autoReviewWarningSummary, reviewCompletionEligibility, mergeAutoReviewJobState } from "../js/auto-review-state.mjs";
+import { runInNewContext } from "node:vm";
+import { buildReviewOverview, normalizePacketVerificationState, packetVerificationLabel } from "../js/audit-contract.mjs";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -15,11 +17,70 @@ const t = (name, condition) => {
   else { failures++; console.error(`  FAIL ${name}`); }
 };
 
-t("未確認packetだけの一括再実行導線と送信経路を持つ",
-  /function incompleteAutoPayloads\(/.test(indexHtml)
-  && /class="autoIncompleteRetryLink"/.test(indexHtml)
-  && /function retryIncompleteAutoPackets\(/.test(indexHtml)
-  && /packetsForFullRunRetry\(payloads\)/.test(indexHtml));
+{
+  const node = () => ({ dataset: {}, querySelector: () => null, querySelectorAll: () => [], setAttribute() {} });
+  const els = {
+    reviewOverview: node(), reviewOverviewSubtitle: node(), reviewOverviewActions: node(),
+    reviewPacketList: node(), reviewPacketDetail: node(), reviewPacketDetailActions: node(), autoReviewCard: node(),
+  };
+  const submitted = [];
+  const payload = { packet_id: "P1", target_pages: [1, 2] };
+  const ctx = {
+    els, document: { getElementById: () => null }, buildReviewOverview, normalizePacketVerificationState,
+    packetVerificationLabel, autoReviewWarningSummary, reviewCompletionEligibility,
+    lastAutoPayloadByPacket: new Map([["P1", payload]]), lastAutoJobState: null,
+    selectedReviewPacketId: "", heldReviewPackets: new Set(), lastPacketLocalReviews: new Map(),
+    formatDuration: String, async resumeAutoReviewAfterVisibility() {},
+    findings: [], findingDecisions: {}, loadFindingDecisions() {}, totalPages: 2,
+    semanticAutoReviewState: st => st.mode, escapeHtmlAuto: String, autoPacketLabel: String,
+    pagesToRangeText: pages => pages.join(","), autoPacketStatusLabel: p => p.status,
+    fullRunActive: false, fullRunStage: "", fullRunPhase: "standalone", fullRunConsistencyRound: {},
+    AUTO_REVIEW_PHASES: { standalone: "standalone" }, lastAutoReviewKind: "review",
+    autoReviewRunning: false, autoRunStartedAt: 0, autoRunFirstStartedAt: 0, autoImportingPacketId: "",
+    autoImportedPackets: new Set(), autoImportErrors: new Map(), pendingAutoImportPacketId: () => "",
+    autoImportErrorPacketId: () => "", shouldWarnMissingLens: () => false, announceAutoReviewState() {},
+    setAutoCard(html) { els.autoReviewCard.innerHTML = html; },
+    renderReviewCompletionBanner(st) { ctx.renderReviewOverview(st); },
+    autoImportStopGate: { resume() {} }, resetReviewCompletionBanner() {}, showToast() {},
+    beginReviewOperation: sourceContext => ({sourceContext}), captureRecoverySourceContext: () => ({}),
+    clearAutoImportedPassesForPacket() {}, updateAutoButtons() {}, recoveryStateForRetry: st => st,
+    packetsForFullRunRetry: packets => packets, assertCurrentReviewOperation() {},
+    isCurrentReviewOperation: () => true, fullRunWaitingVisibility: false,
+    isNeedsUserVisibilityState: () => false, unlockReferenceControls() {},
+    async submitAndPollAutoJob(packets) { submitted.push(packets.map(p => p.packet_id)); return { id: "retry", mode: "done", per_packet: [] }; },
+  };
+  const names = new Set(["renderReviewOverview", "renderReviewPacketDetail", "reviewOverviewCoverage",
+    "reviewOverviewPacketPages", "reviewPacketStage", "renderAutoCard", "packetAttemptMarkup",
+    "autoReviewWarningUiSummary", "autoReviewTerminalBehavior", "incompleteAutoPayloads",
+    "retryInputNotice", "pendingAutoVisibilityPackets", "retryIncompleteAutoPackets", "retryAutoPacket", "retryNeedsUserVisibility"]);
+  for (const match of indexHtml.matchAll(/^    (?:async )?function (\w+)\(.*$/gm)) {
+    if (!names.has(match[1]) && match[1] !== "canRetryRetainedInput") continue;
+    const end = match[0].trimEnd().endsWith("}") ? match.index + match[0].length
+      : indexHtml.indexOf("\n    }", match.index) + 6;
+    runInNewContext(indexHtml.slice(match.index, end), ctx);
+  }
+  for (const [mode, status] of [["done","warning"], ["error","error"], ["needs_user_visibility","needs_user_visibility"]]) {
+    for (const retained of [true, false, "true"]) {
+      const allowed = retained === true;
+      const label = mode + " retained=" + JSON.stringify(retained);
+      ctx.renderAutoCard({ id: "job", mode, input_retained_for_resume: retained, packets_total: 1, packets_done: 1,
+        per_packet: [{ ...payload, status, pages_checked: [1] }] });
+      const html = [els.reviewOverviewActions, els.reviewPacketList, els.reviewPacketDetailActions, els.autoReviewCard]
+        .map(el => el.innerHTML).join(" ");
+      const controls = html.match(/<(?:button|a)\b[^>]*>/g).filter(tag => !/\bdisabled\b|aria-disabled="true"|\bhidden\b/.test(tag));
+      const keys = mode === "needs_user_visibility" ? ["autoVisibilityRetryLink"]
+        : ['data-review-action="retry"', "data-review-packet-retry=", "data-review-packet-detail-retry=", "autoRetryLink"];
+      if (mode === "done") keys.push("autoIncompleteRetryLink");
+      for (const key of keys) t(label + " " + key, controls.some(tag => tag.includes(key)) === allowed);
+      if (retained === false) t(label + " 再開不可の案内", /入力[^<>。]{0,40}(?:保持されていな|削除|保持していな|残っていな)|再試行でき|校正を開始|再度選択/.test(html + els.reviewOverviewSubtitle.textContent));
+      submitted.length = 0;
+      if (mode === "done") await ctx.retryIncompleteAutoPackets();
+      else if (mode === "error") await ctx.retryAutoPacket("P1");
+      else await ctx.retryNeedsUserVisibility("P1");
+      t(label + " 再送対象", JSON.stringify(submitted) === (allowed ? '[["P1"]]' : '[]'));
+    }
+  }
+}
 
 const terminal = { announceCompletion: true, announceContinuation: false };
 const packetState = {

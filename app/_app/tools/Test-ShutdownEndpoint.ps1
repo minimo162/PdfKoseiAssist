@@ -143,6 +143,28 @@ try {
     $script:KoseiJobs.Remove($activeId)
     $script:KoseiActiveJobId = $null
 
+    foreach ($mode in 'done','error') {
+        $job = New-TestJobState -Id $testId -Mode $mode -Retained $true
+        $job.input_retained_for_resume = $false
+        $job.per_packet = @(@{ packet_id='P1'; status=$(if ($mode -eq 'done') { 'warning' } else { 'error' }); target_pages=@(1,2); pages_checked=@(1) })
+        $job.upload_dir = Join-Path (Get-KoseiSubDir 'uploads') ('job-' + $testId)
+        $null = New-Item -ItemType Directory -Path $job.upload_dir
+        [IO.File]::WriteAllText((Join-Path $job.upload_dir 'TEXT.txt'), 'synthetic input', [Text.Encoding]::UTF8)
+        $script:KoseiJobs[$testId] = $job
+        Remove-KoseiJobInputArtifacts -State $job
+        Assert-TestCondition (!(Test-Path -LiteralPath $job.upload_dir)) "$mode input still present"
+        $probe = Invoke-TestRoute -Method GET -Origin $sameOrigin -Path '/api/review/recoverable'
+        $status = $probe.Body | ConvertFrom-Json
+        Assert-TestCondition ($probe.StatusCode -eq 200 -and $status.recoverable -and $status.id -eq $testId -and $status.mode -eq $mode -and
+            $status.result_retained -and !$status.recovery_acknowledged -and $false -eq $status.input_retained_for_resume) "$mode retention status"
+        $body = @{ job_id=$status.id; chain_id=$status.recovery_chain_id } | ConvertTo-Json -Compress
+        $ack = Invoke-TestRoute -Method POST -Origin $sameOrigin -Path ("/api/review/jobs/$testId/ack") -Body $body
+        Assert-TestCondition ($ack.StatusCode -eq 200 -and ($ack.Body | ConvertFrom-Json).acknowledged -and !$job.result_retained) "$mode ack"
+        $stop = Invoke-TestRoute -Method POST -Origin $sameOrigin -Path '/__shutdown' -Body '{}'
+        Assert-TestCondition ($stop.StatusCode -eq 200 -and $script:TestServerState.ShouldStop) "$mode shutdown after ack"
+        $script:TestServerState.ShouldStop = $false
+    }
+
     # A retained result also fences an ordinary shutdown.
     $retained = New-TestJobState -Id $parentId -Mode 'done' -Retained $true
     $script:KoseiJobs[$parentId] = $retained

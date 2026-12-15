@@ -175,10 +175,8 @@ try {
 
     # Stub Copilot UI/Job execution so H2/H3 tests run without touching Edge.
     $script:OpenCopilotCalled = 0
-    $script:ShowCopilotCalled = 0
     $script:StartedJobCount = 0
     function Start-KoseiOpenCopilotAsync { param($Settings) $script:OpenCopilotCalled++ }
-    function Show-KoseiCopilotEdgeWindow { param($Settings) $script:ShowCopilotCalled++; return $true }
 
     # =========================================================================
     # 1. H2: State-changing POST Origin / Host / Sec-Fetch-Site / Loopback guard
@@ -255,6 +253,11 @@ try {
         return 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     }
     Write-KoseiWarmupStatus -State 'preparing' -Detail 'Edge起動中'
+    $stopWatch=[Diagnostics.Stopwatch]::StartNew()
+    $r=Invoke-MockRoute -Method 'POST' -Path '/__shutdown' -Body '{}' -Headers @{Host='127.0.0.1:8098';Origin='http://127.0.0.1:8098'}
+    Assert-Eq 200 $r.StatusCode 'shutdown during preparing'
+    Assert-True ($script:TestServerState.ShouldStop -and $stopWatch.ElapsedMilliseconds -lt 5000) 'warmup must not block shutdown'
+    $script:TestServerState.ShouldStop=$false
     $jobPayload = @{
         attach_mode = 'text'
         packets = @(@{ packet_id = 'P001'; prompt = 'check this'; text = 'body text'; target_pages = @(1) })
@@ -387,6 +390,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $appRoot 'Start-KoseiAssist.ps1') -Destination $fakeAppRoot
     Copy-Item -LiteralPath (Join-Path $appRoot 'VERSION') -Destination $fakeAppRoot
     Copy-Item -Path (Join-Path $appRoot 'src\*.ps1') -Destination $fakeSrcDir
+    Copy-Item -LiteralPath (Join-Path $appRoot 'copilot-bridge') -Destination $fakeAppRoot -Recurse
     Copy-Item -LiteralPath (Join-Path $appRoot 'config\runtime-html-policy.json') -Destination $fakeConfigDir
 
     $portOther404 = Get-FreeTcpPort

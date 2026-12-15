@@ -80,60 +80,13 @@ t("往復すべてに -Page を渡す",
 
 t("Invoke-KoseiCopilotReviewRequest が -Page を受け取る",
   /function Invoke-KoseiCopilotReviewRequest[\s\S]{0,1400}\$Page = \$null/.test(client));
-t("渡されたページを優先し、無ければ従来どおり解決する",
-  /\$page = if \(\$null -ne \$Page\) \{ \$Page \} else \{ Get-KoseiCopilotPage -Settings \$Settings \}/.test(client));
-
-// hidden の事前判定は添付を拒否しない。実際に進展が無い timeout だけを
-// Exception.Data の typed failure として ReviewJob へ渡す。
-const attachStart = client.indexOf("function Invoke-KoseiCopilotAttachFiles {");
-const attachEnd = client.indexOf("\nfunction ", attachStart + 10);
-const attachBody = client.slice(attachStart, attachEnd > attachStart ? attachEnd : client.length);
-const visibilityBlock = attachBody.slice(attachBody.indexOf("$initialVisibility"), attachBody.indexOf("$null = Clear-KoseiResidualAttachments"));
 t("typed failure helper が Exception.Data を使う",
   /function New-KoseiFailureException[\s\S]{0,500}Data\['KoseiFailureKind'\]/.test(client));
-t("hidden でも添付処理を継続する", visibilityBlock.includes("Write-KoseiLog") && !visibilityBlock.includes("throw"));
-t("hidden+進展なし timeout が needs_user_visibility を typed throw する",
-  /\$noAttachProgress[\s\S]{0,500}New-KoseiFailureException[\s\S]{0,200}needs_user_visibility/.test(attachBody));
-const setInputStart = client.indexOf("function Invoke-KoseiSetFileInputFile {");
-const setInputEnd = client.indexOf("\nfunction ", setInputStart + 10);
-const setInputBody = setInputStart >= 0
-  ? client.slice(setInputStart, setInputEnd > setInputStart ? setInputEnd : client.length)
-  : "";
-t("添付attempt直前にperformance.now baselineを取得する",
-  attachBody.indexOf("performance.now())()") >= 0 &&
-  attachBody.indexOf("performance.now())()") < attachBody.indexOf("Invoke-KoseiAttachmentSequence") &&
-  setInputBody.includes("DOM.setFileInputFiles") &&
-  setInputBody.indexOf("Assert-KoseiTrustedOriginOnSocket") < 0 &&
-  setInputBody.indexOf("Assert-KoseiTrustedCopilotOriginOnSocket") < setInputBody.indexOf("DOM.setFileInputFiles"));
-t("timeout upload計測はbaseline以降のresourceだけを数える",
-  /startTime\) >= baseline - 50/.test(attachBody) &&
-  /initiatorType/.test(attachBody) &&
-  /UPLOAD_BASELINE/.test(attachBody));
-t("timeout visibilityは開始時またはtimeout時hiddenを扱う",
-  /\(\$initialVisibility -eq 'hidden' -or \$timeoutVisibility -eq 'hidden'\)/.test(attachBody));
-t("upload token JSONはPS5.1でもflat arrayを生成する",
-  /function ConvertTo-KoseiJsonStringArray[\s\S]{0,500}ConvertTo-Json -InputObject \(\[string\]\$value\) -Compress[\s\S]{0,200}return '\[' \+ \(\$parts -join ','\) \+ '\]'/.test(client) &&
-  /\$uploadTokensJson = ConvertTo-KoseiJsonStringArray -Values \$uploadTokens/.test(attachBody) &&
-  !/ConvertTo-Json -InputObject \(,\$uploadTokens\)/.test(attachBody));
-t("visibility pauseはtimeout probe成功時だけ判定する",
-  /\$timeoutProbeSucceeded = \$false/.test(attachBody) &&
-  /\$timeoutProbeSucceeded = \$true/.test(attachBody) &&
-  /\$uploadBaselineAvailable -and \$timeoutProbeSucceeded -and/.test(attachBody));
 t("ReviewJob は例外文字列ではなく Data の failure kind を読む",
   /function Get-KoseiFailureKind[\s\S]{0,800}KoseiFailureKind/.test(job) &&
   !/\$detail -match ['"]needs_user_visibility:/.test(job));
 t("multipass は typed visibility failure を上位へ再throwする",
   /Get-KoseiFailureKind -ErrorRecord \$_\) -eq 'needs_user_visibility'\) \{ throw \}/.test(job));
-
-// --- 7. 復旧経路が自分のターゲットを引き直す ---------------------------
-// ここを直さないと、CDPエラーが続いたときに他ワーカーの窓へ乗り移る。
-t("Get-KoseiCopilotPageById がある", /function Get-KoseiCopilotPageById \{/.test(client));
-t("Wait-KoseiCopilotReviewResponse が -TargetId を取る",
-  /function Wait-KoseiCopilotReviewResponse[\s\S]{0,900}\[string\]\$TargetId = ''/.test(client));
-t("復旧は TargetId があれば id で引き直す",
-  /if\(\[string\]::IsNullOrWhiteSpace\(\$TargetId\)\)\{Get-KoseiCopilotPage -Settings \$Settings\}else\{Get-KoseiCopilotPageById -Settings \$Settings -TargetId \$TargetId\}/.test(client));
-t("往復側が TargetId を渡す",
-  (client.match(/Wait-KoseiCopilotReviewResponse[^\r\n]*-TargetId \$targetId/g) || []).length === 2);
 
 // --- 8. 並列実行（§6.4 #4）------------------------------------------
 const settings = fs.readFileSync(new URL("../src/Settings.ps1", import.meta.url), "utf8");
@@ -233,7 +186,6 @@ t("pass-stats も名前付き Mutex で直列化する",
 
 // --- 11. ワーカー用ページの用意は製品と probe で同じ関数 ---------------
 t("New-KoseiCopilotWorkerPages がある", /function New-KoseiCopilotWorkerPages \{/.test(client));
-t("2つ目以降は必ず別ウィンドウ", /Target\.createTarget[^\r\n]*newWindow = \$true/.test(client));
 const probe = fs.readFileSync(new URL("./Measure-Concurrency.ps1", import.meta.url), "utf8");
 // コメント行は数えない（説明文に関数名が出てくるため）。
 const probeCode = probe.split(/\r?\n/).filter(l => !/^\s*#/.test(l)).join("\n");

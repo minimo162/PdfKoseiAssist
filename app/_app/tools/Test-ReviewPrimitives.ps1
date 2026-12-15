@@ -44,15 +44,11 @@ function Assert-Throws {
     Assert-True $Name $threw
 }
 
-Write-Host '[Get-KoseiAssistantTailHash] node spec と一致'
-Assert-Eq 'sha256("hello world")' 'b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9' (Get-KoseiAssistantTailHash -Text 'hello world')
-# 制御文字（NUL）除去後 "ab<TAB>c<LF>d" の sha256
-$ctrl = 'ab' + [char]9 + 'c' + [char]0 + [char]10 + 'd'
-Assert-Eq 'ctrl除去後の sha256' '3361514ded8e40cf6b870be6ce7ff900eb5580b2d0715661e9020aec749f8afe' (Get-KoseiAssistantTailHash -Text $ctrl)
-Assert-Eq '空文字は空hash' '' (Get-KoseiAssistantTailHash -Text '')
-Assert-True '決定的（同一入力→同一hash）' ((Get-KoseiAssistantTailHash -Text 'abc') -eq (Get-KoseiAssistantTailHash -Text 'abc'))
-Assert-True '差分入力で変化' ((Get-KoseiAssistantTailHash -Text 'abc') -ne (Get-KoseiAssistantTailHash -Text 'abd'))
-
+Write-Host '[Get-KoseiLatestResponseText] bridge の応答と現在のジョブの対応'
+$script:KoseiLatestJob=@{jobId='current';status='succeeded';replyText='回答';partialText='途中'}
+Assert-Eq '成功したジョブの応答' '回答' (Get-KoseiLatestResponseText -WsUrl current).text
+Assert-Throws '別ジョブの応答を混ぜない' { Get-KoseiLatestResponseText -WsUrl previous }
+$script:KoseiLatestJob=$null
 Write-Host '[Get-KoseiFileSha256] .NET SHA-256 と Get-FileHash非依存'
 $hashFixturePath = Join-Path ([System.IO.Path]::GetTempPath()) ('kosei-sha256-' + [guid]::NewGuid().ToString('N') + '.bin')
 try {
@@ -148,18 +144,13 @@ $good = [pscustomobject]@{ review_engine='multipass'; review_prompt_version='v94
 Assert-Eq '既知 review_engine → multipass' 'multipass' (Get-KoseiValidatedReviewFlags -Settings $good).review_engine
 Assert-Eq 'bool文字列 "true" → $true' 'True' (Get-KoseiValidatedReviewFlags -Settings $good).review_gap_pass
 
-Write-Host '[Test-KoseiTrustedCopilotOrigin] 添付先Originの完全一致'
-Assert-True '同一Originは許可' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://m365.cloud.microsoft/chat/' -ActualOrigin 'https://m365.cloud.microsoft')
-Assert-True '同一Originの明示443は許可' (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://m365.cloud.microsoft:443/chat/' -ActualOrigin 'https://m365.cloud.microsoft')
-Assert-True '部分一致hostは拒否' (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://m365.cloud.microsoft/chat/' -ActualOrigin 'https://m365.cloud.microsoft.evil.example'))
-Assert-True 'サブドメインは拒否' (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://m365.cloud.microsoft/chat/' -ActualOrigin 'https://chat.m365.cloud.microsoft'))
-Assert-True 'HTTPは拒否' (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://m365.cloud.microsoft/chat/' -ActualOrigin 'http://m365.cloud.microsoft'))
-Assert-True '別portは拒否' (-not (Test-KoseiTrustedCopilotOrigin -ConfiguredUrl 'https://m365.cloud.microsoft/chat/' -ActualOrigin 'https://m365.cloud.microsoft:444'))
-$copilotSource = [System.IO.File]::ReadAllText((Join-Path $srcDir 'CopilotClient.ps1'), [System.Text.Encoding]::UTF8)
-$finalOriginGuard = $copilotSource.LastIndexOf('Assert-KoseiTrustedCopilotOriginOnSocket -WebSocket $ws')
-$setFileCall = $copilotSource.IndexOf("-Method 'DOM.setFileInputFiles'", $finalOriginGuard)
-Assert-True '同一socketの最終Origin確認がsetFile直前にある' ($finalOriginGuard -ge 0 -and $setFileCall -gt $finalOriginGuard)
-
+Write-Host '[Test-KoseiTrustedCopilotUrl] 添付先Originの完全一致'
+Assert-True '同一Originは許可' (Test-KoseiTrustedCopilotUrl -Settings @{copilot_url='https://m365.cloud.microsoft/chat/'} -Url 'https://m365.cloud.microsoft')
+Assert-True '同一Originの明示443は許可' (Test-KoseiTrustedCopilotUrl -Settings @{copilot_url='https://m365.cloud.microsoft:443/chat/'} -Url 'https://m365.cloud.microsoft')
+Assert-True '部分一致hostは拒否' (-not (Test-KoseiTrustedCopilotUrl -Settings @{copilot_url='https://m365.cloud.microsoft/chat/'} -Url 'https://m365.cloud.microsoft.evil.example'))
+Assert-True 'サブドメインは拒否' (-not (Test-KoseiTrustedCopilotUrl -Settings @{copilot_url='https://m365.cloud.microsoft/chat/'} -Url 'https://chat.m365.cloud.microsoft'))
+Assert-True 'HTTPは拒否' (-not (Test-KoseiTrustedCopilotUrl -Settings @{copilot_url='https://m365.cloud.microsoft/chat/'} -Url 'http://m365.cloud.microsoft'))
+Assert-True '別portは拒否' (-not (Test-KoseiTrustedCopilotUrl -Settings @{copilot_url='https://m365.cloud.microsoft/chat/'} -Url 'https://m365.cloud.microsoft:444'))
 Write-Host '[Set-KoseiPacketFinalStatus] 追撃失敗をwarningへ反映'
 $packetStatus = [hashtable]::Synchronized(@{ status='running'; warning='' })
 Set-KoseiPacketFinalStatus -Packet $packetStatus -Pass1Status 'done' -PassFailures @('numbers (timeout)')

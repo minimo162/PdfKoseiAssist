@@ -218,11 +218,9 @@ t("Run-Benchmark が loadedAt を確かめている", /Assert-FreshPage/.test(dr
     /'Target\.createTarget' -Params @\{ url = \$appUrl; newWindow = \$true \}/.test(driver));
   t("別ウィンドウで開けない環境では同じウィンドウへ落とす", /別ウィンドウで開けなかったので/.test(driver));
 
-  // 静かに壊れて40分無駄になるのを防ぐため、走らせる前に必ず確かめる。
-  t("開始前に Copilotタブの表示状態を確認する", /document\.visibilityState/.test(driver));
-  t("非表示なら前面に出し直す", /'Page\.bringToFront'/.test(driver));
-  t("それでも非表示なら警告する（黙って走らせない）",
-    /Copilotのタブが非表示のままです/.test(driver));
+  t("アプリの描画前にタブの可視性を確認する", /document\.hidden/.test(driver));
+  t("非表示ならアプリを前面に出す", /'Page\.bringToFront'/.test(driver));
+  t("背面のままなら警告する", /アプリのタブが背面のままです/.test(driver));
 }
 
 // --- 6. 失敗パケットの取り直し ------------------------------------------

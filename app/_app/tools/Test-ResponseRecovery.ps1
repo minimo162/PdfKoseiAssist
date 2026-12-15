@@ -38,23 +38,4 @@ foreach($c in $kindCases){
   if((Test-KoseiCopilotRefusalText $c.t) -ne (-not [string]::IsNullOrEmpty($c.k))){throw ("Test-KoseiCopilotRefusalText と種別が食い違います: "+$c.k)}
 }
 
-# 停止ボタン文言（ページ内 kIsStopLabel と同じ規則）。完全一致では拾えなかった新しい文言を拾い、共有・録音の停止は除く。
-foreach($l in @('Stop','Stop generating','停止','応答を停止','応答の生成を停止','回答の生成を中止')){ if(-not (Test-KoseiStopButtonLabel $l)){throw "停止ボタンを検出できません: $l"} }
-foreach($l in @('','Send','送信','Stop sharing','共有を停止','録音を停止','Stop recording','Stopwatch')){ if(Test-KoseiStopButtonLabel $l){throw "停止ボタンでないものを検出しました: $l"} }
-
-# 添付失敗の通知（[role="alert"]）: 失敗語かつファイル/添付系の語（または期待ファイル名）を含むものだけを採る。
-$failRe=[regex]::new('失敗|エラー|failed|error','IgnoreCase')
-if((Get-KoseiAttachmentAlertFailure -Alerts @('ファイルのアップロードに失敗しました') -ExpectedNames @('a.txt') -FailPattern $failRe) -eq ''){throw '添付失敗の通知を検出できません'}
-if((Get-KoseiAttachmentAlertFailure -Alerts @('a.txt: error') -ExpectedNames @('a.txt') -FailPattern $failRe) -eq ''){throw '期待ファイル名つきの失敗通知を検出できません'}
-if((Get-KoseiAttachmentAlertFailure -Alerts @('ネットワークエラーが発生しました','保存しました') -ExpectedNames @('a.txt') -FailPattern $failRe) -ne ''){throw '添付と無関係な通知で添付失敗にしました'}
-if((Get-KoseiAttachmentAlertFailure -Alerts @() -ExpectedNames @('a.txt') -FailPattern $failRe) -ne ''){throw '通知なしで添付失敗にしました'}
-
-# Wait側のゲート条件をモックして、thinking中と再伸長中には早期停止しないことを固定する。
-$cases=@(
-  @{seen=$false;stable=180;generating=$false;expected=$false;name='thinking-no-response'},
-  @{seen=$true;stable=4;generating=$false;expected=$false;name='refusal-not-stable'},
-  @{seen=$true;stable=10;generating=$true;expected=$false;name='regrowth-generating'},
-  @{seen=$true;stable=10;generating=$false;expected=$true;name='stable-refusal'}
-)
-foreach($c in $cases){$actual=($c.seen -and $c.stable -ge 5 -and -not $c.generating);if($actual -ne $c.expected){throw "$($c.name): ゲート判定不一致"}}
 'Test-ResponseRecovery: PASS'

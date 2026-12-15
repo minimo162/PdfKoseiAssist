@@ -74,7 +74,7 @@ Windows 11では「その他のオプションを確認」（またはShift＋�
 │     ├─ src/
 │     │  ├─ Paths.ps1           ルート解決・ログ・実行時ポリシー/修正の読み込み
 │     │  ├─ Settings.ps1        既定値 + settings.json のマージ
-│     │  ├─ CopilotClient.ps1   Edge起動・CDP・添付・モデル選択・応答待機・JSON抽出
+│     │  ├─ CopilotClient.ps1   bridge への校正依頼・応答解析・DropReview のローカル CDP
 │     │  ├─ ReviewJob.ps1       校正ジョブ（runspace非同期・パケット直列処理）
 │     │  ├─ Server.ps1          ローカルHTTPサーバー + /api/review/*
 │     │  ├─ DropApi.ps1         「送る」用の /api/drop/* エンドポイント
@@ -154,18 +154,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\Package-Release.ps1
 Copy-Item app\_app\config\settings.template.json app\_app\config\settings.json
 ```
 
-### 個人用 Copilot（copilot.microsoft.com）を使う場合
+### 業務版 Microsoft 365 Copilot
 
-既定の接続先は職場の Microsoft 365 Copilot（`https://m365.cloud.microsoft/chat/`。`copilot.cloud.microsoft` へ
-リダイレクトされても同じ接続先として扱う）です。個人用 Microsoft アカウントの Copilot を使うときは、
-`config/settings.json` の `copilot_url` を `https://copilot.microsoft.com/` にし、専用の Edge で個人用アカウントに
-サインインします（`copilot.microsoft.com` は `copilot.com` へリダイレクトされますが、同じ接続先として扱います）。
-
-- 職場（`m365.cloud.microsoft` / `copilot.cloud.microsoft`）と個人（`copilot.microsoft.com` / `copilot.com`）は別々の
-  信頼グループです。設定した側のグループ内のリダイレクトだけを信頼し、もう一方へ遷移した画面には添付も送信もしません
-  （職場設定のまま個人用 Copilot に着地した場合も、その逆も止まります）。
-- 個人用 Copilot へデバイスからファイルを添付すると、Copilot の表示どおり OneDrive（個人用）へコピーが送られます。
-  会社の資料を個人用 Copilot で扱わないでください。
+接続先は https://copilot.cloud.microsoft/ です。https://m365.cloud.microsoft/ への遷移も許可します。
+同梱の copilot-bridge が専用の Edge プロファイルで会話と添付を処理します。
 
 ### 言語判定とバックグラウンド校正
 

@@ -7280,7 +7280,7 @@ ${files}
       if (!id) return;
       heldReviewPackets.add(id);
       renderReviewOverview(lastAutoJobState || manualReviewState);
-      showToast(`${autoPacketLabel(id)}を保留にしました。サーバー結果は削除せず、後から再試行できます。`);
+      showToast(`${autoPacketLabel(id)}を保留にしました。${canRetryRetainedInput(lastAutoJobState) ? "サーバー結果は削除せず、後から再試行できます。" : ""}`);
     }
     function resumeReviewPacket(packetId) {
       const id = String(packetId || "");
@@ -7303,6 +7303,12 @@ ${files}
       const current = reviewPacketStage(packet);
       const currentIndex = Math.max(0, REVIEW_PACKET_STEPS.findIndex(([key]) => key === current));
       return REVIEW_PACKET_STEPS.map(([key, label], index) => `<div class="review-packet-state-step ${index < currentIndex ? "done" : ""} ${key === current ? "active" : ""}"><strong>${key}</strong><span>${label}</span></div>`).join("");
+    }
+    function canRetryRetainedInput(st) {
+      return st?.input_retained_for_resume === true;
+    }
+    function retryInputNotice() {
+      return "入力データが保持されていないため再試行できません。もう一度「校正を開始」を押してください。";
     }
     function renderReviewPacketDetail(st, packets) {
       const detail = els.reviewPacketDetail;
@@ -7350,7 +7356,7 @@ ${files}
       const jobId = String(st?.id || autoReviewJobId || "");
       const actions = [];
       actions.push(`<button class="btn secondary" type="button" data-review-packet-detail-hold="${escapeHtmlAuto(packetId)}">${held ? "保留を解除" : "Ⅱ 保留にして続行"}</button>`);
-      if (retryable && lastAutoPayloadByPacket?.has?.(packetId)) actions.push(`<button class="btn" type="button" data-review-packet-detail-retry="${escapeHtmlAuto(packetId)}">同じ入力で再試行</button>`);
+      if (retryable && canRetryRetainedInput(st) && lastAutoPayloadByPacket?.has?.(packetId)) actions.push(`<button class="btn" type="button" data-review-packet-detail-retry="${escapeHtmlAuto(packetId)}">同じ入力で再試行</button>`);
       if (retryable && lastAutoPayloadByPacket?.has?.(packetId)) actions.push(`<button class="btn secondary" type="button" data-review-packet-detail-rejudge="${escapeHtmlAuto(packetId)}">再判定1回</button>`);
       if (jobId) actions.push(`<button class="btn secondary" type="button" data-review-packet-detail-audit="${escapeHtmlAuto(jobId)}">監査情報を書き出す</button>`);
       if (packet?.recovery_acknowledged || st?.recovery_acknowledged) actions.push(`<span class="review-packet-meta">ACK済み・監査証跡保持中</span>`);
@@ -7458,7 +7464,10 @@ ${files}
         || actionableFindings.find(finding => findingDecision(finding) === "undecided");
       const jobId = String(st?.id || autoReviewJobId || "");
       const actions = [];
-      if (retryPacket && !processing) actions.push('<button class="btn" type="button" data-review-action="retry">未完了を再試行</button>');
+      if (retryPacket && !processing && !canRetryRetainedInput(st) && els.reviewOverviewSubtitle) {
+        els.reviewOverviewSubtitle.textContent = retryInputNotice();
+      }
+      if (retryPacket && !processing && canRetryRetainedInput(st)) actions.push('<button class="btn" type="button" data-review-action="retry">未完了を再試行</button>');
       if (focusFinding) actions.push('<button class="btn secondary" type="button" data-review-action="focus">次の指摘を確認</button>');
       if (jobId) actions.push('<button class="btn secondary" type="button" data-review-action="audit-view">監査を確認</button>');
       if (jobId && st?.audit_retained && st?.recovery_acknowledged) actions.push('<button class="btn secondary danger-action" type="button" data-review-action="audit-purge">監査を削除</button>');
@@ -7471,7 +7480,7 @@ ${files}
         const checked = Array.isArray(packet?.pages_checked) ? packet.pages_checked.length : 0;
         const target = Array.isArray(packet?.target_pages) ? packet.target_pages.length : 0;
         const coverage = Math.round(reviewOverviewCoverage(packet) * 100) + "%";
-        const retry = !held && (["warning", "error"].includes(String(packet?.status || "").toLowerCase()) || ["incomplete", "invalid"].includes(verification));
+        const retry = canRetryRetainedInput(st) && !held && (["warning", "error"].includes(String(packet?.status || "").toLowerCase()) || ["incomplete", "invalid"].includes(verification));
         const selected = packetId === selectedReviewPacketId;
         return '<div class="review-packet-row ' + (selected ? "selected" : "") + '" data-review-packet-select="' + escapeHtmlAuto(packetId) + '" role="button" tabindex="0" aria-current="' + (selected ? "true" : "false") + '"><div><div class="review-packet-title">' + escapeHtmlAuto(autoPacketLabel(packetId))
           + '</div><div class="review-packet-meta">' + escapeHtmlAuto(reviewOverviewPacketPages(packet)) + "・" + checked + " / " + (target || "—") + "ページ・" + coverage
@@ -11611,7 +11620,7 @@ try {
       lastAutoAnnouncementKey = announcement.key;
       let message = "";
       if (st.mode === "needs_user_visibility") {
-        message = "Copilot画面を表示してから同じパケットを再試行してください。";
+        message = canRetryRetainedInput(st) ? "Copilot画面を表示してから同じパケットを再試行してください。" : retryInputNotice();
       } else if (announcement.kind === "importing") {
         message = `Copilot回答を検証・取り込み中です。${total}件中${done}件の依頼結果を処理しています。`;
       } else if (announcement.kind === "import_error") {
@@ -11823,6 +11832,7 @@ try {
       const imported = findings.filter(f => !f.excludedReason);
       const importedPages = new Set(imported.map(f => Number(f.page)).filter(Number.isInteger));
       return autoReviewWarningSummary(st, {
+        incompleteAction: canRetryRetainedInput(st) ? undefined : retryInputNotice(),
         targetPagesByPacket,
         importedFindings: imported.length,
         importedPages: importedPages.size,
@@ -11846,6 +11856,7 @@ try {
     function renderAutoCard(st, options = {}) {
       if (fullRunActive) syncFullRunStageFromState(st);
       lastAutoJobState = st;
+      const canRetry = canRetryRetainedInput(st);
       const serverRunning = st.mode === "queued" || st.mode === "running";
       const pendingPacketId = pendingAutoImportPacketId(st);
       const importingPacketId = autoImportingPacketId || pendingPacketId;
@@ -11881,7 +11892,7 @@ try {
         const mark = displayPacket.status === "done" ? "✓" : (displayPacket.status === "warning" ? "⚠" : (displayPacket.status === "error" ? "✗" : (displayPacket.status === "needs_user_visibility" ? "⏸" : (displayPacket.status === "running" ? "▶" : "・"))));
         let line = `${mark} ${escapeHtmlAuto(autoPacketLabel(displayPacket.packet_id))}: ${escapeHtmlAuto(autoPacketStatusLabel(displayPacket))}`;
         if (displayPacket.status === "running" && displayPacket.detail) line += ` — ${escapeHtmlAuto(/^pass\s+\d+\s*\//i.test(String(displayPacket.detail)) ? "追加の観点を確認しています…" : String(displayPacket.detail).slice(0, 120))}`;
-        if (displayPacket.status === "error" && displayPacket.error) line += ` — ${escapeHtmlAuto(userFacingReviewMessage(displayPacket.error))}`;
+        if (displayPacket.status === "error" && displayPacket.error) line += ` — ${escapeHtmlAuto(userFacingReviewMessage(displayPacket.error, canRetry ? "この確認に失敗しました。カードからリトライしてください。" : "この確認に失敗しました。"))}`;
         if (["done", "warning"].includes(displayPacket.status) && !packetImporting) {
           line += lastAutoReviewKind === "consistency"
             ? ` — ${escapeHtmlAuto(consistencyExecutionLabel(displayPacket, passLensLabel))}`
@@ -11897,11 +11908,12 @@ try {
         }
         const attemptMarkup = packetAttemptMarkup(p);
         if (attemptMarkup) line += `<br>${attemptMarkup}`;
-        if (p.status === "warning" && p.warning) line += ` — ${escapeHtmlAuto(userFacingReviewMessage(p.warning, "一部の確認に時間がかかりました。カードからリトライできます。"))}`;
-        if (p.status === "needs_user_visibility") line += ` <a href="#" class="autoVisibilityRetryLink" data-packet-id="${escapeHtmlAuto(packetId)}">Copilot画面を表示して同じパケットを再試行</a>`;
+        if (p.status === "warning" && p.warning) line += ` — ${escapeHtmlAuto(userFacingReviewMessage(p.warning, canRetry ? "一部の確認に時間がかかりました。カードからリトライできます。" : "一部の確認に時間がかかりました。"))}`;
+        if (canRetry && p.status === "needs_user_visibility") line += ` <a href="#" class="autoVisibilityRetryLink" data-packet-id="${escapeHtmlAuto(packetId)}">Copilot画面を表示して同じパケットを再試行</a>`;
         if (packetImportError && !running) line += ` <a href="#" class="autoImportRetryLink" data-packet-id="${escapeHtmlAuto(packetId)}">再取り込み</a>`;
         if (["error", "warning"].includes(p.status) && !running && lastAutoPayloadByPacket.has(p.packet_id)) {
-          line += ` <a href="#" class="autoRetryLink" data-packet-id="${escapeHtmlAuto(p.packet_id)}">リトライ</a> <a href="#" class="autoRejudgeLink" data-packet-id="${escapeHtmlAuto(p.packet_id)}">再判定</a>`;
+          if (canRetry) line += ` <a href="#" class="autoRetryLink" data-packet-id="${escapeHtmlAuto(p.packet_id)}">リトライ</a>`;
+          line += ` <a href="#" class="autoRejudgeLink" data-packet-id="${escapeHtmlAuto(p.packet_id)}">再判定</a>`;
         }
         detailLines.push(line);
       }
@@ -11926,7 +11938,7 @@ try {
           + `<span>未確認: ${escapeHtmlAuto(warningSummary.impactText)}</span><br>`
           + `<span>理由: ${escapeHtmlAuto(warningSummary.reasonText || "一部の確認が未完了")}。</span>${warningSummary.caution ? `<br><span>${escapeHtmlAuto(warningSummary.caution)}</span>` : ""}<br>`
           + `<span><strong>次の操作:</strong> ${escapeHtmlAuto(warningSummary.nextAction)}</span>`
-          + `${incompleteAutoPayloads(st).length ? ` <a href="#" class="autoIncompleteRetryLink">未確認ページを含むパケットだけまとめて再実行</a>` : ""}</div>`);
+          + `${canRetry && incompleteAutoPayloads(st).length ? ` <a href="#" class="autoIncompleteRetryLink">未確認ページを含むパケットだけまとめて再実行</a>` : ""}</div>`);
       }
       if(finished.length){
         const totalMs=finished.reduce((s,p)=>s+Number(p.total_elapsed_ms||0),0);
@@ -11936,7 +11948,10 @@ try {
         const turns=finished.reduce((s,p)=>s+Math.max(1,Array.isArray(p.passes)?p.passes.length:1),0);
         detailLines.push(`合計 ${(totalMs/1000).toFixed(1)} 秒（うち Copilot 生成 ${(responseMs/1000).toFixed(1)} 秒 / ${turns}ターン・1ターン平均 ${(totalMs/1000/Math.max(1,turns)).toFixed(1)} 秒）`);
       }
-      if (st.mode === "needs_user_visibility") {
+      if (!canRetry && ["error", "needs_user_visibility"].includes(st.mode)) {
+        if (st.error) detailLines.push(escapeHtmlAuto(userFacingReviewMessage(st.error, "自動校正を完了できませんでした。")));
+        lines.push(escapeHtmlAuto(retryInputNotice()));
+      } else if (st.mode === "needs_user_visibility") {
         const pendingVisibility = (st.per_packet || []).filter(p => !["done", "warning"].includes(String(p.status || "")));
         const pendingCount = pendingVisibility.length;
         const retryPackets = pendingAutoVisibilityPackets(st);
@@ -12065,7 +12080,10 @@ try {
           lastAutoJobState = state;
           const mode = String(state?.mode || "");
           if (![ "queued", "running" ].includes(mode)) {
-            if (mode === "cancelled" && !isDurableCancelledCheckpoint(state)) {
+            const waitingForCheckpoint = mode === "cancelled"
+              ? !isDurableCancelledCheckpoint(state)
+              : state.recovery_checkpoint_ready === false && !state.recovery_acknowledged;
+            if (waitingForCheckpoint) {
               await new Promise(resolve => setTimeout(resolve, 500));
               continue;
             }
@@ -12094,12 +12112,40 @@ try {
       if (!res.ok) throw new Error(data.error || "終了できませんでした。少し待ってから、もう一度「アプリを終了」を押してください。");
       return { job_id: id, chain_id: chainId };
     }
+    async function acknowledgeRetainedJobForShutdown() {
+      const acknowledged = new Set();
+      const maxAcknowledgements = 32;
+      while (true) {
+        const response = await fetch("/api/review/recoverable", { cache: "no-store" });
+        if (!response.ok) throw new Error("終了前に校正結果の保持状態を確認できませんでした。");
+        const state = await response.json();
+        if (state.recoverable === false) return;
+        if (!["done", "error", "needs_user_visibility", "cancelled"].includes(state.mode)) {
+          throw new Error("校正または復旧が進行中です。完了後にもう一度終了してください。");
+        }
+        if (state.recoverable !== true || !state.id || acknowledged.has(state.id) || acknowledged.size >= maxAcknowledgements || !state.result_retained || state.recovery_acknowledged) {
+          throw new Error("終了前に保持中の校正結果を特定できませんでした。");
+        }
+        if (state.recovery_checkpoint_ready === false) {
+          throw new Error("結果の保存を確認中です。少し待ってから、もう一度「アプリを終了」を押してください。");
+        }
+        const res = await fetch("/api/review/jobs/" + encodeURIComponent(state.id) + "/ack", {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({ job_id: state.id, chain_id: state.recovery_chain_id }),
+          cache: "no-store",
+        });
+        const data = await res.json();
+        if (!res.ok || !data.acknowledged) throw new Error(data.error || "校正結果の保持を解除できませんでした。");
+        acknowledged.add(state.id);
+      }
+    }
     async function requestAppExit() {
-      if (appStopped || !els.exitAppBtn) return;
+      if (appStopped || !els.exitAppBtn || els.exitAppBtn.disabled) return;
       const active = autoReviewRunning || fullRunActive || [ "queued", "running" ].includes(String(lastAutoJobState?.mode || ""));
       const prompt = active
         ? "校正が実行中です。中止してアプリを終了しますか？処理中の結果は取り込まれません。"
-        : "アプリを終了しますか？";
+        : "アプリを終了しますか？保持中の校正結果がある場合は、終了後に復元できなくなります。";
       if (!window.confirm(prompt)) return;
       els.exitAppBtn.disabled = true;
       els.exitAppBtn.textContent = active ? "校正を中止中…" : "終了中…";
@@ -12113,6 +12159,7 @@ try {
             shutdownIntent = await acknowledgeCancelledJobForShutdown(terminalState);
           }
         }
+        if (!shutdownIntent) await acknowledgeRetainedJobForShutdown();
         const shutdownBody = shutdownIntent ? {
           shutdown_intent_job_id: shutdownIntent.job_id,
           shutdown_intent_chain_id: shutdownIntent.chain_id,
@@ -13017,6 +13064,7 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
       },
       retry(packetId) {
         this.lastError = "";
+        if (!canRetryRetainedInput(lastAutoJobState)) { this.lastError = retryInputNotice(); return false; }
         if (!lastAutoPayloadByPacket.has(packetId)) { this.lastError = `${packetId} のパケットが残っていません`; return false; }
         retryAutoPacket(packetId).catch(e => { window.__koseiBenchmark.lastError = String(e?.message || e); });
         return true;
@@ -13603,7 +13651,7 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
         ? storedAnswers.map(answer => String(answer || ""))
         : (storedAnswers ? [String(storedAnswers)] : []);
       if (!rawAnswers.some(answer => String(answer || "").trim())) {
-        setImportStatus("再取り込み用の回答JSONが残っていません。Copilotパケットをリトライしてください。");
+        setImportStatus("再取り込み用の回答JSONが残っていません。" + (canRetryRetainedInput(lastAutoJobState) ? "Copilotパケットをリトライしてください。" : retryInputNotice()));
         return;
       }
       if (autoReviewRunning || fullRunActive || autoImportingPacketId || referenceControlsAreLocked()) return;
@@ -13713,6 +13761,7 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
     }
 
     async function retryNeedsUserVisibility(packetId) {
+      if (!canRetryRetainedInput(lastAutoJobState)) { showToast(retryInputNotice()); return; }
       resetReviewCompletionBanner();
       if (autoReviewRunning) return;
       const originalState = recoveryStateForRetry(lastAutoJobState);
@@ -13765,6 +13814,7 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
     }
 
     async function showCopilotAndRetryAutoPacket(packetId) {
+      if (!canRetryRetainedInput(lastAutoJobState)) { showToast(retryInputNotice()); return; }
       resetReviewCompletionBanner();
       try {
         const res = await fetch("/api/show-copilot", { method: "POST" });
@@ -13787,6 +13837,7 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
       }
     }
     async function retryIncompleteAutoPackets() {
+      if (!canRetryRetainedInput(lastAutoJobState)) { showToast(retryInputNotice()); return; }
       autoImportStopGate.resume();
       resetReviewCompletionBanner();
       if (autoReviewRunning) return;
@@ -13822,6 +13873,7 @@ suggestion には記号を2つ並べず、「〈場所A〉の値と〈場所B〉
       }
     }
     async function retryAutoPacket(packetId) {
+      if (!canRetryRetainedInput(lastAutoJobState)) { showToast(retryInputNotice()); return; }
       autoImportStopGate.resume();
       resetReviewCompletionBanner();
       if (autoReviewRunning) return;

@@ -587,19 +587,23 @@ function Start-KoseiOpenCopilotAsync {
     $root = Get-KoseiRoot
     $ps = [powershell]::Create()
     $null = $ps.AddScript({
-        param([string]$Root)
+        param([string]$Root,$BridgeState)
         $ErrorActionPreference = 'Stop'
         try {
             . (Join-Path (Join-Path $Root 'src') 'Paths.ps1')
             Set-KoseiRoot -Root $Root
             . (Join-Path (Join-Path $Root 'src') 'Settings.ps1')
             . (Join-Path (Join-Path $Root 'src') 'CopilotClient.ps1')
+            $script:KoseiBridgeState=$BridgeState
+            $script:KoseiBridgeState.PublishSignin=$true
             $s = Get-KoseiSettings
             $null = Show-KoseiCopilotEdgeWindow -Settings $s
+            while ($script:KoseiBridgeState.Signin -and !$script:KoseiBridgeState.Signin.Async.IsCompleted) { Start-Sleep -Milliseconds 200 }
+            Complete-KoseiSignin
         } catch {
             try { Write-KoseiLog ('Copilot画面の表示に失敗しました: ' + $_.Exception.Message) 'WARN' } catch {}
         }
-    }).AddArgument($root)
+    }).AddArgument($root).AddArgument($script:KoseiBridgeState)
     $async = $ps.BeginInvoke()
     $null = $script:KoseiServerBackgroundHandles.Add([pscustomobject]@{ Kind = 'open-copilot'; PowerShell = $ps; Async = $async; Disposed = $false })
 }
@@ -762,7 +766,7 @@ function Invoke-KoseiRoute {
             return
         }
         if ($method -eq 'POST' -and $path -eq '/api/show-copilot') {
-            $null=Show-KoseiCopilotEdgeWindow -Settings $Settings
+            Start-KoseiOpenCopilotAsync -Settings $Settings
             Send-KoseiJson -Response $response -StatusCode 200 -Object @{ ok = $true }
             return
         }

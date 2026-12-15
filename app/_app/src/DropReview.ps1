@@ -42,7 +42,7 @@ function Invoke-KoseiDropReview {
     function Invoke-DropManualShowCopilot {
         if ($Shared.ShowCopilot) {
             $Shared.ShowCopilot=$false
-            try { $null=Show-KoseiCopilotEdgeWindow -Settings $settings } catch { Write-KoseiLog "drop id=$id manual show copilot failed: $($_.Exception.Message)" 'WARN' }
+            try { $null=Invoke-DropHttp '/api/show-copilot' 'POST' } catch { Write-KoseiLog "drop id=$id manual show copilot failed: $($_.Exception.Message)" 'WARN' }
         }
     }
     function Assert-DropContinue {
@@ -107,10 +107,9 @@ function Invoke-KoseiDropReview {
         }
         if ($ready.state -eq 'signin_required') { throw $signin }
         if ($ready.state -ne 'ready') { Write-KoseiLog ("drop id=$id ready-state="+[string]$ready.state+' detail='+[string]$ready.detail) 'WARN'; throw 'Copilot の画面が時間内に準備できませんでした。少し待ってから、もう一度「送る」を実行してください。' }
-        # 前の「送る」のアプリ（サーバー）を使い回すとき、Copilot 用の Edge だけが閉じられていることがある。
-        # そのままつなぐと「リモート サーバーに接続できません。」で止まる（実機 2026-10-23）。Edge が無ければ起動してからつなぐ。
+        # bridge のプロファイルとは別に、ローカルアプリ専用の窓を用意する。
         if(!(Test-KoseiDevTools -Port ([int]$settings.cdp_port))){
-            Write-KoseiLog "drop id=$id copilot edge is not running; starting it" 'WARN'
+            Write-KoseiLog "drop id=$id local Edge is not running; starting it" 'WARN'
             $Shared.Status='Copilotの準備を待っています'
             Start-KoseiCopilotEdge -Settings $settings
         }
@@ -199,7 +198,7 @@ function Invoke-KoseiDropReview {
             if($needsVisibility){
                 if ($isolatedVerification) { throw 'Verification requires Copilot to stay offscreen.' }
                 if(!$visibilityShown){
-                    $null=Show-KoseiCopilotEdgeWindow -Settings $settings
+                    $null=Invoke-DropHttp '/api/show-copilot' 'POST'
                     $visibilityShown=$true
                     $Shared.Notification='Edge の Copilot 画面を一度クリックしてください。クリックすると校正が続きます。'
                     $Shared.NotificationSeq=([int]$Shared.NotificationSeq)+1

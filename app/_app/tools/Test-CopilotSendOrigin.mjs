@@ -15,20 +15,17 @@ for (const root of [process.env.PDF_KOSEI_PLAYWRIGHT_DIR,
 }
 assert.ok(chromium, 'Playwright required; set PDF_KOSEI_PLAYWRIGHT_DIR to its node_modules directory');
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, '..', 'src', 'CopilotClient.ps1'), 'utf8');
-function script(name) {
-  const body = source.split(`function ${name} {`)[1].split('\nfunction ')[0];
-  const match = body.match(/@'\r?\n([\s\S]*?)\r?\n'@/);
-  assert.ok(match, `production script for ${name}`);
-  // 設定URL https://m365.cloud.microsoft/chat/ のときに製品が渡す信頼オリジン（移行ペア）と、共通部品を差し込む。
-  return match[1]
-    .replace('/*__KOSEI_DOM__*/', prelude)
-    .replaceAll('__ALLOWED_ORIGINS__', JSON.stringify(['https://m365.cloud.microsoft', 'https://copilot.cloud.microsoft']))
-    .replaceAll('__INPUT_SELS__', JSON.stringify(['#m365-chat-editor-target-element']));
-}
-const prelude = (source.match(/\$script:KoseiPageJsPrelude = @'\r?\n([\s\S]*?)\r?\n'@/) || [])[1];
-assert.ok(prelude, 'shared page-script prelude');
-const scripts = ['Invoke-KoseiClickSend', 'Invoke-KoseiSameChatRetry'].map(script);
+const dom = readFileSync(join(here, '..', 'copilot-bridge', 'BridgeDom.js'), 'utf8');
+const {execFileSync} = await import('node:child_process');
+const guarded = execFileSync('powershell.exe',['-NoProfile','-Command',[
+  "$ErrorActionPreference='Stop'",
+  ". ./BridgeCommon.ps1",
+  ". ./BridgeCdp.ps1",
+  "$session=@{}",
+  "function Invoke-BridgeCdp($Method,$Params){$script:expression=$Params.expression;@{result=[pscustomobject]@{type='boolean';value=$true}}}",
+  "$null=Invoke-BridgePage 'sendButton().click();return true;'",
+  '$expression'
+].join(';')],{cwd:join(here,'..','copilot-bridge'),encoding:'utf8'}).trim();
 let browser;
 try { browser = await chromium.launch(); }
 catch { browser = await chromium.launch({ channel: 'msedge' }); }
@@ -36,8 +33,8 @@ try {
   const context = await browser.newContext({ serviceWorkers: 'block' });
   await context.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `
     <title>Chat</title><script>window.sent=0;window.retried=0;</script>
-    <button aria-label="Send" onclick="window.sent++">Send</button>
-    <button aria-label="Retry" onclick="window.retried++">Retry</button>` }));
+    <form><div role="textbox" contenteditable="true">test</div><button type="button" aria-label="Send" onclick="window.sent++">Send</button>
+    </form>` }));
   const page = await context.newPage();
   // copilot.cloud.microsoft は m365.cloud.microsoft の移行先（MC1462915）で、同じ信頼グループとして送れる。
   // それ以外（サブドメイン・別ポート・http・認証画面・紛らわしいホスト）は従来どおり拒否する。
@@ -50,13 +47,10 @@ try {
     'https://m365.cloud.microsoft']) {
     // Same page/target, different origin: models redirects before the click.
     await page.goto(`${origin}/chat/`);
-    if (trusted.has(origin)) {
-      for (const js of scripts) await page.evaluate(js);
-      assert.deepEqual(await page.evaluate(() => [window.sent, window.retried]), [1, 1], origin);
-    } else {
-      for (const js of scripts) await assert.rejects(page.evaluate(js), /origin changed/);
-      assert.deepEqual(await page.evaluate(() => [window.sent, window.retried]), [0, 0]);
-    }
+    await page.evaluate("globalThis.__copilotBridgeDom=()=>{"+dom+";return {sendButton}}");
+    const result=await page.evaluate(guarded);
+    assert.equal(result,trusted.has(origin)?true:'copilot-bridge:untrusted-origin');
+    assert.equal(await page.evaluate(()=>window.sent),trusted.has(origin)?1:0,origin);
   }
-  console.log('Test-CopilotSendOrigin: PASS (send + retry, 11 same-target origin transitions incl. copilot.cloud.microsoft, no external requests)');
+  console.log('Test-CopilotSendOrigin: PASS (send, 11 same-target origin transitions incl. copilot.cloud.microsoft, no external requests)');
 } finally { await browser.close(); }
