@@ -35,7 +35,7 @@ function Invoke-BridgeCdp($Method,[hashtable]$Parameters) {
     [Threading.Monitor]::Enter($session)
     try {
         if ($session['Target'] -and (!$session.Socket -or $session.Socket.State -ne 'Open')) {
-            if ($bridgeReadingResponse) { throw 'cdp_disconnected' }
+            if ($bridgeReadingResponse) { throw (New-BridgeFailure cdp_disconnected socket_not_open) }
             Connect-BridgeTab
         }
         Send-BridgeCdpCommand $session $Method $Parameters
@@ -62,7 +62,8 @@ function Send-BridgeCdpCommand($wire,$Method,$Parameters) {
             $memory.SetLength(0)
             do {
                 $read=$wire.Socket.ReceiveAsync($part,$cancel.Token).GetAwaiter().GetResult()
-                if ($read.MessageType -eq 'Close' -or $memory.Length+$read.Count -gt 64MB) { throw 'cdp_disconnected' }
+                if ($read.MessageType -eq 'Close') { throw (New-BridgeFailure cdp_disconnected ws_closed) }
+                if ($memory.Length+$read.Count -gt 64MB) { throw (New-BridgeFailure cdp_disconnected message_too_large) }
                 $memory.Write($part.Array,0,$read.Count)
             } until ($read.EndOfMessage)
             $response=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($memory.ToArray()))
@@ -78,8 +79,10 @@ function Send-BridgeCdpCommand($wire,$Method,$Parameters) {
             return $response.result
         }
     } catch {
-        if ($wire.Socket -is [Net.WebSockets.ClientWebSocket] -and ($wire.Socket.State -ne 'Open' -or $cancel.IsCancellationRequested)) {
-            throw 'cdp_disconnected'
+        if ($_.Exception.Data['BridgeSubreason']) { throw }
+        if ($wire.Socket -is [Net.WebSockets.ClientWebSocket]) {
+            if ($cancel.IsCancellationRequested) { throw (New-BridgeFailure cdp_disconnected cdp_timeout) }
+            if ($wire.Socket.State -ne 'Open') { throw (New-BridgeFailure cdp_disconnected ws_closed) }
         }
         throw
     } finally { $memory.Dispose(); $cancel.Dispose() }
@@ -118,47 +121,57 @@ function Wait-BridgeCdpEvent([string]$Method,[int]$TimeoutMs) {
     }
 }
 
-function Get-BridgePageOrigin {
+function Get-BridgePageOrigin([switch]$InitialWait) {
     $result=Invoke-BridgeCdp Runtime.evaluate @{expression='location.href';returnByValue=$true}
+    if ($InitialWait -and $result.result.value -ceq 'about:blank') { throw 'signin_required' }
     Get-BridgeOrigin $result.result.value
 }
 
-$bridgeDomNames='all,visible,label,buttons,editor,composer,chipSel,fresh,model,selectedModel,selectModel,markStaleBanners,uploadInput,ensureAuto,plusButton,uploadSel,uploadItem,markInputs,newFileInput,tray,latest,promptText,lexicalText,inputLength,sendButton,sendState'
+$bridgeDomNames='all,visible,label,buttons,editor,composer,composerReady,lexicalState,inputDiag,chipSel,fresh,model,selectedModel,selectModel,recoverModel,clearImplicitModel,markStaleBanners,uploadInput,ensureAuto,plusButton,chooserProbe,plusPoint,fallbackInput,uploadSel,uploadItem,markInputs,newFileInput,resetInlineAttachments,markInlineAttachments,trayScope,tray,trayReport,latest,promptBody,promptText,lexicalText,inputLength,sendButton,sendState'
 
 function Get-BridgeDomScript {
     'globalThis.__copilotBridgeDom=()=>{'+$session.Dom+";return {$bridgeDomNames};};"
 }
 
-function Invoke-BridgePage([string]$Script,[hashtable]$Data=@{},[switch]$Node,[switch]$UserGesture) {
+function Invoke-BridgePage([string]$Script,[hashtable]$Data=@{},[switch]$Node,[switch]$UserGesture,[switch]$InitialWait) {
     if ($UserGesture) { $session.Origin=Get-BridgePageOrigin }
     $Data=$Data.Clone()
     $Data.selected=$session['Selected']
+    $Data.implicit=[bool]$session['ImplicitModel']
+    $Data.agent=[bool]$session['Agent']
     $origins=ConvertTo-Json -InputObject @($BridgeOrigins) -Compress
     $argsJson=ConvertTo-Json -InputObject $Data -Depth 8 -Compress
     $originMismatch='copilot-bridge:untrusted-origin'
     $guard="if(!$origins.includes(location.origin))return '$originMismatch';"
     $expression="(()=>{$guard if(typeof globalThis.__copilotBridgeDom!=='function')return 'copilot-bridge:dom-missing';const data=$argsJson;const {$bridgeDomNames}=globalThis.__copilotBridgeDom();"+$Script+'})()'
     $params=@{expression=$expression;returnByValue=(!$Node);awaitPromise=$true;userGesture=$UserGesture.IsPresent}
-    $reply=Invoke-BridgeCdp Runtime.evaluate $params
-    if ($reply.result.type -ceq 'string' -and $reply.result.value -ceq 'copilot-bridge:dom-missing') {
-        $null=Invoke-BridgeCdp Runtime.evaluate @{expression=("(()=>{$guard"+(Get-BridgeDomScript)+'})()')}
+    $retried=$false
+    $injected=$false
+    while ($true) {
         $reply=Invoke-BridgeCdp Runtime.evaluate $params
-        if ($reply.result.type -ceq 'string' -and $reply.result.value -ceq 'copilot-bridge:dom-missing') { throw 'cdp_error' }
-    }
-    if ($reply.result.type -ceq 'string' -and $reply.result.value -ceq $originMismatch) {
-        $null=Get-BridgePageOrigin
-        throw 'untrusted_origin'
+        if ($reply.result.type -cne 'string') { break }
+        if ($reply.result.value -ceq $originMismatch) {
+            $session.Origin=Get-BridgePageOrigin -InitialWait:$InitialWait
+            if ($retried -or $session.Origin -notin $BridgeOrigins) { throw 'untrusted_origin' }
+            $retried=$true
+            $injected=$false
+            continue
+        }
+        if ($reply.result.value -cne 'copilot-bridge:dom-missing') { break }
+        if ($injected) { throw 'cdp_error' }
+        $null=Invoke-BridgeCdp Runtime.evaluate @{expression=("(()=>{$guard"+(Get-BridgeDomScript)+'})()')}
+        $injected=$true
     }
     if ($Node) {
-        if (!$reply.result.PSObject.Properties['objectId']) { throw 'upload_failed' }
+        if (!$reply.result.PSObject.Properties['objectId']) { throw (New-BridgeFailure upload_failed input_not_found) }
         return $reply.result.objectId
     }
     if (!$reply.result.PSObject.Properties['value'] -or $null -eq $reply.result.value) { throw 'cdp_error' }
     $reply.result.value
 }
 
-function Get-BridgeSigninStatus {
-    $status=Invoke-BridgePage 'return {origin:location.origin,ready:!!editor,signin:!!document.querySelector("#unauth-prompt-input,input[type=password]")||buttons.some(b=>/^(Sign in|サインイン)$/i.test(label(b)))};'
+function Get-BridgeSigninStatus([switch]$InitialWait) {
+    $status=Invoke-BridgePage -InitialWait:$InitialWait 'return {origin:location.origin,ready:!!editor&&composerReady(),signin:!!document.querySelector("#unauth-prompt-input,input[type=password]")||buttons.some(b=>/^(Sign in|サインイン)$/i.test(label(b)))};'
     $session.Origin=Get-BridgeOrigin $status.origin
     $status
 }
@@ -181,12 +194,15 @@ function Wait-BridgePage {
     do {
         Assert-BridgeActive $context
         try {
-            $status=Get-BridgeSigninStatus
+            $status=Get-BridgeSigninStatus -InitialWait
             if ($status.signin) { throw 'signin_required' }
             if ($status.ready) { return }
-            $ssoStart=$null
         } catch {
-            if ($_.Exception.Message -ne 'signin_required') { throw }
+            if ($_.Exception.Message -eq 'cdp_error') {
+                # Navigation can destroy the execution context even during the URL probe.
+                try { $null=Get-BridgePageOrigin -InitialWait }
+                catch { if ($_.Exception.Message -notin 'signin_required','cdp_error') { throw } }
+            } elseif ($_.Exception.Message -ne 'signin_required') { throw }
             if (!$ssoStart) { $ssoStart=[datetime]::UtcNow }
             if (([datetime]::UtcNow-$ssoStart).TotalSeconds -ge 8) { throw }
         }
@@ -291,30 +307,36 @@ function Test-BridgeTabPresent($Endpoint) {
         $response=$request.GetResponse()
         try {
             $reader=[IO.StreamReader]::new($response.GetResponseStream())
-            try { $targets=ConvertFrom-Json -InputObject $reader.ReadToEnd() }
+            try {
+                $body=$reader.ReadToEnd()
+                if (!$body.TrimStart().StartsWith('[')) { throw 'cdp_disconnected' }
+                $targets=ConvertFrom-Json -InputObject $body
+            }
             finally { $reader.Dispose() }
         } finally { $response.Dispose() }
-    } catch { throw 'cdp_disconnected' }
-    foreach ($target in $targets) {
-        if ($target.type -eq 'page' -and $target.id -ceq $session.Target) {
-            return $true
+        foreach ($target in $targets) {
+            if ($target.type -eq 'page' -and $target.id -ceq $session.Target) { return $true }
         }
-    }
-    return $false
+        return $false
+    } catch { throw (New-BridgeFailure cdp_disconnected endpoint_unreadable) }
 }
 
 function Restore-BridgeTabSocket {
     [Threading.Monitor]::Enter($session)
     try {
-        if (!$session['Target']) { throw 'cdp_disconnected' }
+        if (!$session['Target']) { throw (New-BridgeFailure cdp_disconnected tab_absent) }
         if ($session['Socket']) { $session.Socket.Dispose();$session.Socket=$null }
-        try {
-            $endpoint=Get-BridgeEndpoint
-            if (!(Test-BridgeTabPresent $endpoint)) { throw 'cdp_disconnected' }
-        } catch { throw 'cdp_disconnected' }
+        try { $endpoint=Get-BridgeEndpoint }
+        catch { throw (New-BridgeFailure cdp_disconnected endpoint_unreadable) }
+        if (!(Test-BridgeTabPresent $endpoint)) { throw (New-BridgeFailure cdp_disconnected tab_absent) }
         Assert-BridgeActive $context
         try { Initialize-BridgeSocket $endpoint.Port }
-        catch { throw 'cdp_disconnected' }
+        catch {
+            if ($session.Socket) { $session.Socket.Dispose();$session.Socket=$null }
+            if ($_.Exception.Data['BridgeSubreason']) { throw }
+            throw (New-BridgeFailure cdp_disconnected socket_connect_failed)
+        }
+        if ($session['Agent']) { $session.Origin=Assert-BridgeAgentPage }
     } finally { [Threading.Monitor]::Exit($session) }
 }
 
@@ -323,11 +345,13 @@ function Connect-BridgeTab {
     $endpoint=Get-BridgeEndpoint
     if (Test-BridgeTabPresent $endpoint) {
         Initialize-BridgeSocket $endpoint.Port
+        if ($session['Agent']) { $session.Origin=Assert-BridgeAgentPage }
         return
     }
     if (!$session['Dom']) { throw 'cdp_disconnected' }
     New-BridgeTab
-    if ($session['ConversationUrl']) { Resume-BridgeConversation $session.ConversationUrl }
+    if ($session['Agent']) { Open-BridgeAgentPage $session.InitialUrl }
+    elseif ($session['ConversationUrl']) { Resume-BridgeConversation $session.ConversationUrl }
     else {
         Open-BridgePage ($BridgeOrigins[0]+'/chat')
         Wait-BridgePage
@@ -359,6 +383,25 @@ function Resume-BridgeConversation($Url) {
     $session.Remove('ResumePending')
 }
 
+function Assert-BridgeAgentPage {
+    $actual=(Invoke-BridgeCdp Runtime.evaluate @{expression='location.href';returnByValue=$true}).result.value
+    Assert-BridgeAgentLanding $session.InitialUrl $actual
+}
+
+function Open-BridgeAgentPage($Url) {
+    Open-BridgePage $Url
+    Wait-BridgePage
+    $session.Origin=Assert-BridgeAgentPage
+}
+
+function Open-AgentChat($Url,[switch]$SkipAuto) {
+    Close-BridgeTab
+    New-BridgeTab
+    $session.Selected='Auto'
+    Open-BridgeAgentPage $Url
+    if (!$SkipAuto) { Select-BridgeModel Auto }
+}
+
 function Open-NewChat {
     Close-BridgeTab
     New-BridgeTab
@@ -376,17 +419,21 @@ function Select-BridgeModel($Name,[switch]$Discover,[switch]$ForceScan) {
     $session.Selected=$Name
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $scanned=!$Discover
+    $retryScan=$false
     $elapsedMs=0
     $poll=0
     do {
         Assert-BridgeActive $context
         $previousMs=$elapsedMs
         $elapsedMs=$timer.ElapsedMilliseconds
-        $step=Invoke-BridgePage 'return selectModel(data.selected,data.scan,data.poll,data.elapsedMs,data.force,data.previousMs);' @{
-            scan=(!$scanned);force=$ForceScan.IsPresent;poll=$poll;elapsedMs=$elapsedMs;previousMs=$previousMs
+        $step=Invoke-BridgePage 'return selectModel(data.selected,data.scan,data.poll,data.elapsedMs,data.force,data.previousMs,data.implicit,data.agent);' @{
+            scan=(!$scanned);force=($ForceScan.IsPresent -or $retryScan);poll=$poll;elapsedMs=$elapsedMs;previousMs=$previousMs
         } -UserGesture
+        $reason=if ($step.PSObject.Properties['reason']) { $step.reason }
+        if ($reason -ceq 'menu_incomplete_timeout') { $retryScan=$true }
         if ($step.state -eq 'ready' -and $step.PSObject.Properties['skip'] -and $step.skip) {
             if ($ForceScan) { throw 'model_unavailable' }
+            if ($session['Agent']) { return }
             [Threading.Monitor]::Enter($Shared.SyncRoot)
             try {
                 if (!$Shared.ModelsScanned) { $Shared.Models=@('Auto') }
@@ -394,20 +441,25 @@ function Select-BridgeModel($Name,[switch]$Discover,[switch]$ForceScan) {
             return
         }
         if ($step.names.Count) {
-            [Threading.Monitor]::Enter($Shared.SyncRoot)
-            try {
-                $Shared.Models=@($step.names)
-                $Shared.ModelsScanned=$true
-            } finally { [Threading.Monitor]::Exit($Shared.SyncRoot) }
+            if ($session['Agent']) {
+                $session.Models=@($step.names)
+                $session.ModelsScanned=$true
+            } else {
+                [Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    $Shared.Models=@($step.names)
+                    $Shared.ModelsScanned=$true
+                } finally { [Threading.Monitor]::Exit($Shared.SyncRoot) }
+            }
             $scanned=$true
         }
-        if ($step.state -eq 'ready' -and $scanned) { return }
+        if ($step.state -eq 'ready' -and ($scanned -or $reason -ceq 'menu_incomplete_timeout')) { return }
         if ($step.state -eq 'limited') { throw 'model_limit' }
-        if ($step.state -eq 'unavailable') { throw 'model_unavailable' }
+        if ($step.state -eq 'unavailable') { throw (New-BridgeFailure model_unavailable $reason) }
         $poll++
         Start-Sleep -Milliseconds 50
     } while ($timer.ElapsedMilliseconds -lt 25000)
-    throw 'model_unavailable'
+    throw (New-BridgeFailure model_unavailable menu_incomplete_timeout)
 }
 
 function Stop-Running {

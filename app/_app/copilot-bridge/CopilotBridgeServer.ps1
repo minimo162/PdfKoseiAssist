@@ -85,6 +85,10 @@ function Submit-BridgeRequest($Body) {
     }
     try { $r=ConvertTo-BridgeJobRequest $Body $Options.MaxAttachmentBytes }
     catch {
+        if ($_.Exception.Message -in 'untrusted_origin','signin_required') {
+            Send-BridgeError $http 403 $_.Exception.Message
+            return
+        }
         $code=if ($_.Exception.Message -eq 'invalid_files') { 'invalid_files' } else { 'invalid_job' }
         Send-BridgeError $http 422 $code
         return
@@ -97,7 +101,7 @@ function Submit-BridgeRequest($Body) {
         $chat.Pending++
     }
     $id=New-BridgeHex 16
-    $conversation=if ($chat) { $chat.ConversationUrl }
+    $conversation=if ($chat) { $chat.ConversationUrl } elseif ($r['agentUrl']) { $null }
     $view=[hashtable]::Synchronized(@{
         jobId=$id;conversationUrl=$conversation;status='queued';stage='queued';elapsedMs=0;replyText=$null;modelUsed=$null
         partialText='';charCount=0;artifacts=@();partialArtifacts=@();error=$null
@@ -201,7 +205,7 @@ function Get-BridgeHealth {
     if ($state -notin 'error','signin_required','untrusted_origin') {
         if ($busy) { $state='busy' } elseif ($warming) { $state='warming' }
     }
-    @{ok=$true;version=$BridgeVersion;protocolVersion=2;state=$state;trustedOrigins=$BridgeOrigins
+    @{ok=$true;version=$BridgeVersion;clientName=$Options.ClientName;resident=[bool]$Resident;protocolVersion=2;state=$state;trustedOrigins=$BridgeOrigins
       pool=@{total=$slots.Count;busy=$busy;idle=($slots.Count-$busy-$warming);warm=$warm}
       activeSessions=$sessions.Count;leases=$leases.Count;queuedJobs=(Get-BridgePendingCount)
       profileLockState=$shared.ProfileLock;transport=$Options.Transport;message=(Get-BridgeMessage $state)}
@@ -242,9 +246,9 @@ function Invoke-BridgeRoute($http) {
             $target=1
             if ($body -and $body.PSObject.Properties['targetReadyTabs']) { $target=$body.targetReadyTabs }
             if ($target -isnot [int] -or $target -lt 1 -or $target -gt $slots.Count) { Send-BridgeError $http 422 invalid_target; return }
-            $shared.Target=$target
+            $shared.Target=[Math]::Max([int]$shared.Target,$target)
             if ($shared.State -ne 'ready') { $shared.State='warming' }
-            return @{ok=$true;targetReadyTabs=$target}
+            return @{ok=$true;targetReadyTabs=$shared.Target}
         }
         '^GET /v2/models$' {
             if ($shared.Models.Count) { return Get-BridgeModels }
@@ -268,11 +272,11 @@ function Invoke-BridgeRoute($http) {
         '^POST /v2/lease$' {
             try {
                 $started=[datetime]::Parse($body.clientStartTimeUtc).ToUniversalTime()
-                if ($body.clientName -isnot [string] -or !$body.clientName.Trim() -or $body.clientPid -isnot [int] -or
+                if ($body.clientName -isnot [string] -or !(Test-BridgeClientName $body.clientName) -or $body.clientPid -isnot [int] -or
                     !(Test-BridgeProcess $body.clientPid $started)) { throw 'invalid_client' }
             } catch { Send-BridgeError $http 422 invalid_client; return }
             $id=New-BridgeHex 16
-            $leases[$id]=@{ProcessId=$body.clientPid;Started=$started}
+            $leases[$id]=@{ProcessId=$body.clientPid;Started=$started;ClientName=$body.clientName;ClientKey=$body.clientName.ToLowerInvariant()}
             $shared.Leased=$true
             return @{ok=$true;leaseId=$id}
         }
@@ -290,7 +294,7 @@ function Invoke-BridgeRoute($http) {
             if ($op -eq 'release') {
                 $leases.Remove($body.leaseId)
                 Update-BridgeOwners
-                return @{ok=$true}
+                return @{ok=$true;leases=$leases.Count;resident=[bool]$Resident}
             }
             $resume=$null
             if ($body.PSObject.Properties['resumeUrl']) {
@@ -313,7 +317,17 @@ function Invoke-BridgeRoute($http) {
             if ($http.Method -eq 'DELETE') { Remove-BridgeSession $id; return @{ok=$true} }
             return @{sessionId=$id;leaseId=$sessions[$id].LeaseId;conversationUrl=$sessions[$id].ConversationUrl}
         }
-        '^POST /v2/shutdown$' { $shared.Exit=$true; return @{ok=$true} }
+        '^POST /v2/shutdown$' {
+            Update-BridgeOwners
+            if ($body -and $body.PSObject.Properties['leaseId']) {
+                if ($body.leaseId -isnot [string]) { Send-BridgeError $http 422 invalid_client; return }
+                $leases.Remove($body.leaseId)
+                Update-BridgeOwners
+            }
+            if ($leases.Count) { Send-BridgeError $http 409 active_leases; return }
+            $shared.Exit=$true
+            return @{ok=$true}
+        }
         default { Send-BridgeError $http 404 not_found; return }
     }
 }
@@ -382,7 +396,7 @@ function Start-BridgeServer($Options,$Port,$Resident) {
             $slot['Worker']=$worker
             $slot['Async']=$worker.BeginInvoke()
         }
-        $info=@{version=$BridgeVersion;pid=$PID;startTimeUtc=[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToString('o')
+        $info=@{version=$BridgeVersion;clientName=$Options.ClientName;resident=[bool]$Resident;pid=$PID;startTimeUtc=[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToString('o')
             host='127.0.0.1';port=$listener.Port;tokenFile='bridge.token'}
         Write-BridgeState $tokenFile $token
         Write-BridgeState $stateFile (ConvertTo-Json -InputObject $info -Compress)

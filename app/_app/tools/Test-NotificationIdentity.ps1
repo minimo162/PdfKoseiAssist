@@ -23,9 +23,9 @@ try {
         if($text -match '(?i)Add-Type\b[^\r\n]*-(TypeDefinition|MemberDefinition)\b' -or $text -match '(?i)CSharpCodeProvider|CompileAssemblyFrom'){$compiled+=$file.FullName.Substring($appRoot.Length+1)}
     }
     if($files.Count -lt 5){throw ('Too few app scripts were scanned: '+$files.Count)}
-    # v0.2.2 原本のホストだけが HTTP・Job Object・成果物処理の C# を読み込む。
+    # 同梱した原本のホストだけが HTTP・Job Object・成果物処理の C# を読み込む。
     $bridgeStart='copilot-bridge\Start-CopilotBridge.ps1'
-    if ((Get-FileHash -LiteralPath (Join-Path $appRoot $bridgeStart)).Hash -ne 'EBDA498587BC6981782C061DCE1F777250DA9043C5AF30A72F9A43C7C9B32672') {
+    if ((Get-FileHash -LiteralPath (Join-Path $appRoot $bridgeStart)).Hash -ne '60984CFDD3CE68BE3CBC41B90B0CCBB26FC6614F19EA0DB01BF7A4CA93C0B6C4') {
         throw 'Unexpected bridge bootstrap source'
     }
     $compiled=@($compiled | Where-Object { $_ -ne $bridgeStart })

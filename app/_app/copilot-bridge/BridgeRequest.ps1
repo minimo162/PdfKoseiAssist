@@ -2,7 +2,11 @@
     if ($Object -isnot [pscustomobject]) { throw 'invalid_job' }
     $fields=@{}
     foreach ($p in $Object.PSObject.Properties) {
-        if ($p.Name -cnotin $Allowed -or $null -eq $p.Value) { throw 'invalid_job' }
+        if ($p.Name -cnotin $Allowed) { throw 'invalid_job' }
+        if ($null -eq $p.Value) {
+            if ($p.Name -ceq 'agentUrl') { continue }
+            throw 'invalid_job'
+        }
         $fields[$p.Name]=$p.Value
     }
     $fields
@@ -73,8 +77,17 @@ function Resolve-BridgeAttachments($Files,$Plain,[long]$MaxAttachmentBytes) {
 }
 
 function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
-    $r=Read-BridgeFields $Body prompt,promptMode,context,sessionId,leaseId,model,modelCandidates,fallbackOnLimit,attachments,allowPlainLinks,completion,artifacts
+    $r=Read-BridgeFields $Body prompt,promptMode,context,agentUrl,sessionId,leaseId,model,modelCandidates,fallbackOnLimit,attachments,allowPlainLinks,completion,artifacts
     if ($r['prompt'] -isnot [string] -or !$r['prompt'].Trim()) { throw 'invalid_job' }
+    if ($r.ContainsKey('agentUrl')) {
+        $url=$r.agentUrl
+        if ($url -isnot [string] -or $url -match '[\s\\\x00-\x1f]') { throw 'invalid_job' }
+        if (!$url.Length) { $r.Remove('agentUrl') }
+        else {
+            if ($r.ContainsKey('sessionId')) { throw 'invalid_job' }
+            $null=Get-BridgeOrigin $url
+        }
+    }
     if (!$r.ContainsKey('promptMode')) { $r.promptMode='raw' }
     if ($r.promptMode -isnot [string] -or $r.promptMode -cnotin 'raw','sanitize') { throw 'invalid_job' }
     foreach ($key in 'sessionId','leaseId') {
@@ -84,11 +97,12 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     $t=@{}
     $a=@{}
     if ($r.ContainsKey('completion')) { $c=Read-BridgeFields $r['completion'] endMarker,appendEndMarkerInstruction,verifyInput,timeouts }
-    if ($c.ContainsKey('timeouts')) { $t=Read-BridgeFields $c['timeouts'] totalSec,stallSec,stableMs,incompleteStopSec,attachSec }
+    if ($c.ContainsKey('timeouts')) { $t=Read-BridgeFields $c['timeouts'] totalSec,stallSec,stuckSec,stableMs,incompleteStopSec,attachSec }
     if ($r.ContainsKey('artifacts')) { $a=Read-BridgeFields $r['artifacts'] enabled,expectedNames,maxCount,gzb64Prefixes,inlineJsonFallback,saveDir,allowPartial,excludeNames }
     if ($t.ContainsKey('attachSec') -and ($t.attachSec -isnot [int] -or $t.attachSec -lt 10 -or $t.attachSec -gt 3600)) { throw 'invalid_job' }
     if ($a.ContainsKey('saveDir')) { $a.saveDir=Resolve-BridgeSaveDirectory $a.saveDir }
     if ($c.ContainsKey('endMarker') -and ($c['endMarker'] -isnot [string] -or !$c['endMarker'].Trim() -or $c['endMarker'] -match '[\r\n]')) { throw 'invalid_job' }
+    $r['implicitModel']=!$r.ContainsKey('model') -and !$r.ContainsKey('modelCandidates')
     if ($r.ContainsKey('modelCandidates')) {
         if ($r.ContainsKey('model') -or !$r['modelCandidates'].Length) { throw 'invalid_job' }
     } else {
@@ -115,7 +129,13 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     if (!$t['incompleteStopSec']) { $t.incompleteStopSec=45 }
     if (!$t['totalSec']) { $t['totalSec']=600 }
     if (!$t['stallSec']) { $t['stallSec']=120 }
-    if (!$t['stableMs']) { $t['stableMs']=1800 }
+    if (!$t.ContainsKey('stuckSec')) { $t.stuckSec=[Math]::Max([double]$t.stallSec,900.0) }
+    elseif (($t.stuckSec -isnot [int] -and $t.stuckSec -isnot [long] -and $t.stuckSec -isnot [double] -and $t.stuckSec -isnot [decimal]) -or
+        !($t.stuckSec -gt 0) -or [double]::IsInfinity($t.stuckSec) -or [double]::IsNaN($t.stuckSec)) { throw 'invalid_job' }
+    if (!$c.ContainsKey('endMarker')) { $c.endMarker='' }
+    if (!$t['stableMs']) {
+        $t['stableMs']=if ($c.endMarker) { $BridgeMarkerStableMs } else { $BridgeDefaultStableMs }
+    }
     if (!$a['maxCount']) { $a['maxCount']=20 }
     if (!$a.ContainsKey('gzb64Prefixes')) { $a['gzb64Prefixes']=@('BRIDGE-ARTIFACT-GZB64') }
     if (!$a.ContainsKey('expectedNames')) { $a['expectedNames']=@() }
@@ -123,7 +143,6 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     if (!$a.ContainsKey('allowPartial')) { $a.allowPartial=$false }
     if (!$a.ContainsKey('excludeNames')) { $a.excludeNames=@() }
     if (!$a.ContainsKey('enabled')) { $a.enabled=$false }
-    if (!$c.ContainsKey('endMarker')) { $c.endMarker='' }
     $c['timeouts']=$t
     $r['completion']=$c
     $r['artifacts']=$a

@@ -407,7 +407,8 @@ function Close-KoseiBridgeConnection {
                 if ($health.leases -eq 0) { $null=Invoke-BridgeHttp $conn POST shutdown @{} }
             }
             catch {
-                if (Test-BridgeProcess $conn.pid $conn.startTimeUtc) {
+                # 確認の直後に別の接続が入った場合、ホストは残す。
+                if ($_.Exception.Data['BridgeErrorCode'] -ne 'active_leases' -and (Test-BridgeProcess $conn.pid $conn.startTimeUtc)) {
                     Wait-Process -Id $conn.pid -Timeout 10 -ErrorAction SilentlyContinue
                     if (Test-BridgeProcess $conn.pid $conn.startTimeUtc) { throw }
                 }
@@ -1320,7 +1321,8 @@ function New-KoseiBridgeRequest($Settings,$Prompt,$AttachPaths,$Marker,$SessionI
         $file.FullName
     })
     $request=@{prompt=$Prompt;promptMode='raw';sessionId=$SessionId;attachments=$files
-        completion=@{endMarker=$Marker;appendEndMarkerInstruction=$false}}
+        # 生成中のまま止まった応答を全体期限より先に検知し、既存の自動再試行へ渡す。
+        completion=@{endMarker=$Marker;appendEndMarkerInstruction=$false;timeouts=@{stuckSec=180}}}
     $models=@(([string]$Settings.copilot_model).Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($models.Count) { $request.modelCandidates=$models;$request.fallbackOnLimit=($models.Count -gt 1) }
     return $request

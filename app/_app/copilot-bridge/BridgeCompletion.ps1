@@ -37,23 +37,29 @@ function Complete-BridgeReply([string]$Text,$Completion) {
 function Read-BridgeResponseSnapshot {
     # Dynamic scope keeps automatic tab creation disabled only during these reads.
     $bridgeReadingResponse=$true
+    $restore=$false
     while ($true) {
         try {
+            if ($restore) {
+                Restore-BridgeTabSocket
+                Assert-BridgeActive $context
+            }
             $snapshot=Get-BridgeSnapshot
         } catch {
             if ($_.Exception.Message -cne 'cdp_disconnected') { throw }
+            # Cancellation can reach worker cleanup before the first retry.
+            $streak=1+[int]$context.Job['SnapshotReconnectStreak']
+            $context.Job['SnapshotReconnectStreak']=$streak
             Assert-BridgeActive $context
-            $streak=[int]$context.Job['SnapshotReconnectStreak']
+            if ($_.Exception.Data['BridgeSubreason'] -ceq 'tab_absent') { throw }
             $total=[int]$context.Job['SnapshotReconnects']
-            if ($streak -ge 3 -or $total -ge 8) { throw }
-            $context.Job['SnapshotReconnectStreak']=$streak+1
+            if ($streak -gt 3 -or $total -ge 8) { throw }
             $context.Job['SnapshotReconnects']=$total+1
             for ($i=0; $i -lt 5; $i++) {
                 Start-Sleep -Milliseconds 50
                 Assert-BridgeActive $context
             }
-            Restore-BridgeTabSocket
-            Assert-BridgeActive $context
+            $restore=$true
             continue
         }
         $context.Job['SnapshotReconnectStreak']=0
@@ -61,9 +67,11 @@ function Read-BridgeResponseSnapshot {
     }
 }
 
-function Wait-BridgeResponse($Request,$Before) {
+function Wait-BridgeResponse($Request,$Before,$Model=$null) {
     $previous=''
     $previousTool=''
+    $previousActivity=''
+    $activityChanged=[Diagnostics.Stopwatch]::StartNew()
     $changed=[Diagnostics.Stopwatch]::StartNew()
     $stable=[Diagnostics.Stopwatch]::StartNew()
     $reloaded=$false
@@ -74,8 +82,24 @@ function Wait-BridgeResponse($Request,$Before) {
         $snapshot=Read-BridgeResponseSnapshot
         $text=$snapshot.text
         if ($snapshot.users -le $Before.users -and $text -ceq $Before.text) { $text='' }
-        if ($Request.artifacts.enabled -and $snapshot.users -gt $Before.users -and $snapshot.toolText -cne $previousTool) {
-            $previousTool=$snapshot.toolText
+        $newTurn=$snapshot.users -gt $Before.users
+        $activityHash=''
+        $activityLen=0
+        if ($snapshot -is [hashtable]) {
+            $activityHash=$snapshot['activityHash']
+            $activityLen=$snapshot['activityLen']
+        } elseif ($snapshot.PSObject.Properties['activityHash']) {
+            $activityHash=$snapshot.activityHash
+            $activityLen=$snapshot.activityLen
+        }
+        if ($newTurn -and $activityHash -cne $previousActivity) {
+            $previousActivity=$activityHash
+            $activityChanged.Restart()
+        }
+        $toolText=if ($snapshot -is [hashtable]) { [string]$snapshot['toolText'] }
+            elseif ($snapshot.PSObject.Properties['toolText']) { [string]$snapshot.toolText }
+        if ($newTurn -and $toolText -cne $previousTool) {
+            $previousTool=$toolText
             $changed.Restart()
             $stable.Restart()
         }
@@ -85,7 +109,7 @@ function Wait-BridgeResponse($Request,$Before) {
             $stable.Restart()
             $previous=$text
         }
-        if ($snapshot.limit) { throw 'model_limit' }
+        if ($snapshot.limit -and $Model -cne 'Auto') { throw 'model_limit' }
         if ($snapshot.security) { throw 'security_check' }
         if ($snapshot.blocked) { throw 'service_busy' }
         $markerMatched=$marker -and $text -and (Find-BridgeEndMarker $text $marker) -ge 0
@@ -93,7 +117,7 @@ function Wait-BridgeResponse($Request,$Before) {
         elseif ($stable.ElapsedMilliseconds -ge $limits.stableMs) {
             if ($snapshot.refused) { throw 'refused' }
             if ($snapshot.truncated) { throw 'truncated' }
-            if (!$text -and !$marker -and $previousTool -and $snapshot.users -gt $Before.users) {
+            if ($Request.artifacts.enabled -and !$text -and !$marker -and $previousTool -and $snapshot.users -gt $Before.users) {
                 $parts=@{}
                 $blocks=@(Read-BridgeGzipBlocks $previousTool $Request.artifacts.gzb64Prefixes $parts)
                 if ($blocks.Count -or $parts.Count) { return $snapshot }
@@ -102,13 +126,22 @@ function Wait-BridgeResponse($Request,$Before) {
         }
         $incomplete=$marker -and $text -and !$snapshot.busy -and !$snapshot.progress -and
             !$markerMatched -and $stable.Elapsed.TotalSeconds -ge $limits.incompleteStopSec
-        if ($incomplete -or $changed.Elapsed.TotalSeconds -ge $limits.stallSec) {
+        $generating=$snapshot.busy -or $snapshot.progress -or
+            ($newTurn -and !$text -and $activityLen -gt 0 -and $activityChanged.Elapsed.TotalSeconds -lt $limits.stallSec)
+        $quiet=$changed.Elapsed.TotalSeconds
+        $stuck=[double]$limits.stuckSec
+        $stalled=if ($generating) {
+            $quiet -ge $stuck -and ($activityChanged.Elapsed.TotalSeconds -ge $stuck -or
+                $quiet -ge [Math]::Min([double]$limits.totalSec,3.0*$stuck))
+        } else { $quiet -ge $limits.stallSec }
+        if ($incomplete -or $stalled) {
             if ($reloaded -or !$snapshot.conversation) {
                 if ($incomplete) { throw 'truncated' }
                 throw 'stall_timeout'
             }
             Restart-BridgeConversation
             $reloaded=$true
+            $activityChanged.Restart()
             $changed.Restart()
             $stable.Restart()
         }

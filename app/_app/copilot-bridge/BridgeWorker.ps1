@@ -73,15 +73,37 @@ function Sync-BridgeModels {
 
 function Invoke-BridgeTurn($Job) {
     $r=$Job.Request
+    $hasNonAuto=@($r.modelCandidates | Where-Object { $_ -cne 'Auto' }).Count -gt 0
+    $session.ImplicitModel=[bool]$r['implicitModel']
     $dir=Join-Path $Options.Temp $Job.View.jobId
     $view=$Job.View
     $reply=$null
     $delivered=[Collections.Generic.List[string]]::new()
     $status='failed'
+    $lastUnavailable=$null
+    $subreason=$null
+    $diagnostic=$null
     try {
         Assert-BridgeActive $context
         if ($session['ResumePending'] -or ($Slot.Warm -and $Shared.Browser.Child.HasExited)) { $Slot.Warm=$false }
-        if (!$Slot.Warm) {
+        if ($r['agentUrl']) {
+            $Slot.Warm=$false
+            Initialize-BridgeBrowser
+            $session.InitialUrl=$r.agentUrl
+            $session.Agent=$true
+            $session.Models=@()
+            $session.ModelsScanned=$false
+            Open-AgentChat $session.InitialUrl -SkipAuto:$hasNonAuto
+            if ($hasNonAuto -and !$session.ModelsScanned) {
+                try { Select-BridgeModel Auto -Discover -ForceScan }
+                catch {
+                    if ($_.Exception.Message -ne 'model_unavailable' -or !$r['fallbackOnLimit'] -or
+                        $r.modelCandidates -cnotcontains 'Auto') { throw }
+                }
+            }
+            $session.NeedsStop=$session.ResetInput=$false
+            $Shared.State='ready'
+        } elseif (!$Slot.Warm) {
             Initialize-BridgeTab
             if ($Job.Chat -and !$Job.Chat.ResumeUrl) {
                 if ($session['ResumePending']) { Resume-BridgeConversation $session.ResumePending }
@@ -99,37 +121,48 @@ function Invoke-BridgeTurn($Job) {
         $view.stage='processing'
         $tried=@{}
         $sawLimit=$false
-        if (($r.modelCandidates -ne 'Auto') -and !$Shared.ModelsScanned) { Sync-BridgeModels }
+        if (!$session['Agent'] -and $hasNonAuto -and !$Shared.ModelsScanned) { Sync-BridgeModels }
         foreach ($token in $r.modelCandidates) {
             Assert-BridgeActive $context
-            $model=Resolve-BridgeModelName $token $Shared['Models']
+            $modelList=if ($session['Agent']) { $session['Models'] } else { $Shared['Models'] }
+            $model=Resolve-BridgeModelName $token $modelList
+            $session.ImplicitModel=[bool]$r['implicitModel'] -or
+                ($model -ceq 'Auto' -and $tried.Count -gt 0 -and $r['fallbackOnLimit'])
             if ($tried.ContainsKey($model)) { continue }
             $tried[$model]=$true
             $view.modelUsed=$model
-            $until=$Shared.Limits[$model]
-            if ($until -and [datetime]::Parse($until).ToUniversalTime() -gt [datetime]::UtcNow) {
-                $sawLimit=$true
-                if ($r['fallbackOnLimit']) { continue }
-                throw 'model_limit'
+            if ($model -cne 'Auto') {
+                $until=$Shared.Limits[$model]
+                if ($until -and [datetime]::Parse($until).ToUniversalTime() -gt [datetime]::UtcNow) {
+                    $sawLimit=$true
+                    if ($r['fallbackOnLimit']) { continue }
+                    throw 'model_limit'
+                }
             }
             try {
                 $reply=Invoke-Job $r $model
                 break
             } catch {
-                if ($_.Exception.Message -eq 'model_unavailable' -and $r['fallbackOnLimit']) { continue }
+                if ($_.Exception.Message -eq 'model_unavailable' -and $r['fallbackOnLimit']) {
+                    $lastUnavailable=$_.Exception
+                    continue
+                }
                 if ($_.Exception.Message -ne 'model_limit') { throw }
                 $sawLimit=$true
-                [Threading.Monitor]::Enter($Shared.Limits.SyncRoot)
-                try {
-                    $Shared.Limits[$model]=[datetime]::UtcNow.AddMinutes(30).ToString('o')
-                    Write-BridgeState $Shared.Cache (ConvertTo-Json -InputObject $Shared.Limits -Compress)
-                } finally { [Threading.Monitor]::Exit($Shared.Limits.SyncRoot) }
+                if ($model -cne 'Auto') {
+                    [Threading.Monitor]::Enter($Shared.Limits.SyncRoot)
+                    try {
+                        $Shared.Limits[$model]=[datetime]::UtcNow.AddMinutes(30).ToString('o')
+                        Write-BridgeState $Shared.Cache (ConvertTo-Json -InputObject $Shared.Limits -Compress)
+                    } finally { [Threading.Monitor]::Exit($Shared.Limits.SyncRoot) }
+                }
                 if (!$r['fallbackOnLimit']) { throw }
                 Publish-BridgeProgress ''
             }
         }
         if (!$reply) {
             if ($sawLimit) { throw 'model_limit' }
+            if ($lastUnavailable) { throw $lastUnavailable }
             throw 'model_unavailable'
         }
         $result=Complete-BridgeReply $reply.text $r.completion
@@ -147,11 +180,16 @@ function Invoke-BridgeTurn($Job) {
         $status='succeeded'
     } catch {
         $code=$_.Exception.Message
+        $subreason=$_.Exception.Data['BridgeSubreason']
+        $diagnostic=$_.Exception.Data['BridgeDetail']
         if ($code -in 'signin_required','untrusted_origin') { $Shared.State=$code }
         if ($code -notin 'signin_required','untrusted_origin','model_limit','model_unavailable','timeout','stall_timeout','cancelled',
             'input_failed','send_failed','upload_failed','artifact_missing','invalid_artifact','service_busy','security_check','cdp_error','cdp_disconnected',
             'refused','truncated','profile_in_use','chat_not_ready','edge_missing') { $code='worker_error' }
     } finally {
+        $session.Remove('Models')
+        $session.Remove('ModelsScanned')
+        $session.Remove('ImplicitModel')
         [Threading.Monitor]::Enter($Job.SyncRoot)
         try {
             $Job.Finishing=$true
@@ -162,8 +200,12 @@ function Invoke-BridgeTurn($Job) {
             if ($Slot.Warm -and $code -in 'cancelled','stall_timeout','timeout') {
                 $context.Clock.Last=[datetime]::UtcNow
                 $context.Clock.End=$context.Clock.Last.AddSeconds(45)
-                try { Stop-Running }
-                catch { $session.NeedsStop=$true }
+                # Stop-Running can reopen a lost tab during interrupted snapshot recovery.
+                if ($Job['SnapshotReconnectStreak']) { $session.NeedsStop=$true }
+                else {
+                    try { Stop-Running }
+                    catch { $session.NeedsStop=$true }
+                }
             }
             $Slot.Retain=$Job.SessionId -and $code -in 'cancelled','stall_timeout','timeout','model_limit','service_busy','security_check','input_failed','cdp_disconnected','artifact_missing','truncated'
             if ($Job.SessionId -and $view['stage'] -eq 'artifacts' -and $code -in 'invalid_artifact','worker_error' -and
@@ -175,6 +217,8 @@ function Invoke-BridgeTurn($Job) {
             Remove-BridgeDirectory $dir
         }
         if (!$Job.SessionId) { $Slot.Warm=$false }
+        $session.Remove('InitialUrl')
+        $session.Remove('Agent')
         $final=$view.Clone()
         if ($status -eq 'succeeded') {
             $final.replyText=$result.text
@@ -191,6 +235,10 @@ function Invoke-BridgeTurn($Job) {
                 $final.charCount=$Job.LastPartial.Length
             }
             $final.error=@{code=$code;message=(Get-BridgeMessage $code)}
+            if (Test-BridgeSubreason $code $subreason) {
+                $final.error.detail=@{subreason=$subreason}
+                $final.error.detail+=ConvertTo-BridgeFailureDetail $subreason $diagnostic
+            }
             $final.completionInfo=@{endMarkerMatched=$false;refused=($code -eq 'refused')
                 truncated=($code -in 'truncated','stall_timeout','timeout');finishReason=$code}
         }

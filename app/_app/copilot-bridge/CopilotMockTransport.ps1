@@ -16,6 +16,23 @@ function Start-Warmup {
     Write-BridgeEvent child
 }
 
+function Open-AgentChat($Url,[switch]$SkipAuto) {
+    Close-BridgeTab
+    Write-BridgeEvent newTab
+    $session.Url=$Url
+    if ($env:COPILOT_BRIDGE_MOCK_AGENT_LANDING) {
+        $routes=ConvertFrom-Json -InputObject $env:COPILOT_BRIDGE_MOCK_AGENT_LANDING
+        $landing=$routes.PSObject.Properties[$Url]
+        if ($landing -and $landing.Name -ceq $Url) { $session.Url=$landing.Value }
+    }
+    $session.Origin=Assert-BridgeAgentLanding $Url $session.Url
+    if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -eq 'model-family') {
+        $session.Models=@('Auto','GPT-6.2','GPT-6.2 Sol','Opus 5.5','Sonnet 5.5','Think Deeper')
+    } else { $session.Models=@('Auto','Limited') }
+    $session.ModelsScanned=$true
+    Write-BridgeEvent agentOpen
+}
+
 function Open-NewChat {
     $url=if ($Shared['MockSignedIn']) { $BridgeOrigins[0] } else { $env:COPILOT_BRIDGE_MOCK_ORIGIN }
     if (!$url) { $url=$BridgeOrigins[0] }
@@ -64,10 +81,16 @@ function Get-BridgeSnapshot {
 }
 
 function Invoke-Job($Request,$Model) {
-    if ($Model -notin $Shared.Models) { throw 'model_unavailable' }
+    $available=if ($session['Agent']) { $session.Models } else { $Shared.Models }
+    if ($Model -notin $available) { throw (New-BridgeFailure model_unavailable model_not_in_menu) }
     if ($Request.prompt -eq 'mock:broken') { throw 'cdp_disconnected' }
     Save-BridgeConversation $session.Url
     Write-BridgeEvent submit
+    if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -eq 'input-detail') {
+        throw (New-BridgeFailure input_failed focus_not_editor @{stage='focus';plusState='ready';pageKind='chat'
+            composerReady=$true;lexicalReady=$true;selectedModel=$true;activeIsEditor=$false;hasFocus=$true
+            attempts=20;elapsedMs=2004;before=0;expected=198;firstDiff=-1;text='synthetic-private';note='https://invalid.test/x'})
+    }
     if ($Request.prompt -in 'mock:service_busy','mock:input_failed') { throw $Request.prompt.Substring(5) }
     if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -eq 'model-limit' -and $Model -eq 'Limited') { throw 'model_limit' }
     if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -eq 'model-family' -and $Model -in ($env:COPILOT_BRIDGE_MOCK_LIMITED -split ',')) { throw 'model_limit' }
@@ -83,7 +106,7 @@ function Invoke-Job($Request,$Model) {
         'echo-input' { $Request.text }
         default { if ($env:COPILOT_BRIDGE_MOCK_REPLY) { $env:COPILOT_BRIDGE_MOCK_REPLY } else { '{"ok":true}' } }
     }
-    $reply=Wait-BridgeResponse $Request @{text='';users=($session.Turns-1)}
+    $reply=Wait-BridgeResponse $Request @{text='';users=($session.Turns-1)} $Model
     Write-BridgeEvent complete
     $reply
 }
@@ -92,4 +115,8 @@ function Dispose {
     $Shared.Browser.Child=$null
 }
 function Stop-Running { Write-BridgeEvent stop }
-function Close-BridgeTab { $session.Text=$null; $session.Turns=0; $session.ConversationUrl=$null }
+function Close-BridgeTab {
+    if ($session['Url']) { Write-BridgeEvent closeTab }
+    $session.Url=$session.Text=$session.ConversationUrl=$null
+    $session.Turns=0
+}

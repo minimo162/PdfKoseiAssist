@@ -68,7 +68,7 @@ function Test-ReviewTurn($Worker,$Mode,$Turn) {
     if (!$result.ok -or !$result.sent -or ($result.json | ConvertFrom-Json).packet_id -cne 'P1') { throw 'review result' }
     if (!$raw.Equals($job.prompt) -or $job.promptMode -cne 'raw' -or !$trace.last.replyText.Equals($raw.Substring(0,$raw.Length-$marker.Length-1))) { throw 'raw round trip' }
     if ($job.completion.endMarker -cne $marker -or $false -ne $job.completion.appendEndMarkerInstruction -or
-        $job.completion.PSObject.Properties['timeouts']) { throw 'completion options' }
+        ($job.completion.timeouts | ConvertTo-Json -Compress) -cne '{"stuckSec":180}') { throw 'completion options' }
     if ($Mode -eq 'Reuse') {
         if ($job.attachments) { throw 'Reuse attached again' }
     } else {
@@ -153,7 +153,7 @@ function Test-PartialReview($Code,$Stable,$Stall) {
     $mockTimeouts=@{incompleteStopSec=$Stable;stallSec=$Stall}
     $cut=$answer.Substring(0,$answer.Length-1)
     $result=Invoke-KoseiCopilotReviewRequest -Settings $cfg -Page $workers[0] -ChatMode New -Prompt $cut -Marker "KOSEI_END_$Code" -ExpectedPacketId P1 -ExpectedPages @(1)
-    if ($trace.jobs[-1].completion.PSObject.Properties['timeouts']) { throw 'partial timeout settings' }
+    if ($trace.jobs[-1].completion.timeouts.stuckSec -ne 180) { throw 'partial timeout settings' }
     if ($trace.last.error.code -ne $Code -or $trace.last.partialText -cne $cut -or !$result.ok) { throw "partial $Code" }
     $parsed=$result.json | ConvertFrom-Json
     if ($parsed.findings.Count -ne 1 -or $parsed.findings[0].quote -cne '確認しまた' -or $parsed.findings[0].suggestion -cne '確認しました') { throw 'lost correction' }
@@ -395,15 +395,30 @@ try {
     if (!$Borrowed) {
         # A non-resident host can exit before health responds. Exercise a still-running owner separately.
         & {
+            $activeLeases=$false
             $calls=[Collections.Generic.List[string]]::new()
             function Invoke-BridgeHttp($Connection,$Method,$Route,$Body) {
                 $calls.Add("$Method $Route")
+                if ($activeLeases -and $Route -eq 'shutdown') {
+                    $failure=[Exception]::new('HTTP 409')
+                    $failure.Data['BridgeStatusCode']=409
+                    $failure.Data['BridgeErrorCode']='active_leases'
+                    throw $failure
+                }
                 if ($Route -eq 'health') { return @{ok=$true;leases=0} }
                 return @{ok=$true}
             }
             $script:KoseiBridgeState.Connection=@{owned=$true;pid=$PID;startTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime();leaseId='mock'}
             Close-KoseiBridgeConnection
             if (($calls -join ',') -ne 'POST release,GET health,POST shutdown') { throw 'owned shutdown sequence' }
+
+            $calls.Clear()
+            $activeLeases=$true
+            $script:KoseiBridgeState.Connection=@{owned=$true;pid=$PID;startTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime();leaseId='mock'}
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            Close-KoseiBridgeConnection
+            if ($timer.Elapsed.TotalSeconds -ge 5) { throw 'waited on active leases' }
+            if (($calls -join ',') -ne 'POST release,GET health,POST shutdown') { throw 'active leases shutdown sequence' }
         }
         foreach ($case in 'OwnerFirst','Reconnect') {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -AppRoot $AppRoot -Scenario $case

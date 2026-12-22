@@ -1,5 +1,6 @@
 ﻿[CmdletBinding()]
 param(
+    [Parameter(Mandatory)][string]$ClientName,
     [ValidateRange(0,65535)][int]$Port=0,
     [string]$EdgeProfileDir,
     [string]$StateDir,
@@ -15,9 +16,8 @@ Set-StrictMode -Version 2.0
 if ($Transport -eq 'mock' -and $env:COPILOT_BRIDGE_ALLOW_MOCK -cne '1') { exit 2 }
 . "$PSScriptRoot\BridgeCommon.ps1"
 . "$PSScriptRoot\CopilotBridgeServer.ps1"
-if (!$StateDir) { $StateDir=$BridgeStateDefault }
-if (!$EdgeProfileDir) { $EdgeProfileDir=$BridgeProfileDefault }
-$StateDir=[IO.Path]::GetFullPath($StateDir)
+$paths=Resolve-BridgeClientPaths $ClientName $StateDir $EdgeProfileDir
+$StateDir=$paths.StateDir
 $name=Get-BridgeMutexName $StateDir
 $mutex=[Threading.Mutex]::new($false,$name)
 $locked=$false
@@ -31,7 +31,8 @@ try {
     $instance=$name.Substring($name.IndexOf('\')+1)
     $temp=[IO.Path]::Combine([IO.Path]::GetTempPath(),'copilot-bridge',$instance)
     Remove-BridgeDirectory $temp
-    $options=@{StateDir=$StateDir;Profile=[IO.Path]::GetFullPath($EdgeProfileDir);Transport=$Transport
+    $options=@{ClientName=$ClientName;ClientKey=$paths.ClientKey
+        StateDir=$StateDir;Profile=$paths.EdgeProfileDir;Transport=$Transport
         MaxAttachmentBytes=([long]$MaxAttachmentMiB * 1MB)
         PoolSize=$PoolSize;SessionIdleSec=$SessionIdleSec;JobTtlSec=$JobTtlSec;Temp=$temp;Group=[CopilotBridge.JobObject]::new()}
     try { Start-BridgeServer $options $Port $Resident }
