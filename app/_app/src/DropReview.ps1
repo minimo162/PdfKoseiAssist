@@ -178,7 +178,7 @@ function Invoke-KoseiDropReview {
         $isolatedVerification = $env:PDF_KOSEI_VERIFY_MODE -in 'fast','live' -and $Shared.NoTray
         $singleLiveTurn = $isolatedVerification -and $env:PDF_KOSEI_VERIFY_MODE -eq 'live'
         $startAction = if ($singleLiveTurn -and $refIndex -ge 0) {
-            'window.__koseiAutomation.startConsistency({sectionWidth:1, overlap:0, combined:true, profile:"consistency1"})'
+            'window.__koseiAutomation.startConsistency({sectionWidth:1, overlap:0, combined:true, noRef:false, profile:"consistency1"})'
         } elseif ($japaneseOnly) { 'window.__koseiAutomation.startDocumentCheck()' }
         elseif ($singleLiveTurn) { 'window.__koseiAutomation.startProofread({samples:1})' }
         else { 'window.__koseiAutomation.startFull()' }
@@ -316,7 +316,11 @@ function Invoke-KoseiDropReview {
                 try{$null=Invoke-DropHttp '/api/review/recoverable/ack' 'POST' '{}'}catch{Write-KoseiLog "drop id=$id releasing retained result failed: $($_.Exception.Message)" 'WARN';Start-Sleep -Milliseconds 500}
             }
         }
-        if($ownedServer -and $url){try{$null=Invoke-DropHttp '/__shutdown' 'POST' $shutdownBody}catch{
+        $shutdownAccepted=$false
+        if($ownedServer -and $url){try{
+            $null=Invoke-DropHttp '/__shutdown' 'POST' $shutdownBody
+            $shutdownAccepted=$true
+        }catch{
             $reason=[string]$_.ErrorDetails.Message;if(!$reason){$reason=[string]$_.Exception.Message}
             $statusCode=0;try{$statusCode=[int]$_.Exception.Response.StatusCode}catch{}
             $isConflict=($statusCode -eq 409) -or ($reason -match '\b409\b|Conflict')
@@ -329,6 +333,11 @@ function Invoke-KoseiDropReview {
                 }
             }
         }}
+        if($shutdownAccepted -and $process){
+            try{
+                if(!$process.WaitForExit(15000)){Write-KoseiLog "drop id=$id server still running 15s after shutdown" 'WARN'}
+            }catch{Write-KoseiLog "drop id=$id server exit wait failed: $($_.Exception.Message)" 'WARN'}
+        }
         if($ownedServer -and !$url -and $process -and $process.Id -gt 0 -and !$process.HasExited){try{Stop-Process -Id $process.Id -ErrorAction Stop}catch{}}
         if($process -and (($process -is [IDisposable]) -or ($null -ne $process.PSObject.Methods['Dispose']))){try{$process.Dispose()}catch{}}
         if($success -and $session){

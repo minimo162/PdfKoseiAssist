@@ -127,6 +127,8 @@ function Start-Process {
         [IO.File]::WriteAllText($path,'http://127.0.0.1:60001/')
         (Get-Item -LiteralPath $path).LastWriteTime=(Get-Date).AddSeconds(1)
         $proc=[pscustomobject]@{HasExited=$false;Id=43210}
+        $script:waitMs=0
+        $proc|Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $script:waitMs+=$ms; return $true }
         $proc|Add-Member -MemberType ScriptMethod -Name Dispose -Value { $script:processDisposed++ }
         return $proc
     }
@@ -152,6 +154,14 @@ try {
     if($script:calls -notcontains 'Target.closeTarget'){throw 'Owned app target was not closed'}
     $load=@($script:calls|Where-Object{$_ -like '*loadTarget*'})[0]
     if($load -notlike '*input/2*'){throw 'Reversed Japanese/English assignment failed'}
+    $previousMode=$env:PDF_KOSEI_VERIFY_MODE
+    try{
+        $env:PDF_KOSEI_VERIFY_MODE='live'
+        $script:poll=0;$script:calls.Clear();$script:shared=New-Shared
+        Invoke-KoseiDropReview $paths $script:shared
+        if($script:shared.ExitCode -ne 0){throw ('Paired verification failed: '+$script:shared.Error)}
+        if($script:calls -notcontains 'window.__koseiAutomation.startConsistency({sectionWidth:1, overlap:0, combined:true, noRef:false, profile:"consistency1"})'){throw 'Paired verification must explicitly enable the reference'}
+    }finally{$env:PDF_KOSEI_VERIFY_MODE=$previousMode}
     # 日本語のPDFだけなら、英文として校正せず、文書全体の点検（日本語の整合性チェック）を始める。
     $script:detected='日本語';$script:poll=0;$script:calls.Clear();$script:shared=New-Shared
     Invoke-KoseiDropReview @($paths[0]) $script:shared
@@ -202,6 +212,7 @@ try {
     $script:noServer=$true;$script:serverLaunched=$false;$script:poll=0;$script:retained=2;$script:shutdownAccepted=0;$script:shutdownRejected=0;$script:processDisposed=0;$script:stoppedPids.Clear();$script:shared=New-Shared
     Invoke-KoseiDropReview $paths $script:shared -PollIntervalMs 50
     if($script:shared.ExitCode -ne 0){throw ('Owned server run failed: '+$script:shared.Error)}
+    if($script:waitMs -ne 15000){throw "Expected 15s exit wait after accepted shutdown"}
     if($script:retained -ne 0 -or $script:shutdownAccepted -ne 1 -or $script:shutdownRejected -ne 0){throw ('Owned server was not stopped after a successful run: retained='+$script:retained+' accepted='+$script:shutdownAccepted+' rejected='+$script:shutdownRejected)}
     if($script:processDisposed -ne 1 -or $script:stoppedPids.Count -ne 0){throw ('Owned server process cleanup mismatch: disposed='+$script:processDisposed+' stopped='+$script:stoppedPids.Count)}
 
@@ -223,6 +234,7 @@ try {
     $script:serverLaunched=$false;$script:poll=0;$script:cancelRun=$true;$script:checkpointPoll=0;$script:retained=1;$script:shutdownRejected=0;$script:processDisposed=0;$script:stoppedPids.Clear();$script:shared=New-Shared
     Invoke-KoseiDropReview $paths $script:shared -PollIntervalMs 50
     $script:retained=0
+    if($script:waitMs -ne 0){throw "Unexpected exit wait after 409"}
     if($script:shutdownRejected -ne 1 -or $script:stoppedPids.Count -ne 0 -or $script:processDisposed -ne 1){throw ('409 shutdown rejection must retain server and still dispose handle: rejected='+$script:shutdownRejected+' stopped='+$script:stoppedPids.Count+' disposed='+$script:processDisposed)}
 
     $script:serverLaunched=$false;$script:poll=0;$script:cancelRun=$true;$script:checkpointPoll=0;$script:shutdownError='The operation has timed out';$script:processDisposed=0;$script:stoppedPids.Clear();$script:shared=New-Shared
