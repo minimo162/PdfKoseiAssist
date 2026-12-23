@@ -56,6 +56,8 @@ function Open-NewChat {
     while ([datetime]::UtcNow -lt $until) { Assert-BridgeActive $context; Start-Sleep -Milliseconds 20 }
 }
 
+function Select-BridgeModel($Name) { Write-BridgeEvent selectModel }
+
 function Resume-BridgeConversation($Url) {
     $session.Url=$Url
     Write-BridgeEvent resume

@@ -5,10 +5,10 @@
     @{Port=[int]$lines[0];Path=$lines[1]}
 }
 
-function Connect-BridgeSocket($Port,$Path) {
+function Connect-BridgeSocket($Port,$Path,[int]$TimeoutMs=5000) {
     $socket=[Net.WebSockets.ClientWebSocket]::new()
     $socket.Options.Proxy=$null
-    $cancel=[Threading.CancellationTokenSource]::new(5000)
+    $cancel=[Threading.CancellationTokenSource]::new($TimeoutMs)
     try {
         $null=$socket.ConnectAsync([uri]"ws://127.0.0.1:$Port$Path",$cancel.Token).GetAwaiter().GetResult()
         $socket
@@ -176,16 +176,24 @@ function Get-BridgeSigninStatus([switch]$InitialWait) {
     $status
 }
 
+function Update-BridgeTaskbar {
+    # 表示の調整だけに失敗しても、会話やサインインは継続する。
+    try { $null=$Options.Group.UpdateTaskbar($session.Browser.Child) }
+    catch { Write-Verbose 'Taskbar update skipped' }
+}
+
 function Show-BridgeWindow {
     New-BridgeTab
     $null=Invoke-BridgeBrowserCdp Browser.setWindowBounds @{windowId=$session.WindowId;bounds=@{left=100;top=100}}
+    Update-BridgeTaskbar
     $null=Invoke-BridgeCdp Page.bringToFront @{}
-    Open-BridgePage ($BridgeOrigins[0]+'/chat')
+    Open-BridgePage $BridgeChatUrl
 }
 
 function Hide-BridgeWindow {
     if ($session['WindowId']) {
         $null=Invoke-BridgeBrowserCdp Browser.setWindowBounds @{windowId=$session.WindowId;bounds=@{left=-32000;top=-32000}}
+        Update-BridgeTaskbar
     }
 }
 
@@ -223,7 +231,8 @@ function Start-Warmup {
     try {
         $file=[IO.Path]::Combine($Options.Profile,'DevToolsActivePort')
         $before=[IO.File]::GetLastWriteTimeUtc($file)
-        $arguments='--user-data-dir="{0}" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check --disable-background-mode --window-position=-32000,-32000 --window-size=1280,900 about:blank' -f $Options.Profile.TrimEnd('\')
+        # 見えないページの優先度を下げさせない。下がると、CPU が混んだときに応答が十数秒止まって接続が切れる。
+        $arguments='--user-data-dir="{0}" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check --disable-background-mode --hide-crash-restore-bubble --disable-extensions --disable-sync --disable-renderer-backgrounding --window-position=-32000,-32000 --window-size=1280,900 about:blank' -f $Options.Profile.TrimEnd('\')
         $browser.Child=$Options.Group.Start($binary,$arguments)
         do {
             Assert-BridgeActive $context
@@ -234,6 +243,7 @@ function Start-Warmup {
             catch { if ($_.Exception.Message -ne 'cdp_disconnected') { throw } }
         } while ($true)
         $browser.Socket=Connect-BridgeSocket $endpoint.Port $endpoint.Path
+        Update-BridgeTaskbar
     } catch {
         try { Dispose }
         catch { Write-Warning 'Edge cleanup failed' }
@@ -241,16 +251,41 @@ function Start-Warmup {
     }
 }
 
-function Dispose {
-    $browser=$session.Browser
+function Stop-BridgeBrowser($Browser,[int]$TimeoutMs=3000) {
     try {
-        if ($browser.Socket) { $browser.Socket.Dispose() }
-        if ($browser.Child) {
-            if (!$browser.Child.HasExited) { $browser.Child.Kill(); $null=$browser.Child.WaitForExit(5000) }
-            $browser.Child.Dispose()
+        if ($Browser.Child -and !$Browser.Child.HasExited) {
+            if ($Browser.Socket) {
+                $timer=[Diagnostics.Stopwatch]::StartNew()
+                $Browser.Deadline=[datetime]::UtcNow.AddMilliseconds($TimeoutMs)
+                try {
+                    if ($Browser.Socket.State -ne 'Open') {
+                        $Browser.Socket.Dispose()
+                        $endpoint=Get-BridgeEndpoint
+                        $Browser.Socket=Connect-BridgeSocket $endpoint.Port $endpoint.Path 1000
+                    }
+                    $null=Send-BridgeCdpCommand $Browser Browser.close @{}
+                } catch { Write-Verbose 'Browser close reply unavailable' }
+                $left=[Math]::Max(0,$TimeoutMs-$timer.ElapsedMilliseconds)
+                $null=$Browser.Child.WaitForExit([int]$left)
+            }
+            if (!$Browser.Child.HasExited) {
+                try { $Browser.Child.Kill() } catch { if (!$Browser.Child.HasExited) { throw } }
+                $null=$Browser.Child.WaitForExit(2000)
+            }
         }
     } finally {
-        $browser.Child=$browser.Socket=$null
+        try { if ($Browser.Socket) { $Browser.Socket.Dispose() } }
+        finally {
+            if ($Browser.Child) { $Browser.Child.Dispose() }
+            $Browser.Child=$Browser.Socket=$null
+            $Browser.Remove('Deadline')
+        }
+    }
+}
+
+function Dispose {
+    try { Stop-BridgeBrowser $session.Browser }
+    finally {
         Exit-BridgeEdgeProfile $Options.Profile
         $Shared.ProfileLock='free'
     }
@@ -285,12 +320,14 @@ function Initialize-BridgeSocket($Port) {
 function New-BridgeTab {
     $session.Target=(Invoke-BridgeBrowserCdp Target.createTarget @{url='about:blank';newWindow=$true;background=$true}).targetId
     try {
+        Update-BridgeTaskbar
         $session.WindowId=(Invoke-BridgeBrowserCdp Browser.getWindowForTarget @{targetId=$session.Target}).windowId
         $null=Invoke-BridgeBrowserCdp Browser.setWindowBounds @{windowId=$session.WindowId;bounds=@{windowState='normal'}}
         $offset=-32000+48*$Slot.Index
         $null=Invoke-BridgeBrowserCdp Browser.setWindowBounds @{windowId=$session.WindowId;bounds=@{
             left=$offset;top=$offset;width=1280;height=900
         }}
+        Update-BridgeTaskbar
         Initialize-BridgeSocket (Get-BridgeEndpoint).Port
     } catch {
         Close-BridgeTab
@@ -353,7 +390,7 @@ function Connect-BridgeTab {
     if ($session['Agent']) { Open-BridgeAgentPage $session.InitialUrl }
     elseif ($session['ConversationUrl']) { Resume-BridgeConversation $session.ConversationUrl }
     else {
-        Open-BridgePage ($BridgeOrigins[0]+'/chat')
+        Open-BridgePage $BridgeChatUrl
         Wait-BridgePage
     }
 }
@@ -406,11 +443,16 @@ function Open-NewChat {
     Close-BridgeTab
     New-BridgeTab
     $session.Selected='Auto'
-    Open-BridgePage ($BridgeOrigins[0]+'/chat')
+    Open-BridgePage $BridgeChatUrl
     Wait-BridgePage
     if (!(Invoke-BridgePage 'return fresh();')) {
         $null=Invoke-BridgePage 'const b=buttons.find(n=>n.dataset.testid==="new-chat-button"||/^(New chat|新しいチャット)/i.test(label(n)));if(b)b.click();return !!b;'
         while (!(Invoke-BridgePage 'return fresh();')) { Assert-BridgeActive $context; Start-Sleep -Milliseconds 150 }
+    }
+    $model=Get-BridgePreferredModel
+    if ($model -cne 'Auto') {
+        try { Select-BridgeModel $model; return }
+        catch { if ($_.Exception.Message -notin 'model_unavailable','model_limit') { throw } }
     }
     Select-BridgeModel Auto -Discover:(!$Shared.ModelsScanned)
 }

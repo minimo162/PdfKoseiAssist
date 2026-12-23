@@ -76,9 +76,9 @@ try {
         if ($bridgeFiles.Count -ne 17) { throw 'bridge file count' }
         $reader=[IO.StreamReader]::new($zip.GetEntry($appPrefix+'copilot-bridge/COPILOT_BRIDGE.SOURCE.txt').Open())
         try { $provenance=$reader.ReadToEnd() } finally { $reader.Dispose() }
-        if (!$provenance.Contains('v0.3.3') -or !$provenance.Contains('df873490a4c9ca15623d7b698295a227bd267c7b')) { throw 'bridge source revision' }
+        if (!$provenance.Contains('v0.3.4') -or !$provenance.Contains('a2569ab65feb92a767d633bf4d7ad42c003278fa')) { throw 'bridge source revision' }
         $upstream=Join-Path (Split-Path -Parent $repo) 'copilot-bridge'
-        $revision='df873490a4c9ca15623d7b698295a227bd267c7b'
+        $revision='a2569ab65feb92a767d633bf4d7ad42c003278fa'
         if (Test-Path -LiteralPath (Join-Path $upstream '.git')) {
             $sources=@(git -C $upstream ls-tree --name-only "${revision}:src")
             if ($LASTEXITCODE -or $sources.Count -ne 17) { throw 'cannot read pinned bridge tree' }

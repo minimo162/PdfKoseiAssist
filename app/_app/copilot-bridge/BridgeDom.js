@@ -805,7 +805,15 @@ function tray(names,remote,confirmed,individual,urls=[]){
 }
 function modelLimit(text) {
     const message=text.replace(/\s+/g,' ').replace(/usage limits?\s+apply|利用上限が適用されます/gi,'');
-    return /利用上限|上限に達し|usage limit|limit reached|out of messages|今週の[^。]*アクセスを使用しました|アクセスを使い切りました|現在[、,]?\s*Auto\s*を使用しています|used your\b[^\n]*?\baccess|switched to Auto/i.test(message);
+    return /利用上限|上限に達し|usage limit|limit reached|out of messages|(?:今週|今日|本日)の[^。]*アクセスを使用しました|アクセスを使い切りました|現在[、,]?\s*(?:Auto|オート|自動)\s*を使用しています|used your\b[^\n]*?\baccess|switched to Auto/i.test(message);
+}
+
+// 日次の上限は、返答の代わりに短い知らせの吹き出しだけが届く。
+// 上限の話題を扱う本物の返答と混ざらないよう、決まった二文だけの短い吹き出しに限る。
+// 吹き出しの文字には、前に「Copilot said:」、後ろに「フィードバックの共有」などの部品名が付く。
+function limitReply(n) {
+    const text=n.innerText.replace(/\s+/g,' ').trim();
+    return text.length<240&&/^(?:Copilot[^。]{0,20}? )?(?:今週|今日|本日)の[^。]*モデルへの[^。]*アクセスを使用しました。\s*別の[^。]*モデルを選択するか[^。]*。[^。]{0,40}$/.test(text);
 }
 
 function visibleBanners() {
@@ -823,7 +831,8 @@ function latest() {
     const user=all(userSel).at(-1);
     const after=n=>user&&!!(user.compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING);
     const banners=visibleBanners();
-    const limit=banners.some(n=>n.dataset.copilotBridgeStale!==n.innerText&&modelLimit(n.innerText));
+    const limit=banners.some(n=>n.dataset.copilotBridgeStale!==n.innerText&&modelLimit(n.innerText))||
+        all('[role=article]').some(n=>after(n)&&visible(n)&&limitReply(n));
     const security=banners.some(n=>/セキュリティ確認|security check/i.test(n.innerText));
     const blocked=banners.some(n=>/混雑|high demand/i.test(n.innerText));
     const refused=banners.some(n=>after(n)&&/policy violation|cannot assist|cannot help|ポリシー違反|対応できません/i.test(label(n)));

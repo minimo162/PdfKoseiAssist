@@ -76,6 +76,16 @@ function Resolve-BridgeAttachments($Files,$Plain,[long]$MaxAttachmentBytes) {
     }
 }
 
+function Set-BridgeModelOrder($Request) {
+    if ($BridgeModelPolicy -ceq 'app') { return }
+    $asked=@($Request['model'])+@($Request['modelCandidates']) | Where-Object { $_ -is [string] -and $_ -match '\bsonnet\b' }
+    foreach ($key in 'model','modelCandidates','fallbackOnLimit') { $Request.Remove($key) }
+    if ($BridgeModelPolicy -ceq 'all' -or $asked) {
+        $Request.modelCandidates=@('sonnet','Auto')
+        $Request.fallbackOnLimit=$true
+    }
+}
+
 function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     $r=Read-BridgeFields $Body prompt,promptMode,context,agentUrl,sessionId,leaseId,model,modelCandidates,fallbackOnLimit,attachments,allowPlainLinks,completion,artifacts
     if ($r['prompt'] -isnot [string] -or !$r['prompt'].Trim()) { throw 'invalid_job' }
@@ -102,6 +112,7 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     if ($t.ContainsKey('attachSec') -and ($t.attachSec -isnot [int] -or $t.attachSec -lt 10 -or $t.attachSec -gt 3600)) { throw 'invalid_job' }
     if ($a.ContainsKey('saveDir')) { $a.saveDir=Resolve-BridgeSaveDirectory $a.saveDir }
     if ($c.ContainsKey('endMarker') -and ($c['endMarker'] -isnot [string] -or !$c['endMarker'].Trim() -or $c['endMarker'] -match '[\r\n]')) { throw 'invalid_job' }
+    Set-BridgeModelOrder $r
     $r['implicitModel']=!$r.ContainsKey('model') -and !$r.ContainsKey('modelCandidates')
     if ($r.ContainsKey('modelCandidates')) {
         if ($r.ContainsKey('model') -or !$r['modelCandidates'].Length) { throw 'invalid_job' }

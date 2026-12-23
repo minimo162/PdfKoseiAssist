@@ -26,10 +26,13 @@ function Invoke-BridgeModelPage($Script,$Data=@{},$Stage='focus',$Info=@{}) {
         $page=Invoke-BridgePage -UserGesture -Data $argsData -Script $Script
         if ($null -eq $page -or !$page.PSObject.Properties['state'] -or $page.state -cne 'model') { return $page }
         if (!$modelStart) { $modelStart=[Diagnostics.Stopwatch]::StartNew() }
+        # ここはまだ送信前。次の候補で続けるときに、入れかけの本文を残さない。
+        if ($page.modelError -cin 'limited','unavailable') { $session.ResetInput=$true }
         if ($page.modelError -ceq 'limited') { throw 'model_limit' }
         if ($page.modelError -ceq 'unavailable') { throw (New-BridgeFailure model_unavailable $page.modelReason) }
         if ($modelStart.ElapsedMilliseconds -ge $BridgeInputTiming.ModelMs) {
             $Info.elapsedMs=$modelStart.ElapsedMilliseconds
+            $session.ResetInput=$true
             throw (New-BridgeInputFailure model_not_selected $Stage $page $Info)
         }
         $modelPrevMs=$argsData.modelElapsedMs

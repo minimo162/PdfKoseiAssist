@@ -438,6 +438,12 @@ function Start-BridgeServer($Options,$Port,$Resident) {
             }
         }
         $pool.Dispose()
+        if ($Options.Transport -ceq 'cdp') {
+            try {
+                . "$PSScriptRoot\BridgeCdp.ps1"
+                Stop-BridgeBrowser $shared.Browser
+            } catch { Write-Warning 'Edge shutdown fallback' }
+        }
         if ($shared.Browser.Socket) { $shared.Browser.Socket.Dispose() }
         if ($shared.Browser.Child) { $shared.Browser.Child.Dispose() }
         Invoke-BridgeFileOperation { [IO.File]::Delete($stateFile) }

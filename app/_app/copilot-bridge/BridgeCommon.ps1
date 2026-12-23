@@ -1,5 +1,5 @@
 ﻿Set-StrictMode -Version 2.0
-$BridgeVersion = '0.3.3'
+$BridgeVersion = '0.3.4'
 
 $BridgeTrayTimeouts='local_timeout','remote_timeout','final_timeout'
 $BridgeSubreasons=@{
@@ -91,6 +91,18 @@ function New-BridgeFailure($Code,$Subreason,$Diagnostic) {
 $BridgeDefaultStableMs = 1800
 $BridgeMarkerStableMs = 600
 $BridgeOrigins = @('https://copilot.cloud.microsoft','https://m365.cloud.microsoft')
+# 個人用と業務用のアカウントが並ぶ端末では、素の /chat だとアカウントの選択で止まる。auth=2 は職場または学校に絞る。
+$BridgeChatUrl = $BridgeOrigins[0]+'/chat?auth=2'
+
+# モデルの順番はここだけで決める。アプリの model・modelCandidates・fallbackOnLimit では変わらない。
+#   all       … すべてのジョブを Sonnet → 自動
+#   requested … Sonnet を指定したジョブだけ Sonnet → 自動、ほかは自動だけ。Sonnet の枠を節約するときに使う
+$BridgeModelPolicy = 'all'
+# 配布し直さずに切り替えるときは、その PC の環境変数で全アプリをまとめて上書きする。app（アプリの指定どおり）はテスト専用。
+if ($env:COPILOT_BRIDGE_MODEL_POLICY -cin 'all','requested' -or
+    ($env:COPILOT_BRIDGE_MODEL_POLICY -ceq 'app' -and $env:COPILOT_BRIDGE_ALLOW_MOCK -ceq '1')) {
+    $BridgeModelPolicy = $env:COPILOT_BRIDGE_MODEL_POLICY
+}
 
 function Resolve-BridgeModelName([string]$Token,[string[]]$Names) {
     $pattern=switch -Regex ($Token.Trim()) {
@@ -118,6 +130,19 @@ function Resolve-BridgeModelName([string]$Token,[string[]]$Names) {
         }
     }
     return $best
+}
+
+function Test-BridgeModelLimited($Model) {
+    $until=if ($Shared['Limits']) { $Shared.Limits[$Model] }
+    $until -and [datetime]::Parse($until).ToUniversalTime() -gt [datetime]::UtcNow
+}
+
+# 新しいチャットで先に選んでおくモデル。全ジョブが Sonnet から始まる設定のときだけ、自動を経由せずに選ぶ。
+function Get-BridgePreferredModel {
+    if ($BridgeModelPolicy -cne 'all' -or !$Shared.ModelsScanned) { return 'Auto' }
+    $model=Resolve-BridgeModelName sonnet $Shared.Models
+    if ($model -cnotin $Shared.Models -or (Test-BridgeModelLimited $model)) { return 'Auto' }
+    $model
 }
 
 function Get-BridgeMessage($Code) {

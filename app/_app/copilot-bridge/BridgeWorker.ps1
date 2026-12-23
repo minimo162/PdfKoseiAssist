@@ -52,9 +52,20 @@ function Invoke-BridgeSignin {
     }
 }
 
-function Initialize-BridgeTab {
+# 投入してから一覧の取得と切り替えで待たせないよう、準備の間に済ませる。選べなくても準備は成功とする。
+function Initialize-BridgeModel {
+    if ($BridgeModelPolicy -cne 'all') { return }
+    try {
+        Sync-BridgeModels
+        $model=Get-BridgePreferredModel
+        if ($model -cne 'Auto') { Select-BridgeModel $model }
+    } catch { if ($_.Exception.Message -notin 'model_unavailable','model_limit') { throw } }
+}
+
+function Initialize-BridgeTab([switch]$Prepare) {
     Initialize-BridgeBrowser
     Open-NewChat
+    if ($Prepare) { Initialize-BridgeModel }
     $session.NeedsStop=$session.ResetInput=$false
     $Slot.Warm=$true
     $Shared.State='ready'
@@ -64,9 +75,15 @@ function Sync-BridgeModels {
     [Threading.Monitor]::Enter($Shared.ModelScanLock)
     try {
         if ($Shared.ModelsScanned) { return }
+        # 一覧のない画面で、ジョブのたびに待たない。
+        if ($Shared['ModelScanRetryUtc'] -and $Shared.ModelScanRetryUtc -gt [datetime]::UtcNow) { throw 'model_unavailable' }
         try { Select-BridgeModel Auto -Discover -ForceScan }
         catch {
-            if ($_.Exception.Message -ne 'model_unavailable' -or !$Shared.ModelsScanned) { throw }
+            if ($_.Exception.Message -ne 'model_unavailable') { throw }
+            if (!$Shared.ModelsScanned) {
+                $Shared.ModelScanRetryUtc=[datetime]::UtcNow.AddMinutes(10)
+                throw
+            }
         }
     } finally { [Threading.Monitor]::Exit($Shared.ModelScanLock) }
 }
@@ -74,6 +91,7 @@ function Sync-BridgeModels {
 function Invoke-BridgeTurn($Job) {
     $r=$Job.Request
     $hasNonAuto=@($r.modelCandidates | Where-Object { $_ -cne 'Auto' }).Count -gt 0
+    $canUseAuto=$r['fallbackOnLimit'] -and $r.modelCandidates -ccontains 'Auto'
     $session.ImplicitModel=[bool]$r['implicitModel']
     $dir=Join-Path $Options.Temp $Job.View.jobId
     $view=$Job.View
@@ -97,8 +115,7 @@ function Invoke-BridgeTurn($Job) {
             if ($hasNonAuto -and !$session.ModelsScanned) {
                 try { Select-BridgeModel Auto -Discover -ForceScan }
                 catch {
-                    if ($_.Exception.Message -ne 'model_unavailable' -or !$r['fallbackOnLimit'] -or
-                        $r.modelCandidates -cnotcontains 'Auto') { throw }
+                    if ($_.Exception.Message -ne 'model_unavailable' -or !$canUseAuto) { throw }
                 }
             }
             $session.NeedsStop=$session.ResetInput=$false
@@ -121,7 +138,10 @@ function Invoke-BridgeTurn($Job) {
         $view.stage='processing'
         $tried=@{}
         $sawLimit=$false
-        if (!$session['Agent'] -and $hasNonAuto -and !$Shared.ModelsScanned) { Sync-BridgeModels }
+        if (!$session['Agent'] -and $hasNonAuto -and !$Shared.ModelsScanned) {
+            try { Sync-BridgeModels }
+            catch { if ($_.Exception.Message -ne 'model_unavailable' -or !$canUseAuto) { throw } }
+        }
         foreach ($token in $r.modelCandidates) {
             Assert-BridgeActive $context
             $modelList=if ($session['Agent']) { $session['Models'] } else { $Shared['Models'] }
@@ -130,20 +150,21 @@ function Invoke-BridgeTurn($Job) {
                 ($model -ceq 'Auto' -and $tried.Count -gt 0 -and $r['fallbackOnLimit'])
             if ($tried.ContainsKey($model)) { continue }
             $tried[$model]=$true
+            # 一覧にない Sonnet を画面で探し直さず、すぐ自動へ進む。
+            if ($BridgeModelPolicy -cne 'app' -and $model -cne 'Auto' -and $model -cnotin $modelList) { continue }
             $view.modelUsed=$model
-            if ($model -cne 'Auto') {
-                $until=$Shared.Limits[$model]
-                if ($until -and [datetime]::Parse($until).ToUniversalTime() -gt [datetime]::UtcNow) {
-                    $sawLimit=$true
-                    if ($r['fallbackOnLimit']) { continue }
-                    throw 'model_limit'
-                }
+            if ($model -cne 'Auto' -and (Test-BridgeModelLimited $model)) {
+                $sawLimit=$true
+                if ($r['fallbackOnLimit']) { continue }
+                throw 'model_limit'
             }
             try {
                 $reply=Invoke-Job $r $model
                 break
             } catch {
-                if ($_.Exception.Message -eq 'model_unavailable' -and $r['fallbackOnLimit']) {
+                $unselected=$model -cne 'Auto' -and $_.Exception.Message -eq 'input_failed' -and
+                    $_.Exception.Data['BridgeSubreason'] -ceq 'model_not_selected'
+                if (($_.Exception.Message -eq 'model_unavailable' -or $unselected) -and $r['fallbackOnLimit']) {
                     $lastUnavailable=$_.Exception
                     continue
                 }
@@ -273,7 +294,7 @@ while (!$Shared.Exit) {
         if ($task -eq 'signin') {
             Invoke-BridgeSignin
         } elseif ($task -eq 'warm') {
-            Initialize-BridgeTab
+            Initialize-BridgeTab -Prepare
         } else {
             $context.Job=$task
             $context.Clock.End=$now.AddSeconds($task.Request.completion.timeouts.totalSec)
