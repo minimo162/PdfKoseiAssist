@@ -26,12 +26,13 @@ function ConvertTo-KoseiDropStatusText {
 }
 
 function Invoke-KoseiDropReview {
-    param([string[]]$Paths, [hashtable]$Shared, [int]$TimeoutMinutes=180, [int]$PollIntervalMs=5000)
+    param([string[]]$Paths, [hashtable]$Shared, [int]$TimeoutMinutes=180, [int]$PollIntervalMs=5000, [int]$SigninGraceSeconds=20, [int]$SigninWaitSeconds=290)
     $root = Get-KoseiRoot
     $settings = Get-KoseiSettings
     $version = Get-KoseiAppVersion
     $id = [guid]::NewGuid().ToString('N')
-    $session = $null; $process = $null; $ownedServer=$false; $url=''; $targetId=''; $browserWs=''; $pageWs=''; $success=$false; $ownJobId=''; $pollDeadline=$null; $copilotReady=$false
+    $session = $null; $process = $null; $ownedServer=$false; $url=''; $targetId=''; $browserWs=''; $pageWs=''; $success=$false; $ownJobId=''; $pollDeadline=$null; $copilotReady=$false; $ownedEdge=$false; $closingEdge=@()
+    $isolatedVerification = $env:PDF_KOSEI_VERIFY_MODE -in 'fast','live' -and $Shared.NoTray
     $signin = 'Copilot にサインインしていません。「PDF校正アシスト_初回セットアップ.cmd」を実行してサインインしてから、もう一度「送る」を実行してください。'
     function Invoke-DropHttp([string]$Path,[string]$Method='GET',[string]$Body='{}') {
         $params=@{Uri=($url.TrimEnd('/')+$Path);Method=$Method;TimeoutSec=10;UseBasicParsing=$true}
@@ -47,7 +48,7 @@ function Invoke-KoseiDropReview {
     }
     function Assert-DropContinue {
         if ($Shared.CancelRequested) { throw '校正を中止しました。途中までの結果は保存していません。' }
-        if ($pollDeadline -and (Get-Date) -ge $pollDeadline) { throw '時間切れのため校正を中止しました。途中までの結果は保存していません。ページ数の多いPDFは、「PDF校正アシスト起動.cmd」から範囲を分けて校正してください。' }
+        if ($pollDeadline -and (Get-Date) -ge $pollDeadline) { throw '時間切れのため校正を中止しました。途中までの結果は保存していません。ページ数の多いファイルは、「PDF校正アシスト起動.cmd」から範囲を分けて校正してください。' }
     }
     function Wait-Drop([int]$Milliseconds) {
         $step=[Math]::Min(100,[Math]::Max(1,$Milliseconds))
@@ -68,7 +69,7 @@ function Invoke-KoseiDropReview {
         $null = New-Item -ItemType Directory -Path $session
         $Shared.Session=$session
         $names=@($inputs | ForEach-Object { [IO.Path]::GetFileName($_) })
-        for ($i=0;$i -lt $inputs.Count;$i++) { [IO.File]::Copy($inputs[$i],(Join-Path $session ('input'+($i+1)+'.pdf'))) }
+        for ($i=0;$i -lt $inputs.Count;$i++) { [IO.File]::Copy($inputs[$i],(Join-Path $session ('input'+($i+1)+[IO.Path]::GetExtension($inputs[$i]).ToLowerInvariant()))) }
         [IO.File]::WriteAllText((Join-Path $session 'session.json'),(@{id=$id;names=$names;version=$version} | ConvertTo-Json),[Text.UTF8Encoding]::new($false))
         Write-KoseiLog "drop start version=$version app=$root id=$id files=$($names -join ',')"
         foreach ($port in $settings.server_ports) {
@@ -99,18 +100,36 @@ function Invoke-KoseiDropReview {
         $Shared.Url=$url
         $ready=Invoke-DropHttp '/api/ready-state'
         if ($ready.job_running) { throw '別の校正を実行中です。終わってから、もう一度「送る」を実行してください。' }
-        $deadline=(Get-Date).AddSeconds(120)
+        $Shared.Status='Copilotの準備を待っています'
+        $showAt=(Get-Date).AddSeconds($SigninGraceSeconds);$deadline=(Get-Date).AddSeconds(120);$signinShown=$false
         while ($ready.state -in @('preparing','signin_required') -and (Get-Date)-lt $deadline) {
-            $Shared.Status='Copilotの準備を待っています'
-            if ($ready.state -eq 'signin_required') { Invoke-DropManualShowCopilot }
+            # 自動でつながらないと、利用者がサインインするまで signin_required のまま変わらない。案内だけで終わらせず、Edge を出して待つ。
+            if ($ready.state -eq 'signin_required' -and !$isolatedVerification -and ($Shared.ShowCopilot -or (Get-Date) -ge $showAt)) {
+                $Shared.ShowCopilot=$true
+                Invoke-DropManualShowCopilot
+                # 表示中にもう一度頼んでも何も起きない。出せなかったときだけ、次の回で出し直される。
+                $showAt=(Get-Date).AddSeconds(15)
+                if (!$signinShown) {
+                    $signinShown=$true
+                    # サインイン中に準備の期限で打ち切らない。bridge がサインイン画面を閉じる300秒より少し前まで待つ。
+                    $deadline=(Get-Date).AddSeconds($SigninWaitSeconds)
+                    $Shared.Status='サインイン待ち（開いた Edge でサインインしてください）'
+                    $Shared.Notification='Copilot に自動でつながりませんでした。開いた Edge で、会社のアカウントでサインインしてください（見えないときはタスクバーの Edge を押す）。済むと校正が始まります。'
+                    $Shared.NotificationSeq=([int]$Shared.NotificationSeq)+1
+                    Write-KoseiLog "drop id=$id sign-in window requested"
+                }
+            }
             Wait-Drop 500;$ready=Invoke-DropHttp '/api/ready-state'
         }
+        if ($signinShown -and $ready.state -eq 'signin_required') { throw 'サインインが時間内に終わらなかったため、校正を始められませんでした。もう一度「送る」を実行し、開いた Edge で会社のアカウントでサインインしてください。' }
         if ($ready.state -eq 'signin_required') { throw $signin }
+        if ($signinShown) { $Shared.Status='Copilotの準備を待っています' }
         if ($ready.state -ne 'ready') { Write-KoseiLog ("drop id=$id ready-state="+[string]$ready.state+' detail='+[string]$ready.detail) 'WARN'; throw 'Copilot の画面が時間内に準備できませんでした。少し待ってから、もう一度「送る」を実行してください。' }
         # bridge のプロファイルとは別に、ローカルアプリ専用の窓を用意する。
         if(!(Test-KoseiDevTools -Port ([int]$settings.cdp_port))){
             Write-KoseiLog "drop id=$id local Edge is not running; starting it" 'WARN'
             $Shared.Status='Copilotの準備を待っています'
+            $ownedEdge=$true
             Start-KoseiCopilotEdge -Settings $settings
         }
         $copilotReady=$true
@@ -134,27 +153,28 @@ function Invoke-KoseiDropReview {
         $visibility=Invoke-DropApp 'document.visibilityState' 5
         if($visibility -ne 'visible'){throw '校正用の画面を表示できませんでした。もう一度「送る」を実行してください。直らないときは「PDF校正アシスト起動.cmd」をダブルクリックして、画面で校正してください。'}
         $languages=@();$japaneseOnly=$false
-        if($inputs.Count -eq 2){for($i=1;$i -le 2;$i++){$detected=Invoke-DropApp ("window.__koseiAutomation.detectLanguage('/api/drop/$id/input/$i')");$languages += [string]$detected.language}}
+        # 形式は拡張子で決まるので、PDF 以外も読めるよう元のファイル名を一緒に渡す。
+        if($inputs.Count -ge 2){for($i=1;$i -le $inputs.Count;$i++){$detected=Invoke-DropApp ("window.__koseiAutomation.detectLanguage('/api/drop/$id/input/$i',"+($names[$i-1]|ConvertTo-Json -Compress)+")");$languages += [string]$detected.language}}
         if($inputs.Count -eq 1){
-            # 1つだけ送られたときは、日本語のPDFかどうかを見る。日本語のPDFだけなら、英文として校正せず、
+            # 1つだけ送られたときは、日本語の文書かどうかを見る。日本語の文書だけなら、英文として校正せず、
             # 日本語の資料そのものの整合性チェック（画面の「文書全体の点検だけ」と同じ）を行う。
-            $single='';try{$single=[string](Invoke-DropApp ("window.__koseiAutomation.detectLanguage('/api/drop/$id/input/1')")).language}catch{Write-KoseiLog "drop id=$id language check skipped: $($_.Exception.Message)" 'WARN'}
+            $single='';try{$single=[string](Invoke-DropApp ("window.__koseiAutomation.detectLanguage('/api/drop/$id/input/1',"+($names[0]|ConvertTo-Json -Compress)+")")).language}catch{Write-KoseiLog "drop id=$id language check skipped: $($_.Exception.Message)" 'WARN'}
             $japaneseOnly=($single -eq '日本語')
         }
         $assignment=Get-KoseiDropAssignment -Names $names -Languages $languages
         if($assignment.needs_prompt){
             if($Shared.NoTray){throw '英文を判定できません。ファイル名に _en または _ja を付けてください。'}
             # 「はい／いいえ」ではなく、「校正する英文PDF／比較する日本語原稿」の組み合わせを選んでもらう（DesktopUi）。
-            $Shared.Answer=$null;$Shared.Status='どちらが英文か選んでください';$Shared.RoleChoice=@($names[0],$names[1])
+            $Shared.Answer=$null;$Shared.Status='どちらが英文か選んでください';$Shared.RoleChoice=@($names)
             while($null -eq $Shared.Answer){Wait-Drop 100}
             $answer=[int]$Shared.Answer
-            if($answer -ne 0 -and $answer -ne 1){throw '校正を中止しました。'}
-            $assignment.target=$answer;$assignment.reference=1-$answer
+            if($answer -lt 0 -or $answer -ge $names.Count){throw '校正を中止しました。'}
+            $assignment.target=$answer;$assignment.references=@(0..($names.Count-1)|Where-Object{$_ -ne $answer});$assignment.reference=$assignment.references[0]
         }
-        $targetIndex=[int]$assignment.target;$refIndex=[int]$assignment.reference
+        $targetIndex=[int]$assignment.target;$refIndex=[int]$assignment.reference;$refIndexes=@($assignment.references)
         $Shared.TargetName=[string]$names[$targetIndex]
-        $Shared.StatusHeading=$(if($japaneseOnly){'日本語PDFの整合性を確認しています'}else{'英文PDFを校正しています'})
-        $Shared.Notification=Get-KoseiDropStartNotification -TargetName $names[$targetIndex] -ReferenceName $(if($refIndex -ge 0){$names[$refIndex]}else{''}) -JapaneseOnly:$japaneseOnly
+        $Shared.StatusHeading=$(if([IO.Path]::GetExtension($names[$targetIndex]) -ine '.pdf'){'文書を校正しています'}elseif($japaneseOnly){'日本語PDFの整合性を確認しています'}else{'英文PDFを校正しています'})
+        $Shared.Notification=Get-KoseiDropStartNotification -TargetName $names[$targetIndex] -ReferenceName $(if($refIndexes.Count -gt 1){$names[$refIndex]+' ほか'+($refIndexes.Count-1)+'件'}elseif($refIndex -ge 0){$names[$refIndex]}else{''}) -JapaneseOnly:$japaneseOnly
         $Shared.NotificationSeq=([int]$Shared.NotificationSeq)+1
         $display=$names[$targetIndex] | ConvertTo-Json -Compress
         # 英文と原稿を別々に読み込み、読めなかった方だけを名指しする。
@@ -163,11 +183,13 @@ function Invoke-KoseiDropReview {
             Write-KoseiLog "drop id=$id target load failed: $($_.Exception.Message)" 'WARN'
             throw (Get-KoseiDropLoadFailureMessage -Role $(if($japaneseOnly){'japanese'}else{'target'}) -Name $names[$targetIndex] -Detail $_.Exception.Message)
         }
-        if($refIndex -ge 0){
-            $display=$names[$refIndex]|ConvertTo-Json -Compress
-            try { $null=Invoke-DropApp ("window.__koseiAutomation.loadReference('/api/drop/$id/input/"+($refIndex+1)+"',"+$display+")") } catch {
+        foreach($r in $refIndexes){
+            $display=$names[$r]|ConvertTo-Json -Compress
+            # 1つ目は従来どおり入れ替え、2つ目からは追加する。
+            $loader=if($r -eq $refIndex){'loadReference'}else{'addReference'}
+            try { $null=Invoke-DropApp ("window.__koseiAutomation.$loader('/api/drop/$id/input/"+($r+1)+"',"+$display+")") } catch {
                 Write-KoseiLog "drop id=$id reference load failed: $($_.Exception.Message)" 'WARN'
-                throw (Get-KoseiDropLoadFailureMessage -Role reference -Name $names[$refIndex] -Detail $_.Exception.Message)
+                throw (Get-KoseiDropLoadFailureMessage -Role reference -Name $names[$r] -Detail $_.Exception.Message)
             }
         }
         $null=Invoke-DropApp 'window.__koseiAutomation.selectAllPages()'
@@ -175,7 +197,6 @@ function Invoke-KoseiDropReview {
         Assert-DropContinue
         $ready=Invoke-DropHttp '/api/ready-state';if($ready.job_running){throw '別の校正を実行中です。終わってから、もう一度「送る」を実行してください。'}
         $Shared.Status='準備中'
-        $isolatedVerification = $env:PDF_KOSEI_VERIFY_MODE -in 'fast','live' -and $Shared.NoTray
         $singleLiveTurn = $isolatedVerification -and $env:PDF_KOSEI_VERIFY_MODE -eq 'live'
         $startAction = if ($singleLiveTurn -and $refIndex -ge 0) {
             'window.__koseiAutomation.startConsistency({sectionWidth:1, overlap:0, combined:true, noRef:false, profile:"consistency1"})'
@@ -243,7 +264,7 @@ function Invoke-KoseiDropReview {
         $leaf=[IO.Path]::GetFileName($result.path)
         $done='確認候補：'+$report.findings+'件'
         if($failed){$done+='（一部の範囲を確認できませんでした：'+$failed+'件。レポートで確認してください）'}
-        $done+="`n"+$(if($result.fallback){'元のフォルダに保存できなかったため、ドキュメントの「PDF校正アシスト結果」の「'+$leaf+'」に保存しました。'}else{'結果は元のPDFと同じフォルダの「'+$leaf+'」に保存しました。'})
+        $done+="`n"+$(if($result.fallback){'元のフォルダに保存できなかったため、ドキュメントの「PDF校正アシスト結果」の「'+$leaf+'」に保存しました。'}else{'結果は元の'+$(if([IO.Path]::GetExtension($names[$targetIndex]) -ieq '.pdf'){'PDF'}else{'ファイル'})+'と同じフォルダの「'+$leaf+'」に保存しました。'})
         $Shared.CompletionTitle='「'+$names[$targetIndex]+'」の'+$(if($japaneseOnly){'整合性チェック'}else{'校正'})+'が終わりました'
         $Shared.CompletionNotice=$done
         # 通知はすぐ消えることがあるので、見落とすと困る知らせ（一部未完了・保存先の変更）は画面でも出す。
@@ -307,6 +328,13 @@ function Invoke-KoseiDropReview {
             }
         }
         if($targetId){try{$null=Invoke-KoseiCdpMethod -WebSocketUrl $browserWs -Method 'Target.closeTarget' -Params @{targetId=$targetId} -TimeoutSeconds 10}catch{}}
+        # 起動したときの空の窓が残るので、タブだけでなく専用の Edge ごと閉じる。同時に動く「送る」は1つだけなので、ほかの校正は巻き込まない。
+        if($ownedEdge -or $targetId){
+            try{
+                $closingEdge=@(Close-KoseiDropEdge -Settings $settings -OnlyIfBlank:(!$ownedEdge) -ClosedTargetId $targetId)
+                if($closingEdge.Count){Write-KoseiLog "drop id=$id closing dedicated Edge"}
+            }catch{Write-KoseiLog "drop id=$id closing dedicated Edge failed: $($_.Exception.Message)" 'WARN'}
+        }
         # 結果フォルダへ保存し終えたら、アプリが再接続用に保持している結果は要らない。
         # 保持したままだと /__shutdown が 409 で断り、アプリ（サーバー）が動いたまま残っていた（実機 2026-10-23）。
         if($success -and $ownedServer -and $url){
@@ -340,6 +368,8 @@ function Invoke-KoseiDropReview {
         }
         if($ownedServer -and !$url -and $process -and $process.Id -gt 0 -and !$process.HasExited){try{Stop-Process -Id $process.Id -ErrorAction Stop}catch{}}
         if($process -and (($process -is [IDisposable]) -or ($null -ne $process.PSObject.Methods['Dispose']))){try{$process.Dispose()}catch{}}
+        # 終了の待ちはサーバーの終了と重ね、完了の知らせを遅らせない。待つのは、次の「送る」が同じプロファイルをすぐ使えるようにするため。
+        if($closingEdge.Count -and !(Wait-KoseiDropEdgeExit -Process $closingEdge)){Write-KoseiLog "drop id=$id dedicated Edge is still running after close" 'WARN'}
         if($success -and $session){
             $expected=Join-Path (Get-KoseiSubDir 'drop') $id
             if([IO.Path]::GetFullPath($session) -eq [IO.Path]::GetFullPath($expected) -and $id -match '^[0-9a-f]{32}$'){Remove-Item -LiteralPath $session -Recurse -Force}

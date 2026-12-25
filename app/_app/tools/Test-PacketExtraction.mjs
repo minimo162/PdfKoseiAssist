@@ -93,35 +93,11 @@ const settings = fs.readFileSync(new URL("../src/Settings.ps1", import.meta.url)
 const settingsTemplateRaw = fs.readFileSync(new URL("../config/settings.template.json", import.meta.url), "utf8");
 const settingsTemplate = JSON.parse(settingsTemplateRaw.charCodeAt(0) === 0xFEFF ? settingsTemplateRaw.slice(1) : settingsTemplateRaw);
 
-// 整合性セクションは観点パケットを独立に投げるため、設定を触らない環境でも
-// 既定で複数workerを使う。実測（docs/benchmarks/README.md）で4ワーカーまで
-// 速度が伸びることを確認できたため既定を4にした。明示的に1を設定した利用者は
-// 従来どおり逐次。
-t("review_max_workers の既定は実測で確認済みの4", /review_max_workers\s*=\s*4\b/.test(settings),
-  (settings.match(/review_max_workers\s*=\s*[^\r\n]*/) || [""])[0]);
-// ⚠️ README.md（セットアップ手順）で settings.template.json を settings.json へ
-//    コピーする運用のため、テンプレート側の値が実質の既定値としてSettings.ps1の
-//    ハードコード既定を上書きしてしまう。ここを直し忘れると、Settings.ps1側だけ
-//    4にしても実運用は2のまま（README.mdの手順でテンプレートがsettings.jsonへ
-//    コピーされ既定値を上書きする）。両者が一致し、かつ4であることを
-//    両方チェックする。
-const settingsPsDefault = Number((settings.match(/review_max_workers\s*=\s*(\d+)/) || [])[1]);
-t("settings.template.json の review_max_workers もSettings.ps1の既定と一致し、かつ4",
-  settingsTemplate.review_max_workers === 4 && settingsTemplate.review_max_workers === settingsPsDefault,
-  { template: settingsTemplate.review_max_workers, settingsPsDefault });
-t("review_max_workers を検証済みflagに含める", /review_max_workers\s*=\s*&\s*\$asWorkers/.test(settings));
-t("範囲外は 1 へ落とす", /\$n -lt 1 -or \$n -gt 8/.test(settings));
-
-t("ワーカー数はパケット数で頭打ちにする",
-  /\$maxWorkers = \[Math\]::Min\(\[int\]\$reviewFlags\.review_max_workers, \$stageIndices\.Count\)/i.test(job));
-t("1 以下なら監督付き逐次経路を通る", /if \(\$maxWorkers -le 1\) \{[\s\S]{0,500}Invoke-KoseiSupervisedSequentialPackets/.test(job));
-t("ワーカー用ページの用意に失敗しても maxWorkers=1 へ静かに落とさない",
-  !/ワーカー用ウィンドウを用意できないため逐次で実行します/.test(job) &&
-  /並列ワーカー用Edge窓/.test(job));
-t("ワーカーごとに自分のページを渡す", /Invoke-KoseiPacket[^\r\n]*-Page \$Page/.test(job));
-t("stage内パケットは共有キューで配り、空いたワーカーが次の1件を引く",
-  /\$packetQueue = New-Object System\.Collections\.Concurrent\.ConcurrentQueue\[int\]/.test(job) &&
-  /\$PacketQueue\.TryDequeue\(\[ref\]\$i\)/.test(job));
+// Copilot とのやり取りは1本に絞る（安定動作のため）。設定に何が書かれていても 1 で動く。
+t("review_max_workers の既定は 1", /review_max_workers\s*=\s*1\b/.test(settings) && settingsTemplate.review_max_workers === 1);
+t("読み込んだ設定が大きくても 1 に直す", /\$defaults\.review_max_workers = 1\b/.test(settings));
+t("監督付きの逐次経路だけで送る",
+  /Invoke-KoseiSupervisedSequentialPackets -Root/.test(job) && !/ConcurrentQueue|New-KoseiCopilotWorkerPages/.test(job));
 t("後続stageは先行stageの成功完了までbarrierで止める",
   /function Get-KoseiOrderedStageGroups \{/.test(job)
   && /function Test-KoseiStageRunnable \{/.test(job)

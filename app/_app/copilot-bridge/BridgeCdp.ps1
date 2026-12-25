@@ -38,6 +38,8 @@ function Invoke-BridgeCdp($Method,[hashtable]$Parameters) {
             if ($bridgeReadingResponse) { throw (New-BridgeFailure cdp_disconnected socket_not_open) }
             Connect-BridgeTab
         }
+        # つなぎ直しの間に取り消されていれば、画面を動かす命令を出さない。
+        if ($Parameters['userGesture']) { Assert-BridgeActive $context }
         Send-BridgeCdpCommand $session $Method $Parameters
     } finally { [Threading.Monitor]::Exit($session) }
 }
@@ -148,6 +150,8 @@ function Invoke-BridgePage([string]$Script,[hashtable]$Data=@{},[switch]$Node,[s
     $retried=$false
     $injected=$false
     while ($true) {
+        # 場所の確認や補助関数の読み直しに時間がかかった間の取り消しを、送信などの操作の直前で受ける。
+        if ($UserGesture) { Assert-BridgeActive $context }
         $reply=Invoke-BridgeCdp Runtime.evaluate $params
         if ($reply.result.type -cne 'string') { break }
         if ($reply.result.value -ceq $originMismatch) {

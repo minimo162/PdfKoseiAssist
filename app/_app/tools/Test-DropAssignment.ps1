@@ -24,6 +24,13 @@ Check @('report-EN (1).pdf','report.pdf') @() 0
 Check @('Q3 English.pdf','Q3.pdf') @() 0
 Check @('open_entry.pdf','japanese_notes.pdf') @() 0
 Check @('agenda.pdf','jpeg_list.pdf') @() -1
+# 3つ以上: 英文が1つだけなら自動、複数の英文や日本語だけの組み合わせは利用者が選ぶ。
+$m=Get-KoseiDropAssignment -Names @('a.docx','b.pdf','c.xlsx') -Languages @('日本語','英語','日本語')
+if($m.target -ne 1 -or ($m.references -join ',') -ne '0,2' -or $m.reference -ne 0 -or $m.needs_prompt){throw 'three inputs'}
+Check @('a.docx','b.pdf','c.xlsx') @('日本語','日本語','日本語') -1
+Check @('a_en.docx','b_ja.pdf','c_ja.xlsx') @('英語','日本語','不明') 0
+$m=Get-KoseiDropLoadFailureMessage -Role target -Name 'report.docx' -Detail 'broken zip'
+if($m -notmatch '^英文ファイル「report\.docx」' -or $m -match 'PDF'){throw "docx message: $m"}
 # #211: 読めなかった方だけを名指しし、パスワード付きなら送り直しでは直らないと伝える。
 $m=Get-KoseiDropLoadFailureMessage -Role reference -Name 'genko.pdf' -Detail 'genko.pdf を比較資料として読み込めませんでした: No password given'
 if($m -notmatch '^日本語の原稿「genko\.pdf」' -or $m -match 'report\.pdf' -or $m -notmatch 'パスワード付きのPDFには対応していません'){throw "reference password message: $m"}

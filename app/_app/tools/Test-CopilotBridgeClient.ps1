@@ -27,7 +27,7 @@ $realConnect=${function:Connect-CopilotBridge}
 $realHttp=${function:Invoke-BridgeHttp}
 $trace=@{jobs=@(); polls=0; stops=@(); releases=0; shutdowns=0; sessions=@()}
 function Connect-CopilotBridge($ClientName,$StateDir,$EdgeProfileDir,$PoolSize,$Transport) {
-    if ($Transport -ne 'mock' -or $EdgeProfileDir -ne $env:PDF_KOSEI_EDGE_PROFILE_DIR -or $PoolSize -ne 2 -or
+    if ($Transport -ne 'mock' -or $EdgeProfileDir -ne $env:PDF_KOSEI_EDGE_PROFILE_DIR -or $PoolSize -ne 1 -or
         !$StateDir -or ![IO.Path]::GetFullPath($StateDir).StartsWith("$sandbox\") -or $StateDir -eq $EdgeProfileDir) { throw 'bridge isolation or pool' }
     if ($Borrowed -and !$trace.owner) {
         $trace.owner=& $realConnect -ClientName 'test-owner' -StateDir $StateDir -EdgeProfileDir $EdgeProfileDir -PoolSize $PoolSize -Transport mock
@@ -68,7 +68,7 @@ function Test-ReviewTurn($Worker,$Mode,$Turn) {
     if (!$result.ok -or !$result.sent -or ($result.json | ConvertFrom-Json).packet_id -cne 'P1') { throw 'review result' }
     if (!$raw.Equals($job.prompt) -or $job.promptMode -cne 'raw' -or !$trace.last.replyText.Equals($raw.Substring(0,$raw.Length-$marker.Length-1))) { throw 'raw round trip' }
     if ($job.completion.endMarker -cne $marker -or $false -ne $job.completion.appendEndMarkerInstruction -or
-        ($job.completion.timeouts | ConvertTo-Json -Compress) -cne '{"stuckSec":180}') { throw 'completion options' }
+        (($job.completion.timeouts.PSObject.Properties | Sort-Object Name | ForEach-Object { $_.Name+'='+$_.Value }) -join ',') -cne 'incompleteStopSec=45,stuckSec=180,totalSec=123') { throw 'completion options' }
     if ($Mode -eq 'Reuse') {
         if ($job.attachments) { throw 'Reuse attached again' }
     } else {
@@ -83,7 +83,7 @@ function Test-ReviewTurn($Worker,$Mode,$Turn) {
 
 function Test-BridgeReconnect {
     $first=Test-ReviewTurn 0 New 7
-    $second=Test-ReviewTurn 1 New 8
+    $second=Test-ReviewTurn 0 New 8
     $dead=$workers[0].Connection
     if (!$dead.owned -or !(Test-BridgeProcess $dead.pid $dead.startTimeUtc)) { throw 'expected isolated owned bridge' }
     $hostProcess=Get-Process -Id $dead.pid
@@ -109,15 +109,15 @@ function Test-BridgeReconnect {
     if (!$restored[0].replaced -or $script:KoseiBridgeState.Connection.leaseId -ne $trace.conn.leaseId) { throw 'parent lost renewed lease' }
     if ($workers[0].Connection.pid -eq $dead.pid -or $workers[0].SessionId) { throw 'restore retained stale connection or session' }
     $fresh=Test-ReviewTurn 0 New 9
-    $other=Test-ReviewTurn 1 New 10
+    $other=Test-ReviewTurn 0 New 10
     if ($fresh -in $first,$second -or $other -in $first,$second,$fresh -or
-        $workers[1].Connection.pid -ne $workers[0].Connection.pid -or $trace.jobs.Count -ne $before+2) { throw 'stale worker session or duplicate submission' }
-    Write-Host 'PASS reconnect and reattach on both workers'
+        $trace.jobs.Count -ne $before+2) { throw 'stale worker session or duplicate submission' }
+    Write-Host 'PASS reconnect and reattach on the single worker'
 }
 
 function Test-OwnerFirst {
     $owner=$workers[0].Connection
-    $peer=& $realConnect -ClientName test-peer -StateDir $owner.StateDir -EdgeProfileDir $env:PDF_KOSEI_EDGE_PROFILE_DIR -PoolSize 2 -Transport mock
+    $peer=& $realConnect -ClientName test-peer -StateDir $owner.StateDir -EdgeProfileDir $env:PDF_KOSEI_EDGE_PROFILE_DIR -PoolSize 1 -Transport mock
     try {
         if (!$owner.owned -or $peer.owned -or $peer.pid -ne $owner.pid -or $peer.leaseId -eq $owner.leaseId) { throw 'expected two leases on one host' }
         $session=New-CopilotBridgeSession $peer
@@ -141,8 +141,9 @@ function Test-OwnerFirst {
 
 function Test-WorkerSessions {
     $a=Test-ReviewTurn 0 New 1
-    $b=Test-ReviewTurn 1 New 2
-    if ($a -eq $b -or (Test-ReviewTurn 0 Reuse 3) -ne $a -or (Test-ReviewTurn 1 Reuse 4) -ne $b) { throw 'worker isolation or reuse' }
+    if ((Test-ReviewTurn 0 Reuse 3) -ne $a) { throw 'session reuse' }
+    $b=Test-ReviewTurn 0 New 2
+    if ($a -eq $b -or (Test-ReviewTurn 0 Reuse 4) -ne $b) { throw 'session isolation or reuse' }
     $next=Test-ReviewTurn 0 New 5
     if ($next -in $a,$b -or (Test-ReviewTurn 0 RestartWithContext 6) -in $a,$b,$next) { throw 'fresh chat reused' }
     Write-Host 'PASS sessions, raw echo, PDF, completion'
@@ -162,7 +163,7 @@ function Test-PartialReview($Code,$Stable,$Stall) {
 
 function Test-Cancellation {
     $before=$trace.jobs.Count
-    $argsReview=@{Settings=$cfg;Page=$workers[1];ChatMode='Reuse';Prompt='mock:delay=5000';Marker='KOSEI_END_cancel'}
+    $argsReview=@{Settings=$cfg;Page=$workers[0];ChatMode='Reuse';Prompt='mock:delay=5000';Marker='KOSEI_END_cancel'}
     $r=Invoke-KoseiCopilotReviewRequest @argsReview -ShouldCancel { $true }
     if ($r.sent -or $r.completedBy -ne 'cancelled' -or $trace.jobs.Count -ne $before) { throw 'submitted after cancellation' }
     $trace.polls=0
@@ -239,72 +240,15 @@ function Test-BridgeFailures {
     return $issues.ToArray()
 }
 
-function Test-ParallelStartup($Reason,$Failures,$Expected,$Cancel) {
-    # Exercise stage setup before dispatch into independent worker runspaces.
-    $source=[IO.File]::ReadAllText("$AppRoot\src\ReviewJob.ps1",[Text.Encoding]::UTF8)
-    $start=$source.IndexOf('$maxWorkers = [Math]::Min([int]$reviewFlags.review_max_workers')
-    $end=$source.IndexOf('if ($maxWorkers -gt 1)',$start)
-    $setup=[scriptblock]::Create($source.Substring($start,$end-$start) + '}')
-    $stageIndices=@(0,1)
-    $stageIndex=1
-    $reviewFlags=$cfg
-    $settings=$cfg
-    $state=[hashtable]::Synchronized(@{cancel_requested=$false;packets_done=0;per_packet=@(
-        @{packet_id='P1';status='queued'},@{packet_id='P2';status='queued'}
-    )})
-    $calls=@{attempts=0;closed=0}
-    function Start-Sleep($Seconds,$Milliseconds) {}
-    function Close-KoseiBridgeConnection { $calls.closed++ }
-    function Connect-CopilotBridge($Transport,$PoolSize) {
-        $calls.attempts++
-        if ($Transport -ne 'mock' -or $PoolSize -ne 2) { throw 'unexpected transport or pool' }
-        if ($calls.attempts -le $Failures) {
-            if ($Cancel) { $state.cancel_requested=$true }
-            throw $Reason
-        }
-        return @{pid=$PID;startTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime();leaseId='setup'}
-    }
-    $created=[Collections.Generic.List[string]]::new()
-    function New-CopilotBridgeSession($Connection) {
-        if ($Connection.leaseId -ne 'setup') { throw 'wrong worker connection' }
-        $created.Add("worker-$($created.Count)")
-        return @{sessionId=$created[-1]}
-    }
-    function Start-CopilotBridgeJob($Connection,$Request) {
-        if (!$Request.sessionId -or $Request.sessionId -ne $created[-1]) { throw 'wrong worker session' }
-        return @{jobId="job-$($created.Count)"}
-    }
-    function Get-CopilotBridgeJob($Connection,$JobId,$WaitMs) {
-        return @{jobId=$JobId;status='succeeded';replyText=$answer}
-    }
-    $saved=$script:KoseiBridgeState
-    try {
-        $script:KoseiBridgeState=[hashtable]::Synchronized(@{Connection=$null})
-        . $setup
-        if ($calls.attempts -ne $Expected) { throw "$Reason attempts=$($calls.attempts) expected=$Expected" }
-        if ($Cancel) { return }
-        if ($Failures -ge $Expected) {
-            if ($maxWorkers -ne 0 -or $state.packets_done -ne 2 -or @($state.per_packet | Where-Object status -ne error).Count) { throw "$Reason missing packet errors" }
-            return
-        }
-        if (($Failures -and !$calls.closed) -or $workerPages.Count -ne 2 -or $maxWorkers -ne 2 -or $state.packets_done) { throw "$Reason incomplete setup" }
-        foreach ($page in $workerPages) {
-            $result=Invoke-KoseiCopilotReviewRequest -Settings $cfg -Page $page -ChatMode New -Prompt 'test' -ExpectedPacketId P1 -ExpectedPages @(1)
-            if (!$result.ok) { throw "$Reason worker request failed" }
-        }
-        if ($created.Count -ne 2 -or $workerPages[0].SessionId -eq $workerPages[1].SessionId) { throw "$Reason missing fresh sessions" }
-    } finally { $script:KoseiBridgeState=$saved }
-}
-
 function Test-MultipassInvalidSession {
     $page=$workers[0]
     $packet=[hashtable]::Synchronized(@{
         packet_id='P1';kind='proofread';profile='';has_ref=$false;target_pages=@(1)
         prompt_path=$notePath;prompt_sha256=(Get-KoseiFileSha256 -Path $notePath)
-        text_path='';text_sha256='';pdf_path=$pdfPath;pdf_sha256=(Get-KoseiFileSha256 -Path $pdfPath)
+        text_path=$notePath;text_sha256=(Get-KoseiFileSha256 -Path $notePath);pdf_path='';pdf_sha256=''
         status='running';passes=@();warning='';error=''
     })
-    $state=[hashtable]::Synchronized(@{id=('a'*32);attach_mode='pdf';cancel_requested=$false;packets_done=0;per_packet=@($packet)})
+    $state=[hashtable]::Synchronized(@{id=('a'*32);attach_mode='masked-text';cancel_requested=$false;packets_done=0;per_packet=@($packet)})
     $flags=[pscustomobject]@{review_engine='multipass';review_profile_single='x';review_gap_pass=$true}
     function Get-KoseiPassSchedule {
         [pscustomobject]@{passes=@(
@@ -356,26 +300,18 @@ try {
     [IO.File]::WriteAllText($notePath,'合成メモ',[Text.Encoding]::UTF8)
     $answer='{"packet_id":"P1","checked_pages":[1],"findings":[{"page":1,"quote":"確認しまた","reason":"脱字","suggestion":"確認しました"}],"read_error":""}'
     $cfg=Get-KoseiDefaultSettings
-    $cfg.review_max_workers=2
+    # 旧い設定に 4 が残っていても、接続側は常に PoolSize 1 で開く。
+    $cfg.review_max_workers=4
     $cfg.copilot_model='Second'
-    $cfg.copilot_attach_mode='pdf'
     $cfg.response_stall_seconds=37
     $cfg.request_timeout=123
-    $workers=@(New-KoseiCopilotWorkerPages -Settings $cfg -Count 2)
+    $workers=@(New-KoseiCopilotWorkerPages -Settings $cfg -Count 1)
     try {
         if ($Scenario -eq 'Reconnect') { Test-BridgeReconnect; return }
         if ($Scenario -eq 'OwnerFirst') { Test-OwnerFirst; return }
         . "$AppRoot\src\ReviewJob.ps1"
         $issues=@(Test-BridgeFailures)
         Test-MultipassInvalidSession
-        foreach ($case in @(
-            @('none',0,1,$false),@('host_start_failed',1,2,$false),@('host_start_timeout',1,2,$false),
-            @('host_start_failed',3,3,$false),@('host_start_timeout',1,1,$true),
-            @('host_start_failed_other',1,1,$false)
-        )) {
-            try { Test-ParallelStartup @case; Write-Host "PASS startup $case" }
-            catch { $issues+="$case $($_.Exception.Message)" }
-        }
         if ($issues.Count) { Write-Host ($issues -join ', ') }
         Test-WorkerSessions
         if ($issues.Count) { throw ($issues -join ', ') }

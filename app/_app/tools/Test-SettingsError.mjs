@@ -17,7 +17,6 @@ const here = dirname(fileURLToPath(import.meta.url));
 const read = f => readFileSync(join(here, "..", f), "utf8");
 const settings = read("src/Settings.ps1");
 const server = read("src/Server.ps1");
-const indexHtml = read("index.html");
 const template = read("config/settings.template.json");
 
 let failures = 0;
@@ -33,12 +32,6 @@ t("ログにも残す", /Write-KoseiLog \$script:KoseiSettingsError 'WARN'/.test
 t("ready-state に settings_error を載せる", /\$payload\['settings_error'\] = \$settingsError/.test(server));
 t("warmup の既存フィールドを落とさない", /foreach \(\$prop in \$warmup\.PSObject\.Properties\) \{ \$payload\[\$prop\.Name\] = \$prop\.Value \}/.test(server));
 t("関数が無い環境でも落ちない（存在チェック）", /Get-Command Get-KoseiSettingsError -ErrorAction SilentlyContinue/.test(server));
-
-// --- 画面 ---
-t("ready-state のポーリングでバナーを更新する", /showSettingsErrorBanner\(String\(data\.settings_error \|\| ""\)\)/.test(indexHtml));
-t("バナーを描画する関数がある", /function showSettingsErrorBanner\(message\)/.test(indexHtml));
-t("空文字なら消える", /if \(!message\) \{ if \(el\) el\.remove\(\); return; \}/.test(indexHtml));
-t("エラー文言を本文に出す", /el\.textContent = "設定エラー: " \+ message/.test(indexHtml));
 
 // --- テンプレート自体が壊れていないこと（配布物の前提） ---
 {

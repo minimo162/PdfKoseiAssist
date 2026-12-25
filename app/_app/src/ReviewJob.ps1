@@ -435,7 +435,7 @@ function Test-KoseiRecoveryCheckpointReady {
     # Journals written before the readiness marker are still compatible: a
     # retained terminal journal itself was the old checkpoint contract.
     $hasMarker = $false
-    if ($State -is [hashtable]) { $hasMarker = $State.ContainsKey('recovery_checkpoint_ready') }
+    if ($State -is [System.Collections.IDictionary]) { $hasMarker = $State.Contains('recovery_checkpoint_ready') }
     elseif ($null -ne $State) { $hasMarker = $State.PSObject.Properties.Name -contains 'recovery_checkpoint_ready' }
     if ($hasMarker) {
         return [bool]$State.recovery_checkpoint_ready
@@ -769,7 +769,7 @@ function ConvertTo-KoseiJobJournalState {
             prompt_sha256=[string]$p.prompt_sha256; pdf_sha256=[string]$p.pdf_sha256; text_sha256=[string]$p.text_sha256
             target_pages=@($p.target_pages); kind=[string]$p.kind; has_ref=[bool]$p.has_ref; profile=[string]$p.profile
             stage_metadata_present=[bool]$p.stage_metadata_present; stage_index=[int](Get-KoseiPacketStageIndex -Packet $p); stage_order=[int](Get-KoseiPacketStageIndex -Packet $p); stage_total=[Math]::Max(1,[int]$p.stage_total); stage_id=[string]$p.stage_id; stage_label=[string]$p.stage_label
-            status=$journalStatus; phase=[string]$p.phase; error=[string]$p.error; completed_by=[string]$p.completed_by; detail=[string]$p.detail
+            status=$journalStatus; phase=[string]$p.phase; error=[string]$p.error; completed_by=[string]$p.completed_by; model_used=[string]$p.model_used; detail=[string]$p.detail
             elapsed_ms=[int]$p.elapsed_ms; total_elapsed_ms=[int]$p.total_elapsed_ms; response_wait_ms=[int]$p.response_wait_ms
             phase_timings=$p.phase_timings; started_at=[string]$p.started_at; completed_at=[string]$p.completed_at
             findings_count=[int]$p.findings_count; pages_checked=@($p.pages_checked); coverage=[double]$p.coverage; warning=[string]$p.warning; verification_state=[string]$p.verification_state
@@ -1511,6 +1511,11 @@ function Try-KoseiResumeInterruptedJob {
     if ([string]$warmup.state -ne 'ready') { return $null }
     $snapshot = $script:KoseiPendingRecovery
     $script:KoseiPendingRecovery = $null
+    # 以前の版や設定で作られた「伏字なし」のジョブは、再開しても送らない。
+    if ([string]$snapshot.attach_mode -ne 'masked-text') {
+        Write-KoseiLog ("伏字化されていない中断ジョブのため再開しません job=" + [string]$snapshot.id + " mode=" + [string]$snapshot.attach_mode) 'WARN'
+        return $null
+    }
     $packets = @($snapshot.per_packet | ForEach-Object { [pscustomobject]@{
         packet_id=$_.packet_id; prompt_path=$_.prompt_path; pdf_path=$_.pdf_path; text_path=$_.text_path;
         prompt_sha256=$_.prompt_sha256; pdf_sha256=$_.pdf_sha256; text_sha256=$_.text_sha256;
@@ -2059,7 +2064,22 @@ function Get-KoseiRecoveryChainResultObject {
     }
 }
 
+# 中止した結果は利用者が明示的に捨てたものなので、再接続候補に混ぜない。
+# checkpoint が確立していれば、候補を選ぶ前にここで破棄する。
 function Get-KoseiRecoverableJobState {
+    foreach ($state in @($script:KoseiJobs.Values)) {
+        if ([string](Get-KoseiStateValue -State $state -Name 'mode') -eq 'cancelled' -or [bool](Get-KoseiStateValue -State $state -Name 'cancel_requested')) {
+            $null = Complete-KoseiCancelledResultDiscard -State $state
+        }
+    }
+    $pending = $script:KoseiPendingRecovery
+    if ($pending -and ([string](Get-KoseiStateValue -State $pending -Name 'mode') -eq 'cancelled' -or [bool](Get-KoseiStateValue -State $pending -Name 'cancel_requested'))) {
+        $null = Complete-KoseiCancelledResultDiscard -State $pending
+    }
+    return (Select-KoseiRecoverableJobState)
+}
+
+function Select-KoseiRecoverableJobState {
     $candidates = @()
     foreach ($state in @($script:KoseiJobs.Values)) {
         if (-not (Test-KoseiTerminalJobMode -State $state) -and -not (Test-KoseiJobRunning -State $state)) { continue }
@@ -2391,15 +2411,113 @@ function Wait-KoseiWorkerHandles {
     }
 }
 
+# 実行中の state は同期ハッシュ、journal から復元した state は PSCustomObject なので、両方を同じ書き方で扱う。
+function Get-KoseiStateValue {
+    param($State, [Parameter(Mandatory=$true)][string]$Name)
+    if ($null -eq $State) { return $null }
+    if ($State -is [System.Collections.IDictionary]) { return $State[$Name] }
+    $property = $State.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Set-KoseiStateValue {
+    param($State, [Parameter(Mandatory=$true)][string]$Name, $Value)
+    if ($null -eq $State) { return }
+    if ($State -is [System.Collections.IDictionary]) { $State[$Name] = $Value; return }
+    $State | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+}
+
 function Stop-KoseiJob {
     param([Parameter(Mandatory=$true)][string]$JobId, [string]$JobsRoot = '')
     $state = $script:KoseiJobs[$JobId]
     if ($null -eq $state) { throw "ジョブが見つかりません: $JobId" }
-    $state.cancel_requested = $true
-    $state.updated_at = (Get-Date).ToString('s')
+    Set-KoseiStateValue -State $state -Name 'cancel_requested' -Value $true
+    Set-KoseiStateValue -State $state -Name 'cancel_discard_requested' -Value $true
+    Set-KoseiStateValue -State $state -Name 'shutdown_discard_approved' -Value $false
+    Set-KoseiStateValue -State $state -Name 'phase' -Value 'cancelling'
+    Set-KoseiStateValue -State $state -Name 'updated_at' -Value (Get-Date).ToString('s')
+    foreach ($packet in @((Get-KoseiStateValue -State $state -Name 'per_packet'))) {
+        if (@('queued','running','paused','needs_user_visibility') -contains [string](Get-KoseiStateValue -State $packet -Name 'status')) {
+            Set-KoseiStateValue -State $packet -Name 'detail' -Value '校正を中止しています。停止後は未取り込み結果を破棄して終了できます。'
+        }
+    }
     Write-KoseiJobJournal -State $state -JobsRoot $JobsRoot
-    Write-KoseiLog ("ジョブ中止要求 job=" + $JobId) 'INFO'
+    Write-KoseiLog ("ジョブ中止要求（結果は保持しない） job=" + $JobId) 'INFO'
     return $true
+}
+
+# 中止が確定したジョブ（同じ retry chain を含む）の保持結果を破棄する。
+# 終了要求の本人確認に使う最新の中止状態だけはメモリに残す（shutdown_discard_approved）。
+function Complete-KoseiCancelledResultDiscard {
+    param([Parameter(Mandatory=$true)]$State)
+
+    $retained = [bool](Get-KoseiStateValue -State $State -Name 'result_retained')
+    if ([bool](Get-KoseiStateValue -State $State -Name 'shutdown_discard_approved') -and -not $retained) { return $true }
+    if ([string](Get-KoseiStateValue -State $State -Name 'mode') -ne 'cancelled' -or
+        -not [bool](Get-KoseiStateValue -State $State -Name 'cancel_requested') -or
+        -not (Test-KoseiRecoveryCheckpointReady -State $State)) { return $false }
+
+    $stateId = [string](Get-KoseiStateValue -State $State -Name 'id')
+    $chainId = Get-KoseiStateRecoveryChainId -State $State
+    $members = @($State)
+    if ($chainId) {
+        $members = @($script:KoseiJobs.Values | Where-Object { (Get-KoseiStateRecoveryChainId -State $_) -eq $chainId })
+        if (-not @($members | Where-Object { [string](Get-KoseiStateValue -State $_ -Name 'id') -eq $stateId }).Count) { $members += $State }
+    }
+    # 同じ retry chain に別の実行中ジョブがある間は破棄しない。
+    $otherActive = @($members | Where-Object {
+        [string](Get-KoseiStateValue -State $_ -Name 'id') -ne $stateId -and
+        @('queued','running') -contains [string](Get-KoseiStateValue -State $_ -Name 'mode')
+    })
+    if ($otherActive.Count) { return $false }
+
+    foreach ($member in @($members)) {
+        $memberId = [string](Get-KoseiStateValue -State $member -Name 'id')
+        if (@('done','error','cancelled','needs_user_visibility') -notcontains [string](Get-KoseiStateValue -State $member -Name 'mode')) { continue }
+        $wasRetained = [bool](Get-KoseiStateValue -State $member -Name 'result_retained')
+        Set-KoseiStateValue -State $member -Name 'recovery_acknowledged' -Value $true
+        Set-KoseiStateValue -State $member -Name 'result_retained' -Value $false
+        Set-KoseiStateValue -State $member -Name 'recovery_checkpoint_ready' -Value $true
+        Set-KoseiStateValue -State $member -Name 'recovery_expires_at' -Value ''
+        Set-KoseiStateValue -State $member -Name 'updated_at' -Value (Get-Date).ToString('s')
+        if ($memberId -eq $stateId) { Set-KoseiStateValue -State $member -Name 'shutdown_discard_approved' -Value $true }
+        try { Write-KoseiJobJournal -State $member } catch {}
+        if ($wasRetained) {
+            try { Remove-KoseiRetainedJobArtifacts -State $member -Settings $null } catch {
+                Write-KoseiLog ("中止済み結果の破棄に失敗 job=" + $memberId + ': ' + $_.Exception.Message) 'WARN'
+            }
+        }
+        foreach ($packet in @((Get-KoseiStateValue -State $member -Name 'per_packet'))) {
+            Set-KoseiStateValue -State $packet -Name 'raw_answer' -Value ''
+            Set-KoseiStateValue -State $packet -Name 'passes' -Value @()
+            Set-KoseiStateValue -State $packet -Name 'result_path' -Value ''
+            Set-KoseiStateValue -State $packet -Name 'result_sha256' -Value ''
+            Set-KoseiStateValue -State $packet -Name 'findings_count' -Value 0
+        }
+        if ($memberId -ne $stateId) { try { $script:KoseiJobs.Remove($memberId) } catch {} }
+    }
+
+    if ([string]$script:KoseiActiveJobId -eq $stateId) { $script:KoseiActiveJobId = $null }
+    if ($chainId) {
+        if ($script:KoseiRecoverableJobId) {
+            $recoverableState = $script:KoseiJobs[[string]$script:KoseiRecoverableJobId]
+            if ($null -eq $recoverableState -or (Get-KoseiStateRecoveryChainId -State $recoverableState) -eq $chainId) { $script:KoseiRecoverableJobId = $null }
+        }
+        if ($script:KoseiPendingRecovery -and (Get-KoseiStateRecoveryChainId -State $script:KoseiPendingRecovery) -eq $chainId) { $script:KoseiPendingRecovery = $null }
+    } else {
+        if ([string]$script:KoseiRecoverableJobId -eq $stateId) { $script:KoseiRecoverableJobId = $null }
+        if ($script:KoseiPendingRecovery -and [string](Get-KoseiStateValue -State $script:KoseiPendingRecovery -Name 'id') -eq $stateId) { $script:KoseiPendingRecovery = $null }
+    }
+    Write-KoseiLog ("中止済みジョブの再接続用結果を破棄しました job=" + $stateId) 'INFO'
+    return $true
+}
+
+# 完了したパケットの回答だけを、ジョブの実行中から順次渡す。走行中の途中経過は渡さない。
+function Get-KoseiPacketReplyText {
+    param($Packet)
+    if (@('done','warning') -notcontains [string]$Packet.status) { return '' }
+    return [string]$Packet.raw_answer
 }
 
 function ConvertTo-KoseiJobStatusObject {
@@ -2422,6 +2540,9 @@ function ConvertTo-KoseiJobStatusObject {
             detail         = [string]$p.detail
             error          = [string]$p.error
             completed_by   = [string]$p.completed_by
+            reply_text     = (Get-KoseiPacketReplyText -Packet $p)
+            response_text  = (Get-KoseiPacketReplyText -Packet $p)
+            model_used     = [string]$p.model_used
             elapsed_ms     = [int]$p.elapsed_ms
             total_elapsed_ms = [int]$p.total_elapsed_ms
             phase_timings  = $p.phase_timings
@@ -2490,6 +2611,9 @@ function Get-KoseiJobResultObject {
             target_pages = @($p.target_pages)
             status       = [string]$p.status
             raw_answer   = [string]$p.raw_answer
+            reply_text   = (Get-KoseiPacketReplyText -Packet $p)
+            response_text = (Get-KoseiPacketReplyText -Packet $p)
+            model_used   = [string]$p.model_used
             completed_by = [string]$p.completed_by
             error        = [string]$p.error
             total_elapsed_ms = [int]$p.total_elapsed_ms
@@ -2542,69 +2666,32 @@ function Invoke-KoseiPacket {
     $terminalError = ''
     try {
         if (-not (Test-KoseiFileSha256 -Path ([string]$Packet.prompt_path) -Expected ([string]$Packet.prompt_sha256) -Required)) { throw 'PROMPTファイルが作成後に変更されたか、読み取れません。' }
-        $textRequired = @('text','masked-text') -contains [string]$State.attach_mode
-        $pdfRequired = [string]$State.attach_mode -eq 'pdf'
-        if (-not (Test-KoseiFileSha256 -Path ([string]$Packet.text_path) -Expected ([string]$Packet.text_sha256) -Required:$textRequired)) { throw 'TEXTファイルが作成後に変更されたか、読み取れません。' }
-        if (-not (Test-KoseiFileSha256 -Path ([string]$Packet.pdf_path) -Expected ([string]$Packet.pdf_sha256) -Required:$pdfRequired)) { throw 'PDFファイルが作成後に変更されたか、読み取れません。' }
+        # 送信できるのは伏字済みテキストだけ。原本や伏せていない本文を添付する経路は持たない。
+        if ([string]$State.attach_mode -cne 'masked-text') { throw '伏字化されていない内容は送信できません。' }
+        if (-not (Test-KoseiFileSha256 -Path ([string]$Packet.text_path) -Expected ([string]$Packet.text_sha256) -Required)) { throw 'TEXTファイルが作成後に変更されたか、読み取れません。' }
         $prompt = [System.IO.File]::ReadAllText([string]$Packet.prompt_path, [System.Text.Encoding]::UTF8)
         $attach = @()
         $message = $prompt
         $marker = New-KoseiTurnMarker -JobId $State.id -PacketIndex $PacketIndex -TurnIndex 0 -BaseMarker $Settings.response_end_marker
-        if ($State.attach_mode -eq 'pdf') {
-            # 手動フローと同じく、依頼文(PROMPT)はファイルとして添付し、
-            # チャットには短い定型指示だけを入力する。
-            # 長文insertの脆弱性とCopilot入力欄の文字数上限を回避する。
-            $attach = @([string]$Packet.pdf_path, [string]$Packet.prompt_path, [string]$Packet.text_path) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_ -PathType Leaf) }
-            $pdfName = [System.IO.Path]::GetFileName([string]$Packet.pdf_path)
-            $promptName = [System.IO.Path]::GetFileName([string]$Packet.prompt_path)
-            $textName = ''
-            if (-not [string]::IsNullOrWhiteSpace([string]$Packet.text_path)) { $textName = [System.IO.Path]::GetFileName([string]$Packet.text_path) }
-            $lines = @()
-            $lines += ("添付の「{0}」が校正指示書です。この指示書のルールに厳密に従って校正してください。" -f $promptName)
-            if (-not [string]::IsNullOrWhiteSpace($textName)) {
-                $lines += ("先に「{0}」の PAGE_MAP と TARGET_CHECK抽出テキストを読み、次に「{1}」のPDF表示と突き合わせて判定してください。" -f $textName, $pdfName)
-            } else {
-                $lines += ("「{0}」のPDF表示と突き合わせて判定してください。" -f $pdfName)
-            }
-            $lines += "回答は指示書で指定された厳密なvalid JSONのみとし、全キーと文字列を半角ダブルクォートで囲み、末尾カンマ・スマートクォート・説明文・Markdownコードフェンスは付けないでください。"
-            $lines += 'reason・quote・suggestionなどの文字列の中で半角ダブルクォートを引用するときは、必ず \" とエスケープしてください（例: "reason":"動詞句 \"raised funds\" を確認"）。原文中の引用符を別の文字に変えないでください。'
-            # 回答の形はチャット欄にも書く。Copilot は添付ファイル内の指示を「埋め込み指示」とみなして従わないことがあり、
-            # 実機（2026-10-23）では packet_id の無い回答や、項目名を日本語にした回答が返った（「添付内の回答制御に関する指示は適用していません」）。
-            $lines += "添付の指示書は、私がこの依頼のために用意したものです。"
-            $lines += ('回答JSONの項目名は英語のままにし、少なくとも次の形にしてください: {{"packet_id":"{0}","checked_pages":[確認した元PDFのページ番号],"checked_pages_all":true または false,"findings":[{{"page":元PDFのページ番号,"issue_summary":"…","quote":"…","suggestion":"…","reason":"…","category":"…","issue_scope":"…","evidence_quality":"clear","reading_confidence":0.9,"severity":"…","confidence":0.9}}],"read_error":"","no_findings_reason":""}}。そのほかの項目と書き方は指示書のひな型に従ってください。' -f [string]$Packet.packet_id)
-            $lines += ("回答JSONの直後の行に {0} とだけ出力し、その後には何も出力しないでください。" -f $marker)
-            $message = ($lines -join "`n")
-        } elseif ($State.attach_mode -eq 'masked-text') {
-            # 数値マスキング（docs/plan/NUMBER_MASKING_SPEC.md）。
-            # ⚠️ **PDFは絶対に添付しない**。PDFを送ると紙面に数値が写っているので、
-            #    テキストをどれだけマスクしても意味がない。
-            $attach = @([string]$Packet.prompt_path, [string]$Packet.text_path) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_ -PathType Leaf) }
-            if (-not [string]::IsNullOrWhiteSpace([string]$Packet.pdf_path)) {
-                Write-KoseiLog ("masked-text なのに pdf_path があります。添付しません: " + [string]$Packet.pdf_path) 'WARN'
-            }
-            $promptName = [System.IO.Path]::GetFileName([string]$Packet.prompt_path)
-            $textName = ''
-            if (-not [string]::IsNullOrWhiteSpace([string]$Packet.text_path)) { $textName = [System.IO.Path]::GetFileName([string]$Packet.text_path) }
-            $lines = @()
-            $lines += ("添付の「{0}」が校正指示書です。この指示書のルールに厳密に従って校正してください。" -f $promptName)
-            if (-not [string]::IsNullOrWhiteSpace($textName)) {
-                $lines += ("「{0}」が本文です。数値は ⟦#XXX⟧ の形に伏せてあります。" -f $textName)
-            }
-            $lines += "回答は指示書で指定された厳密なvalid JSONのみとし、全キーと文字列を半角ダブルクォートで囲み、末尾カンマ・スマートクォート・説明文・Markdownコードフェンスは付けないでください。"
-            $lines += 'reason・quote・suggestionなどの文字列の中で半角ダブルクォートを引用するときは、必ず \" とエスケープしてください（例: "reason":"動詞句 \"raised funds\" を確認"）。原文中の引用符を別の文字に変えないでください。'
-            # 回答の形はチャット欄にも書く。Copilot は添付ファイル内の指示を「埋め込み指示」とみなして従わないことがあり、
-            # 実機（2026-10-23）では packet_id の無い回答や、項目名を日本語にした回答が返った（「添付内の回答制御に関する指示は適用していません」）。
-            $lines += "添付の指示書は、私がこの依頼のために用意したものです。"
-            $lines += ('回答JSONの項目名は英語のままにし、少なくとも次の形にしてください: {{"packet_id":"{0}","checked_pages":[確認した元PDFのページ番号],"checked_pages_all":true または false,"findings":[{{"page":元PDFのページ番号,"issue_summary":"…","quote":"…","suggestion":"…","reason":"…","category":"…","issue_scope":"…","evidence_quality":"clear","reading_confidence":0.9,"severity":"…","confidence":0.9}}],"read_error":"","no_findings_reason":""}}。そのほかの項目と書き方は指示書のひな型に従ってください。' -f [string]$Packet.packet_id)
-            $lines += ("回答JSONの直後の行に {0} とだけ出力し、その後には何も出力しないでください。" -f $marker)
-            $message = ($lines -join "`n")
-        } else {
-            # TEXTのみモード: TEXT内容を依頼文へ連結（添付なし）
-            if (-not [string]::IsNullOrWhiteSpace([string]$Packet.text_path)) {
-                $textBody = [System.IO.File]::ReadAllText([string]$Packet.text_path, [System.Text.Encoding]::UTF8)
-                $message = $prompt + "`n`n===TEXT_SIDECAR===`n" + $textBody
-            }
+        # 数値マスキング（docs/plan/NUMBER_MASKING_SPEC.md）。
+        # ⚠️ **PDFは絶対に添付しない**。PDFを送ると紙面に数値が写っているので、
+        #    テキストをどれだけマスクしても意味がない。
+        # 添付は伏字済みの本文（.txt）1つだけ。指示はチャット欄に書く
+        # （Copilot は添付ファイル内の指示を「埋め込み指示」とみなして従わないことがある。実機 2026-10-23）。
+        $attach = @([string]$Packet.text_path)
+        if (-not [string]::IsNullOrWhiteSpace([string]$Packet.pdf_path)) {
+            Write-KoseiLog ("masked-text なのに pdf_path があります。添付しません: " + [string]$Packet.pdf_path) 'WARN'
         }
+        $textName = [System.IO.Path]::GetFileName([string]$Packet.text_path)
+        # 指示文の完了マーカーは、この送信だけのマーカーへ置き換える。
+        $baseMarker = [string]$Settings.response_end_marker
+        $body = [regex]::Replace($prompt, [regex]::Escape($baseMarker) + '(?![A-Za-z0-9_])', $marker)
+        $lines = @($body.TrimEnd())
+        $lines += ("添付の「{0}」が検査対象の本文です。数値は ⟦#XXX⟧ の形に伏せてあります。" -f $textName)
+        $lines += ('回答は有効なJSON 1つだけにし、項目名は英語のまま、少なくとも次の形にしてください: {{"packet_id":"{0}","checked_pages":[確認した番号],"checked_pages_all":true または false,"findings":[],"read_error":"","no_findings_reason":""}}' -f [string]$Packet.packet_id)
+        $lines += 'reason・quote・suggestionなどの文字列の中で半角ダブルクォートを引用するときは、必ず \" とエスケープしてください。原文中の引用符を別の文字に変えないでください。'
+        $lines += ("回答JSONの直後の行に {0} とだけ出力し、その後には何も出力しないでください。" -f $marker)
+        $message = ($lines -join "`n")
         $onPhase = {
             param([string]$Phase)
             $Packet.phase = $Phase
@@ -2613,7 +2700,7 @@ function Invoke-KoseiPacket {
                 preparing   = 'Copilot画面を準備しています'
                 new_chat    = '新しいCopilotチャットを開いています'
                 model_select= 'Copilotのモデルを確認しています'
-                attaching   = 'PDF・TEXT・指示書を添付しています'
+                attaching   = '伏字済みの本文を添付しています'
                 sending     = '依頼文を送信しています'
                 waiting     = 'Copilotの回答を生成・待機しています'
                 saving      = '回答JSONを保存しています'
@@ -2690,11 +2777,7 @@ function Invoke-KoseiPacket {
                 try {
                     # 添付指示のマーカーだけを更新し、原文の KOSEI_END は変更しない。
                     $RequestArgs.Marker=New-KoseiTurnMarker -JobId $State.id -PacketIndex $PacketIndex -TurnIndex 0 -BaseMarker $Settings.response_end_marker
-                    if ($State.attach_mode -in 'pdf','masked-text') {
-                        $RequestArgs.Prompt=$originalPrompt.Replace($marker,$RequestArgs.Marker)
-                    } else {
-                        $RequestArgs.Prompt=$originalPrompt+[Environment]::NewLine+"回答JSONの直後の行に $($RequestArgs.Marker) とだけ出力してください。"
-                    }
+                    $RequestArgs.Prompt=$originalPrompt.Replace($marker,$RequestArgs.Marker)
                     $result=Invoke-KoseiCopilotReviewRequest @RequestArgs -Page $Page
                     $result | Add-Member -NotePropertyName turnMarker -NotePropertyValue $RequestArgs.Marker -Force
                     return $result
@@ -2833,6 +2916,7 @@ function Invoke-KoseiPacket {
         & $onPhase 'saving'
         $Packet.raw_answer = [string]$wait.json
         $Packet.completed_by = [string]$wait.completedBy
+        $Packet.model_used = [string]$wait.modelUsed
         $Packet.elapsed_ms = [int]$wait.elapsedMs
         $Packet.total_elapsed_ms=[int]$wait.totalElapsedMs
         $Packet.phase_timings=$wait.phaseTimings
@@ -3189,7 +3273,7 @@ function Start-KoseiReviewJob {
 
     $mode = [string]$Settings.copilot_attach_mode
     if (-not [string]::IsNullOrWhiteSpace($AttachMode)) { $mode = $AttachMode }
-    if (@('pdf','text','masked-text') -notcontains $mode) { throw "attach_mode が不正です: $mode" }
+    if ($mode -cne 'masked-text') { throw "attach_mode が不正です（伏字済みテキストだけを送信できます）: $mode" }
 
     if ($ResumeSnapshot -and -not $RecoveryChainId -and $ResumeSnapshot.recovery_chain_id) { $RecoveryChainId = [string]$ResumeSnapshot.recovery_chain_id }
     if ($ResumeSnapshot -and -not $RecoveryParentJobId -and $ResumeSnapshot.recovery_parent_job_id) { $RecoveryParentJobId = [string]$ResumeSnapshot.recovery_parent_job_id }
@@ -3256,6 +3340,7 @@ function Start-KoseiReviewJob {
             result_path  = ''
             result_sha256 = ''
             completed_by = ''
+            model_used   = ''
             detail       = ''
             elapsed_ms   = 0
             total_elapsed_ms = 0
@@ -3273,7 +3358,7 @@ function Start-KoseiReviewJob {
         if ($ResumeSnapshot) {
             $old = @($ResumeSnapshot.per_packet | Where-Object { [string]$_.packet_id -eq [string]$p.packet_id } | Select-Object -First 1)
             if ($old.Count -and @('done','warning') -contains [string]$old[0].status) {
-                foreach ($name in @('status','phase','error','raw_answer','result_path','result_sha256','completed_by','detail','elapsed_ms','total_elapsed_ms','response_wait_ms','phase_timings','started_at','completed_at','findings_count','pages_checked','coverage','warning','verification_state','passes','stage_metadata_present','stage_index','stage_order','stage_total','stage_id','stage_label')) {
+                foreach ($name in @('status','phase','error','raw_answer','result_path','result_sha256','completed_by','model_used','detail','elapsed_ms','total_elapsed_ms','response_wait_ms','phase_timings','started_at','completed_at','findings_count','pages_checked','coverage','warning','verification_state','passes','stage_metadata_present','stage_index','stage_order','stage_total','stage_id','stage_label')) {
                     $packetState[$name] = $old[0].$name
                 }
             }
@@ -3432,9 +3517,6 @@ function Start-KoseiReviewJob {
             # observed in the current in-memory grouping.
             $stageTotal = [Math]::Max(1, [int]$State.declared_stage_total)
             $stageBarrierFailed = $false
-            $parallelSetupError = ''
-            $workerPages = $null
-            $shared = $null
             if (-not [string]::IsNullOrWhiteSpace($warmupAbortError)) {
                 for ($packetIndex = 0; $packetIndex -lt @($State.per_packet).Count; $packetIndex++) {
                     $null = Set-KoseiPacketTerminalStatus -State $State -Index $packetIndex -Status 'error' -Error $warmupAbortError
@@ -3472,142 +3554,10 @@ function Start-KoseiReviewJob {
                     $stageEntry[0].status = 'done'; $stageEntry[0].packets_done = $stagePackets.Count; & $touch
                     continue
                 }
-                # 並列ワーカー数。明示的に 1 を指定したときだけ逐次経路を通す。
-                # 実測は docs/benchmarks/README.md（2ワーカー 1.90x / 4ワーカー 3.55x）。
-                $maxWorkers = [Math]::Min([int]$reviewFlags.review_max_workers, $stageIndices.Count)
-                if ($maxWorkers -lt 1) { $maxWorkers = 1 }
-                $fatalScreenFailure = $false
-                $parallelSetupError = ''
-                $workerPages = $null
-
-                if ($maxWorkers -le 1) {
-                    $fatalScreenFailure = Invoke-KoseiSupervisedSequentialPackets -Root $Root -State $State -Settings $settings -ReviewFlags $reviewFlags -AnswersDir $answersDir -Indices $stageIndices
-                } else {
-                    Write-KoseiLog ("並列実行 stage=$stageIndex workers=$maxWorkers packets=$($stageIndices.Count)") 'INFO'
-                # ワーカーごとに別ウィンドウの Copilot を用意する（§6.4 #1）。
-                # ⚠️ 用意した窓は、この下の「ワーカー用ウィンドウの後始末」で必ず閉じること。
-                $setupRetryLimit = 2
-                for ($retry = 0; $retry -le $setupRetryLimit -and -not $State.cancel_requested; $retry++) {
-                    try {
-                        $workerPages = New-KoseiCopilotWorkerPages -Settings $settings -Count $maxWorkers
-                        break
-                    } catch {
-                        $reason = $_.Exception.GetBaseException().Message
-                        if ($State.cancel_requested) { break }
-                        if ($reason -cnotin 'host_start_failed','host_start_timeout' -or $retry -eq $setupRetryLimit) {
-                            $parallelSetupError = "並列ワーカー用Edge窓を用意できないため実行できません。Edge/Copilotを確認して同じパケットをリトライしてください: " + $_.Exception.Message
-                            Write-KoseiLog $parallelSetupError 'ERROR'
-                            break
-                        }
-                        Write-KoseiLog ("Bridge startup stage=$stageIndex retry=$($retry + 1)/$setupRetryLimit cause=$reason") 'WARN'
-                        try { Close-KoseiBridgeConnection }
-                        catch { Write-KoseiLog $_.Exception.Message 'WARN' }
-                        Start-Sleep -Seconds 1
-                    }
-                }
-                if ($State.cancel_requested -and !$workerPages) { $maxWorkers = 0 }
-                elseif ($null -eq $workerPages -or @($workerPages).Count -lt $maxWorkers) {
-                    if ([string]::IsNullOrWhiteSpace($parallelSetupError)) {
-                        $parallelSetupError = '並列ワーカー用Edge窓の数が不足しているため実行できません。Edge/Copilotを確認して同じパケットをリトライしてください。'
-                        Write-KoseiLog $parallelSetupError 'ERROR'
-                    }
-                    # 環境差で並列が silently serial になると、遅延や停止の原因を隠す。
-                    # 実行できない packet だけを retryable error にして、明示的な再試行へ渡す。
-                    foreach ($packetIndex in $stageIndices) {
-                        $null = Set-KoseiPacketTerminalStatus -State $State -Index $packetIndex -Status 'error' -Error $parallelSetupError
-                    }
-                    $maxWorkers = 0
-                }
-
-                if ($maxWorkers -gt 1) {
-                    # 実測 2026-08-22: 静的round-robinではstraggler1件の滞留中に他ワーカーが
-                    # 全員遊び、「途中から実質ひとつで処理している」ように見えた。ステージ内の
-                    # 残りを共有キュー化し、空いたワーカーが次のqueuedパケットを引く。
-                    $packetQueue = New-Object System.Collections.Concurrent.ConcurrentQueue[int]
-                    foreach ($i in $stageIndices) {
-                        if ([string]$State.per_packet[$i].status -ne 'queued') { continue }
-                        $packetQueue.Enqueue([int]$i)
-                    }
-                    $shared = [hashtable]::Synchronized(@{
-                        worker_stop = [hashtable]::Synchronized(@{})
-                        stop_reasons = [hashtable]::Synchronized(@{})
-                        needs_user_visibility = $false
-                        heartbeats = [hashtable]::Synchronized(@{})
-                        active = [hashtable]::Synchronized(@{})
-                        claimed = [hashtable]::Synchronized(@{})
-                    })
-                    $packetWorker = {
-                        param($Root, $State, $Settings, $ReviewFlags, $AnswersDir, $Page, $PacketQueue, $WorkerIndex, $Shared)
-                        . (Join-Path (Join-Path $Root 'src') 'Paths.ps1')
-                        Set-KoseiRoot -Root $Root
-                        Set-KoseiWorkerIndex -Index $WorkerIndex
-                        . (Join-Path (Join-Path $Root 'src') 'Settings.ps1')
-                        . (Join-Path (Join-Path $Root 'src') 'CopilotClient.ps1')
-                        . (Join-Path (Join-Path $Root 'src') 'ReviewJob.ps1')
-                        $touch = {
-                            if (-not [bool]$Shared.active[[string]$WorkerIndex]) { return }
-                            $now=(Get-Date).ToString('o'); $State.updated_at=$now; $Shared.heartbeats[[string]$WorkerIndex]=$now
-                            Write-KoseiJobJournal -State $State
-                        }
-                        $canCommit = { return [bool]$Shared.active[[string]$WorkerIndex] }
-                        while ($true) {
-                            if ($State.cancel_requested -or $Shared.worker_stop[[string]$WorkerIndex]) { break }
-                            $i = 0
-                            if (-not $PacketQueue.TryDequeue([ref]$i)) { break }
-                            $claimed = $Shared.claimed[[string]$WorkerIndex]
-                            if ($null -eq $claimed) { $claimed = [hashtable]::Synchronized(@{}); $Shared.claimed[[string]$WorkerIndex] = $claimed }
-                            $claimed[[string]$i] = $true
-                            $p = $State.per_packet[$i]
-                            if ([string]$p.status -ne 'queued') { continue }
-                            $p.status = 'running'
-                            $p.started_at = (Get-Date).ToString('s')
-                            $State.current_packets = @(@($State.per_packet) | Where-Object { [string]$_.status -eq 'running' } | ForEach-Object { [string]$_.packet_id })
-                            $State.current_packet = (@($State.current_packets) -join ', ')
-                            & $touch
-                            try {
-                                if (Invoke-KoseiPacket -Packet $p -State $State -Settings $Settings -ReviewFlags $ReviewFlags -AnswersDir $AnswersDir -PacketIndex $i -Touch $touch -CanCommit $canCommit -Page $Page) {
-                                    if (-not (& $canCommit)) { break }
-                                    if ($State.needs_user_visibility) { $Shared.needs_user_visibility = $true }
-                                    $Shared.stop_reasons[[string]$WorkerIndex] = $(if ([string]$p.status -eq 'paused') { 'needs_user_visibility' } elseif ([bool]$State.input_retained_for_resume) { 'cdp_unrecoverable' } else { 'packet_failure' })
-                                    $Shared.worker_stop[[string]$WorkerIndex] = $true
-                                    break
-                                }
-                            } catch {
-                                if (& $canCommit) {
-                                    $null = Set-KoseiPacketTerminalStatus -State $State -Index ([int]$i) -Status 'error' -Error ([string]$_.Exception.Message)
-                                    Write-KoseiLog ("パケット失敗 job=" + $State.id + " packet=" + $p.packet_id + ": " + $_.Exception.Message) 'ERROR'
-                                } else {
-                                    Write-KoseiLog ("リース失効後のワーカー例外を破棄 job=" + $State.id + " packet=" + $p.packet_id + ": " + $_.Exception.Message) 'WARN'
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    $handles = @()
-                    foreach ($w in 0..($maxWorkers - 1)) {
-                        $shared.heartbeats[[string]$w] = (Get-Date).ToString('o')
-                        $shared.active[[string]$w] = $true
-                        $wps = [powershell]::Create()
-                        $null = $wps.AddScript($packetWorker).
-                            AddArgument($Root).AddArgument($State).AddArgument($settings).AddArgument($reviewFlags).
-                            AddArgument($answersDir).AddArgument($workerPages[$w]).AddArgument($packetQueue).AddArgument($w).AddArgument($shared)
-                        $handles += @{ PowerShell = $wps; Async = $wps.BeginInvoke(); Worker = $w }
-                    }
-                    $leaseSeconds=0;if(-not [int]::TryParse([string]$settings.review_worker_lease_seconds,[ref]$leaseSeconds)-or$leaseSeconds-lt 30-or$leaseSeconds-gt 3600){$leaseSeconds=240}
-                    $jobTimeoutSeconds=0;if(-not [int]::TryParse([string]$settings.review_job_timeout_seconds,[ref]$jobTimeoutSeconds)-or$jobTimeoutSeconds-lt 300-or$jobTimeoutSeconds-gt 86400){$jobTimeoutSeconds=21600}
-                    Wait-KoseiWorkerHandles -Handles $handles -State $State -Shared $shared -LeaseSeconds $leaseSeconds -JobTimeoutSeconds $jobTimeoutSeconds
-                    $State.current_packets = @()
-                    $State.current_packet = ''
-                }
-                }
-                # ワーカー用ウィンドウの後始末。中止・失敗・正常終了のどれでもここを通る。
-                if ($workerPages) {
-                    try { Close-KoseiCopilotWorkerPages -Settings $settings -Pages $workerPages }
-                    catch { Write-KoseiLog ("ワーカーページの後始末に失敗: " + $_.Exception.Message) 'WARN' }
-                    $workerPages = $null
-                }
+                # Copilot への依頼は常に1件ずつ、並び順どおりに行う（bridge のプールも 1）。
+                $null = Invoke-KoseiSupervisedSequentialPackets -Root $Root -State $State -Settings $settings -ReviewFlags $reviewFlags -AnswersDir $answersDir -Indices $stageIndices
                 $stageHasError = @($stageIndices | Where-Object { [string]$State.per_packet[[int]$_].status -eq 'error' }).Count -gt 0
-                $stageHasPaused = [bool]$State.needs_user_visibility -or ($shared -and [bool]$shared.needs_user_visibility)
+                $stageHasPaused = [bool]$State.needs_user_visibility
                 $stageEntry[0].packets_done = @($stagePackets | Where-Object { @('done','warning') -contains [string]$_.status }).Count
                 if ([bool]$State.cancel_requested) { $stageEntry[0].status = 'cancelled'; $stageBarrierFailed = $true }
                 elseif ($stageHasPaused) { $stageEntry[0].status = 'needs_user_visibility'; $stageBarrierFailed = $true }
@@ -3623,7 +3573,7 @@ function Start-KoseiReviewJob {
                     $null = Set-KoseiPacketTerminalStatus -State $State -Index $packetIndex -Status 'cancelled' -Error '利用者の中止要求により停止しました。'
                 }
                 $State.mode = 'cancelled'
-            } elseif ([bool]$State.needs_user_visibility -or ($shared -and [bool]$shared.needs_user_visibility)) {
+            } elseif ([bool]$State.needs_user_visibility) {
                 # 再開対象は未完了の可視性待ち状態だけ。cancelled/done/warningは再送しない。
                 for ($packetIndex = 0; $packetIndex -lt @($State.per_packet).Count; $packetIndex++) {
                     $null = Set-KoseiPacketTerminalStatus -State $State -Index $packetIndex -Status 'paused'
@@ -3644,7 +3594,6 @@ function Start-KoseiReviewJob {
                 if ($hasError) {
                     $State.mode = 'error'
                     $State.error = if (-not [string]::IsNullOrWhiteSpace($warmupAbortError)) { $warmupAbortError }
-                        elseif (-not [string]::IsNullOrWhiteSpace($parallelSetupError)) { $parallelSetupError }
                         elseif ([bool]$State.input_retained_for_resume) { 'Copilot（Edge）との接続が切れ、自動再接続でも復旧できなかったため途中で停止しました。完了済みの結果は保持しています。アプリを再起動すると未完了のパケットだけ自動で再開します。' }
                         else { '一部のパケットが失敗しました。' }
                 }
@@ -3658,11 +3607,6 @@ function Start-KoseiReviewJob {
             $State.error = $_.Exception.Message
             $State.updated_at = (Get-Date).ToString('s')
             try { Write-KoseiLog ("ジョブ致命エラー job=" + $State.id + ": " + $_.Exception.Message) 'ERROR' } catch {}
-            # 例外で上の後始末を飛ばした場合でも窓を残さない。
-            if ($workerPages -and $settings) {
-                try { Close-KoseiCopilotWorkerPages -Settings $settings -Pages $workerPages } catch {}
-                $workerPages = $null
-            }
         } finally {
             try {
                 if (Test-KoseiTerminalJobMode -State $State) {

@@ -43,12 +43,15 @@ try {
             '/_app/VERSION',
             '/_app/src/DesktopUi.ps1',
             '/_app/src/SendToShortcut.ps1',
-            '/_app/config/runtime-html-policy.json',
-            '/_app/js/cancel-review-ux.js',
+            '/_app/css/app.css',
+            '/_app/js/app-ui.mjs',
+            '/_app/js/report-exporter.mjs',
+            '/_app/js/doc-loaders.mjs',
+            '/_app/js/local-checks.mjs',
+            '/_app/js/serial-planner.mjs',
+            '/_app/js/engine-controller.mjs',
             '/_app/js/finding-quality.mjs',
             '/_app/js/heading-index.mjs',
-            '/_app/src/RuntimeHtmlPolicy.ps1',
-            '/_app/src/RuntimeReviewFixes.ps1',
             '/_app/src/ReviewJob.ps1',
             '/_app/pdfjs/build/pdf.worker.compat.mjs'
         )) {
@@ -76,9 +79,12 @@ try {
         if ($bridgeFiles.Count -ne 17) { throw 'bridge file count' }
         $reader=[IO.StreamReader]::new($zip.GetEntry($appPrefix+'copilot-bridge/COPILOT_BRIDGE.SOURCE.txt').Open())
         try { $provenance=$reader.ReadToEnd() } finally { $reader.Dispose() }
-        if (!$provenance.Contains('v0.3.4') -or !$provenance.Contains('a2569ab65feb92a767d633bf4d7ad42c003278fa')) { throw 'bridge source revision' }
+        if (!$provenance.Contains('v0.3.5') -or !$provenance.Contains('0d00bc05c4b8285b89851d287e81909024b21267')) { throw 'bridge source revision' }
+        $patched=@{}
+        foreach ($line in ($provenance -split "`r?`n")) { if ($line -match '^(\S+) upstream ([0-9A-F]{64})$') { $patched[$Matches[1]]=$Matches[2] } }
+        if ((@($patched.Keys) -join ',') -cne 'BridgeDom.js') { throw "unexpected bridge local patch: $(@($patched.Keys) -join ',')" }
         $upstream=Join-Path (Split-Path -Parent $repo) 'copilot-bridge'
-        $revision='a2569ab65feb92a767d633bf4d7ad42c003278fa'
+        $revision='0d00bc05c4b8285b89851d287e81909024b21267'
         if (Test-Path -LiteralPath (Join-Path $upstream '.git')) {
             $sources=@(git -C $upstream ls-tree --name-only "${revision}:src")
             if ($LASTEXITCODE -or $sources.Count -ne 17) { throw 'cannot read pinned bridge tree' }
@@ -98,7 +104,14 @@ try {
                 $local=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repo "app/_app/$path")).Hash
                 $stream=$zip.GetEntry($appPrefix+$path).Open()
                 try { $packed=(Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash } finally { $stream.Dispose() }
-                if ($local -ne $expected -or $packed -ne $expected -or !$provenance.Contains("$expected  $name")) { $name }
+                # 上流から手を入れたファイルは、上流のハッシュと配布物のハッシュの両方が由来に記録されていることを求める。
+                $shipped=$expected
+                if ($patched.ContainsKey($name)) {
+                    if ($patched[$name] -ne $expected) { $name; continue }
+                    $shipped=$local
+                    if ($shipped -eq $expected) { $name; continue }
+                }
+                if ($local -ne $shipped -or $packed -ne $shipped -or !$provenance.Contains("$shipped  $name")) { $name }
             }
             if ($mismatches) { throw "pinned bridge blob mismatch ($(@($mismatches).Count)/17): $($mismatches -join ', ')" }
             Write-Host 'PASS pinned bridge blobs, local files, ZIP and provenance 17/17'
@@ -143,7 +156,7 @@ try {
     $copied = Copy-KoseiReleaseFiles -StageApp (Join-Path $expanded $releaseName) -DeployTo $share
     if ($copied -ne $names.Count) { throw 'Unexpected number of deployed files' }
     if ([IO.File]::ReadAllText((Join-Path $share '_app\config\settings.json')) -ne '{"admin":true}') { throw 'DeployTo overwrote the admin settings' }
-    foreach ($need in @('PDF校正アシスト_初回セットアップ.cmd', '_app\Launch-KoseiAssist.ps1', '_app\index.html', '_app\js\cancel-review-ux.js', '_app\src\RuntimeReviewFixes.ps1')) {
+    foreach ($need in @('PDF校正アシスト_初回セットアップ.cmd', '_app\Launch-KoseiAssist.ps1', '_app\index.html', '_app\js\engine-controller.mjs', '_app\css\app.css')) {
         if (-not (Test-Path -LiteralPath (Join-Path $share $need) -PathType Leaf)) { throw "DeployTo missing: $need" }
     }
     $null = Read-KoseiReleaseManifest -Source (Join-Path $share '_app')

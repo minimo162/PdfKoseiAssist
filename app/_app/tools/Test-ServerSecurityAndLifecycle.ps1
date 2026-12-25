@@ -259,7 +259,7 @@ try {
     Assert-True ($script:TestServerState.ShouldStop -and $stopWatch.ElapsedMilliseconds -lt 5000) 'warmup must not block shutdown'
     $script:TestServerState.ShouldStop=$false
     $jobPayload = @{
-        attach_mode = 'text'
+        attach_mode = 'masked-text'
         packets = @(@{ packet_id = 'P001'; prompt = 'check this'; text = 'body text'; target_pages = @(1) })
     } | ConvertTo-Json -Depth 10 -Compress
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -303,9 +303,8 @@ try {
         '/',
         '/index.html',
         '/VERSION',
-        '/js/cancel-review-ux.js',
-        '/js/cancel-review-ux.js?v=78',
         '/js/review-merge.mjs',
+        '/js/review-merge.mjs?v=78',
         '/pdfjs/build/pdf.min.mjs',
         '/pdfjs/build/pdf.worker.compat.mjs',
         '/pdfjs/cmaps/78-EUC-H.bcmap',
@@ -365,7 +364,7 @@ try {
     })
     $m3State = [hashtable]::Synchronized(@{
         id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-        attach_mode = 'text'
+        attach_mode = 'masked-text'
         packets_done = 1
         error = ''
         needs_user_visibility = $false
@@ -391,7 +390,6 @@ try {
     Copy-Item -LiteralPath (Join-Path $appRoot 'VERSION') -Destination $fakeAppRoot
     Copy-Item -Path (Join-Path $appRoot 'src\*.ps1') -Destination $fakeSrcDir
     Copy-Item -LiteralPath (Join-Path $appRoot 'copilot-bridge') -Destination $fakeAppRoot -Recurse
-    Copy-Item -LiteralPath (Join-Path $appRoot 'config\runtime-html-policy.json') -Destination $fakeConfigDir
 
     $portOther404 = Get-FreeTcpPort
     $portOther200 = Get-FreeTcpPort

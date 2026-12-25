@@ -16,7 +16,6 @@ import { resolvePassSchedule } from "../js/pass-schedule.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const read = f => readFileSync(join(here, "..", f), "utf8");
-const indexHtml = read("index.html");
 const reviewJob = read("src/ReviewJob.ps1");
 const server = read("src/Server.ps1");
 const settings = read("src/Settings.ps1");
@@ -52,42 +51,6 @@ const lensesOf = r => r.passes.map(p => p.lens);
       .every(p => p.chat_mode === "Reuse" && p.attach === false));
 }
 
-// --- 2. 配線: ブラウザ → サーバー → ジョブ -----------------------------
-{
-  // index.html: 2種類のパケットとも kind / has_ref を積んでいる
-  const kindLines = [...indexHtml.matchAll(/kind: effectivePacket\.kind \|\| "(proofread|consistency)"/g)].map(m => m[1]);
-  t("index.html が proofread / consistency の両方に kind を積む",
-    kindLines.includes("proofread") && kindLines.includes("consistency"));
-  t("index.html が has_ref を積む（REFページが実在するときだけ真）",
-    (indexHtml.match(/const hasRef = \(effectivePacket\.referenceSections \|\| \[\]\)\.some\(sec => sec\.pages\?\.length > 0\)/g) || []).length === 2
-    && (indexHtml.match(/has_ref: hasRef/g) || []).length === 2);
-
-  // Server.ps1: 受理して per-packet へ渡す（未知 kind は proofread へ寄せる）
-  t("Server.ps1 が kind を allowlist で受理", /'proofread',\s*'consistency'\s*\)\s*-notcontains \$kind/.test(server));
-  t("Server.ps1 が kind / has_ref を保存", /kind\s*=\s*\$kind/.test(server) && /has_ref\s*=\s*\[bool\]\$p\.has_ref/.test(server));
-
-  // ReviewJob.ps1: per_packet に保持し、profile 選択と REF 判定に使う
-  t("ReviewJob が per_packet に kind / has_ref を持つ",
-    /kind\s*=\s*\$\(if \(@\('proofread','consistency'\)/.test(reviewJob) && /has_ref\s*=\s*\[bool\]\$p\.has_ref/.test(reviewJob));
-  t("ReviewJob が kind=consistency で consistency プロファイルを選ぶ",
-    /\[string\]\$Packet\.kind -eq 'consistency'[\s\S]{0,120}review_profile_consistency/.test(reviewJob));
-  t("ReviewJob が HasRef をパケットから渡す（以前は $false 固定だった）",
-    /Get-KoseiPassSchedule -Profile \$reviewProfile -HasRef \(\[bool\]\$Packet\.has_ref\)/.test(reviewJob));
-  t("観点追撃文にも HasRef を渡す", /New-KoseiLensFollowupPrompt[^\n]*-HasRef \(\[bool\]\$Packet\.has_ref\)/.test(reviewJob));
-  t("gap追撃文にも HasRef を渡す", /New-KoseiGapFollowupPrompt[^\n]*-HasRef \(\[bool\]\$Packet\.has_ref\)/.test(reviewJob));
-  t("REFなしのwordingは同じ日本語を推測しない", /\$Lens -eq 'wording' -and -not \$HasRef[\s\S]{0,300}同じ日本語.*推測しません/.test(reviewJob));
-  t("単一箇所のspelling/grammarへ両引用ルールを強制しない", /\$comparisonRule = if \(@\('broad','numbers','names','translation','structure','wording','terms','ellipsis'\) -contains \$Lens\)/.test(reviewJob));
-
-  // 整合性レビューは観点passが前提の新機能なので、review_engine の設定(legacy でも)に左右されない。
-  // 実測1・2回目はこの取りこぼしで観点passが一度も走っていなかった。
-  t("kind=consistency は multipass を強制する",
-    /\$packetEngine = if \(\[string\]\$Packet\.kind -eq 'consistency'\) \{ 'multipass' \}/.test(reviewJob));
-  t("proofread は従来どおり flag に従う（K34）",
-    /else \{ \[string\]\$ReviewFlags\.review_engine \}/.test(reviewJob));
-  t("multipass 判定は packetEngine を見る",
-    /if \(\$packetEngine -eq 'multipass' -and/.test(reviewJob));
-}
-
 // --- 3. PS 側の profile 定義が JS と一致している ------------------------
 {
   const psProfiles = {};
@@ -103,24 +66,6 @@ const lensesOf = r => r.passes.map(p => p.lens);
   }
   t("REF必須観点が PS と JS で一致（translation / ellipsis）",
     /\$refRequired = @\('translation', 'ellipsis'\)/.test(reviewJob));
-}
-
-// --- 4. 観点の定義とラベルが揃っている ---------------------------------
-{
-  for (const lens of ["wording", "ellipsis"]) {
-    t(`${lens} の観点定義が ReviewJob にある`, new RegExp(`^\\s+${lens}\\s+= @\\{ label =`, "m").test(reviewJob));
-    t(`${lens} の表示ラベルが index.html にある`, new RegExp(`${lens}: "`).test(indexHtml));
-  }
-  // REF の有無で引き渡す観点が変わる。REF が無いと ellipsis は成立しないので出さない。
-  t("整合性プロンプトが 訳語の揺れ/省略 を後続passへ引き渡す",
-    /\$\{hasRefInPacket \? "訳語の揺れ・日本語特有の省略の逐語訳" : japaneseTarget \? "用語・表記の揺れ" : "訳語の揺れ"\}は、\s*\n?\s*このあと同じ資料に対して観点を絞って追加で質問します/.test(indexHtml));
-
-  // ⚠️ REF を添付しないのに「REFに合わせて修正案を出せ」と書いてはいけない。
-  //    §2.1 #3（添付していないPDFを参照させていた）と同じ型の欠陥になる。
-  t("REFが無いときは翻訳整合を指示しない",
-    /翻訳の当否は\*\*判断しないでください\*\*。この節に日本語原文\(REF\)は添付されていません/.test(indexHtml));
-  t("REFが無いときは省略の逐語訳も飛ばす",
-    /日本語原文が無いため、省略の逐語訳は判定できません/.test(indexHtml));
 }
 
 // --- 5. 設定 -----------------------------------------------------------

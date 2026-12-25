@@ -14,8 +14,6 @@ import { dirname, join } from "node:path";
 const here = dirname(fileURLToPath(import.meta.url));
 const read = f => readFileSync(join(here, "..", f), "utf8");
 const reviewJob = read("src/ReviewJob.ps1");
-const indexHtml = read("index.html");
-
 let failures = 0;
 const t = (name, cond) => { if (!cond) { failures++; console.error(`  FAIL ${name}`); } else console.log(`  ok   ${name}`); };
 
@@ -34,12 +32,6 @@ t("失敗passも 0 で記録（欠落させない）", /completed_by='error'; fi
 // --- PS: シリアライザが外へ出す ---
 t("status に response_wait_ms を載せる", /response_wait_ms = \[int\]\$p\.response_wait_ms\s*\n\s*passes         =/.test(reviewJob));
 t("status の passes に elapsed_ms を載せる", /findings_count=\[int\]\$_\.findings_count; elapsed_ms=\[int\]\$_\.elapsed_ms \} \}\)/.test(reviewJob));
-
-// --- UI: pass1 だけでなく全pass合計を使う ---
-t("response_wait_ms を優先して使う",
-  /Number\(p\.response_wait_ms \?\? p\.phase_timings\?\.response_wait_ms \?\? 0\)/.test(indexHtml));
-t("ターン数と1ターン平均を出す", /ターン・1ターン平均/.test(indexHtml));
-t("観点別の内訳に所要秒を添える", /sec >= 0\.1 \? `\(\$\{sec\.toFixed\(0\)\}s\)`/.test(indexHtml));
 
 // --- 集計ロジックそのものの確認（UIの式を抽出して評価する） ---
 {

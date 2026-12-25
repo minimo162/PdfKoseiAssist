@@ -83,7 +83,7 @@ function Show-KoseiDesktopDialog {
 $script:KoseiCancelConfirm='校正を中止しますか？'+"`n"+'途中までの結果は保存されません。元のPDFは変更されません。'
 
 # どちらが英文か決められなかったとき、「はい／いいえ」ではなく、組み合わせそのものを選んでもらう。
-# 返す値: 英文にするファイルの番号（0 か 1）。やめるときは -1。
+# 返す値: 校正するファイルの番号（0 から）。やめるときは -1。
 function Show-KoseiDropRoleChoice {
     param([string[]]$Names)
     Initialize-KoseiDesktopUi
@@ -93,16 +93,20 @@ function Show-KoseiDropRoleChoice {
     $choice=@{Value=-1}
     try {
         $form.Text='PDF校正アシスト：どちらが英文ですか';$form.TopMost=$true;$form.StartPosition='CenterScreen'
-        $form.ClientSize=New-Object Drawing.Size(560,250);$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
-        $label=New-Object Windows.Forms.Label;$label.Text='どちらが校正する英文PDFか、自動で判定できませんでした。正しい組み合わせを選んでください。';$label.SetBounds(20,14,520,36);$form.Controls.Add($label)
-        for($i=0;$i -lt 2;$i++){
+        $count=$Names.Count
+        $pdfPair=$count -eq 2 -and @($Names|Where-Object{[IO.Path]::GetExtension([string]$_) -ine '.pdf'}).Count -eq 0
+        if(!$pdfPair){$form.Text='PDF校正アシスト：どれを校正しますか'}
+        $form.ClientSize=New-Object Drawing.Size(560,(110+$count*70));$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
+        $label=New-Object Windows.Forms.Label;$label.Text=$(if($pdfPair){'どちらが校正する英文PDFか、自動で判定できませんでした。正しい組み合わせを選んでください。'}else{'校正する文書を自動で判定できませんでした。校正する文書を選んでください。残りは比べる資料として使います。'});$label.SetBounds(20,14,520,36);$form.Controls.Add($label)
+        for($i=0;$i -lt $count;$i++){
             $button=New-Object Windows.Forms.Button
-            $button.Text='校正する英文PDF：'+(& $short $Names[$i])+"`n"+'比較する日本語原稿：'+(& $short $Names[1-$i])
+            $others=@(0..($count-1)|Where-Object{$_ -ne $i}|ForEach-Object{$Names[$_]})
+            $button.Text=if($pdfPair){'校正する英文PDF：'+(& $short $Names[$i])+"`n"+'比較する日本語原稿：'+(& $short $Names[1-$i])}else{'校正する文書：'+(& $short $Names[$i])+"`n"+'比べる資料：'+$(if($others.Count -gt 1){'残りの'+($count-1)+'件'}else{& $short $others[0]})}
             $button.TextAlign='MiddleLeft';$button.SetBounds(20,(58+$i*70),520,60)
             $value=$i
             $button.Add_Click({$choice.Value=$value;$form.Close()}.GetNewClosure());$form.Controls.Add($button)
         }
-        $cancel=New-Object Windows.Forms.Button;$cancel.Text='校正をやめる';$cancel.SetBounds(400,205,140,30)
+        $cancel=New-Object Windows.Forms.Button;$cancel.Text='校正をやめる';$cancel.SetBounds(400,(65+$count*70),140,30)
         $cancel.Add_Click({$choice.Value=-1;$form.Close()}.GetNewClosure());$form.Controls.Add($cancel);$form.CancelButton=$cancel
         $null=$form.ShowDialog();return [int]$choice.Value
     } finally { $form.Dispose() }

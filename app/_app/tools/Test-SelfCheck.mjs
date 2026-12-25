@@ -6,26 +6,8 @@
 //     「TARGETの48と比較資料の48百万が一致していない」← 48千円 vs 48百万円。本物の誤り。
 //   数字だけを見て「同じ」と判定していたためである。単位まで見ないといけない。
 //   この道具は、その線引きが崩れていないことを見る。
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { hasEquivalentScaledNumbers } from "../js/review-merge.mjs";
-
-const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const html = readFileSync(join(ROOT, "index.html"), "utf8");
-// ⚠️ 正規表現でソース断片を抜き出す方式は、間の実装が変わるたびに壊れやすい。
-//    index.html 側に名前付きマーカーコメントを置き、ここではマーカーの
-//    間だけを機械的に抜き出す。マーカー自体が消えたら「取り出せません」で確実に落ちる。
-const START_MARKER = "/* @self-check-numeric-start */";
-const END_MARKER = "/* @self-check-numeric-end */";
-const startAt = html.indexOf(START_MARKER);
-const endAt = html.indexOf(END_MARKER);
-if (startAt < 0 || endAt < 0 || endAt <= startAt) {
-  console.error("index.html からマーカー @self-check-numeric-start/end の間を取り出せません");
-  process.exit(1);
-}
-const block = html.slice(startAt + START_MARKER.length, endAt);
-const { sameNumbers, numericColumnsMatch, extractSignedNumberTokens } = eval("(function(){" + block + "; return { sameNumbers, numericColumnsMatch, extractSignedNumberTokens }})()");
+import { extractSignedNumberTokens, numericColumnsMatch, sameNumbers } from "../js/answer-checks.mjs";
 
 const results = [];
 const check = (name, text, expected) => {
@@ -175,14 +157,6 @@ tokens("桁区切り付きの短い数値は従来どおり負数（(1,2)想定�
 // 実際の列比較には影響しないことを固定する（実害が無いことの確認）。
 cols("実測: 脚注番号が混じっても列数完全一致要求のnumericColumnsMatchは実害なし",
   "注(1) 売上高の値は 500", "注(1) 売上高の値は 500", true);
-
-// 検算で誤指摘と判断したものは、印を付けて残さず一覧から外す（§38・#192）。
-//   「誤指摘の可能性があります」と利用者に判断を渡すのは、プログラムの欠陥を押し付けることになる。
-//   指摘.csv・指摘.json には除外理由と「そう見た理由」を付けて残る。
-const afterSuspect = html.slice(html.indexOf('r.self_check = "suspect";'), html.indexOf('r.self_check = "suspect";') + 600);
-results.push({ ok: /r\.self_check_reason = reasons\.join\(" \/ "\);[\s\S]*?if \(!r\.excluded_reason\) r\.excluded_reason = "self-check-false-positive";/.test(afterSuspect),
-  name: "誤指摘と判断したものは除外（self-check-false-positive）として書き出す", detail: afterSuspect.slice(0, 200) });
-results.push({ ok: html.includes('"self-check-false-positive": "誤指摘と判断'), name: "除外理由に日本語の名前がある", detail: "" });
 
 for (const r of results) console.log(`  ${r.ok ? "ok  " : "FAIL"} ${r.name}${r.ok ? "" : "  " + r.detail}`);
 const bad = results.filter(r => !r.ok).length;

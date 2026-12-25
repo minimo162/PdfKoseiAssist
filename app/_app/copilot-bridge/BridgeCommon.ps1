@@ -1,5 +1,5 @@
 ﻿Set-StrictMode -Version 2.0
-$BridgeVersion = '0.3.4'
+$BridgeVersion = '0.3.5'
 
 $BridgeTrayTimeouts='local_timeout','remote_timeout','final_timeout'
 $BridgeSubreasons=@{

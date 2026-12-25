@@ -5,9 +5,10 @@ $bytes=[IO.File]::ReadAllBytes($source);$text=[Text.Encoding]::UTF8.GetString($b
 if($bytes[0] -eq 239 -or $text -match '(?<!\r)\n'){throw 'CMD must be UTF-8 without BOM and CRLF'}
 $tail=$text.Substring($text.IndexOf('set "PS1='));$sha=[Security.Cryptography.SHA256]::Create()
 try{$hash=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tail)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
-if($hash -ne '97b9bd307aaf3c2acab9485564c31db24e16cb53d82af91d20adf023aad19d87'){throw 'Original no-argument behavior changed'}
+if($hash -ne 'ae6cb270b330b3c772c1326d94db77290b09149441b3a5e74155fcda391f859d'){throw 'Original no-argument behavior changed'}
 $temp=Join-Path ([IO.Path]::GetTempPath()) ('kosei-cmd-'+[guid]::NewGuid().ToString('N'))
-$app=Join-Path $temp '日本語 入口';$inner=Join-Path $app '_app'
+# 括弧を含むフォルダ名（例: 「配布 (1)」）でも起動できることを同時に確かめる。
+$app=Join-Path $temp '日本語 入口 (配布)';$inner=Join-Path $app '_app'
 $null=[IO.Directory]::CreateDirectory($inner)
 $entry=Join-Path $app 'start.cmd';[IO.File]::WriteAllBytes($entry,$bytes)
 # どちらの経路も共有フォルダ配布の入口 Launch-KoseiAssist.ps1 を通り、-Entry で起動先を分ける。
@@ -43,7 +44,7 @@ try {
     $paths=@((Join-Path $app '英文 (1).pdf'),(Join-Path $app '日本語 原稿.pdf'))
     $drop=Invoke-TestCmd $paths
     if($drop.entry -ne 'Drop' -or $drop.paths.Count -ne 2 -or $drop.paths[0] -cne $paths[0] -or $drop.paths[1] -cne $paths[1]){throw 'Dropped paths changed'}
-    Write-Host 'PASS CmdEntry (real cmd.exe/powershell.exe; original normal tail bytes preserved)'
+    Write-Host 'PASS CmdEntry (real cmd.exe/powershell.exe; pinned normal tail bytes; parentheses path)'
 }finally{
     $resolved=[IO.Path]::GetFullPath($temp)
     if($resolved.StartsWith([IO.Path]::GetTempPath(),[StringComparison]::OrdinalIgnoreCase) -and [IO.Path]::GetFileName($resolved) -match '^kosei-cmd-[0-9a-f]{32}$'){

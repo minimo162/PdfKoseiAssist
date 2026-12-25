@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
-rem PDF校正アシスト 起動スクリプト（CMD版）
-rem VBScript は将来の Windows で廃止予定のため、こちらを既定の起動方法とする。
-rem このファイルは UTF-8（BOMなし）。日本語メッセージのため chcp 65001 を先に実行する。
-rem 日本語を含む固定パスは書かない（文字コードに依存させない）。
-rem 共有フォルダーに置いたまま使う。_app\Launch-KoseiAssist.ps1 が、利用者ごとの場所（LOCALAPPDATA の下）へ写してから起動する。
+rem PDF Kosei Assist launcher (CMD). UTF-8 without BOM, CRLF.
+rem Keep rem lines ASCII: cmd.exe can misread multibyte comment lines after chcp 65001.
+rem VBScript is being retired, so this CMD is the default entry.
+rem Do not hardcode Japanese paths. Launch-KoseiAssist.ps1 copies the shared _app
+rem to a per-user folder under LOCALAPPDATA and starts it from there.
 setlocal
 
 if "%~1"=="" goto :normal
@@ -17,7 +17,7 @@ exit /b
 set "PS1=%~dp0_app\Launch-KoseiAssist.ps1"
 if not exist "%PS1%" (
   echo _app\Launch-KoseiAssist.ps1 が見つかりません。
-  echo   %PS1%
+  echo   "%PS1%"
   echo このファイルと _app フォルダーを同じ場所に置いてください。
   pause
   exit /b 1

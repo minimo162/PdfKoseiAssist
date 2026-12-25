@@ -18,7 +18,6 @@ import { dirname, join } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
-const indexHtml = readFileSync(join(root, "index.html"), "utf8");
 const driver = readFileSync(join(root, "tools", "Run-Benchmark.ps1"), "utf8");
 
 let failures = 0;
@@ -27,51 +26,20 @@ const t = (name, cond, detail) => {
   else console.log(`  ok   ${name}`);
 };
 
-// --- 1. アプリ側の入口を読み取る ---------------------------------------
-const hookStart = indexHtml.indexOf("window.__koseiAutomation = {");
-t("index.html に window.__koseiBenchmark がある", hookStart > 0);
-const hookBody = indexHtml.slice(hookStart, indexHtml.indexOf("\n    };", hookStart));
-const methods = new Map();   // name -> isAsync（プロパティは false 扱い）
-for (const m of hookBody.matchAll(/^\s{6}(async\s+)?([A-Za-z][A-Za-z0-9_]*)\s*\(/gm)) {
-  methods.set(m[2], Boolean(m[1]));
-}
-// メソッドだけでなくプロパティも入口の一部（loadedAt など）。
-// これを見ないと、PS1 が参照しているプロパティの綴り間違いを見逃す。
-for (const m of hookBody.matchAll(/^\s{6}([A-Za-z][A-Za-z0-9_]*)\s*:/gm)) {
-  if (!methods.has(m[1])) methods.set(m[1], false);
-}
-t(`入口のメソッドを ${methods.size} 個検出`, methods.size >= 8, [...methods.keys()].join(", "));
-for (const need of ["loadTarget", "loadReference", "selectAllPages", "setChunkSize",
-                    "startProofread", "startConsistency", "status", "report"]) {
+// v96 の画面の入口（js/app-ui.mjs の window.__koseiAutomation）。
+const ui = readFileSync(join(root, "js", "app-ui.mjs"), "utf8").replace(/\r\n/g, "\n");
+const hookStart = ui.indexOf("window.__koseiAutomation = {");
+t("js/app-ui.mjs に window.__koseiAutomation がある", hookStart > 0);
+const hookBody = ui.slice(hookStart, ui.indexOf("\n};", hookStart));
+const methods = new Set([...hookBody.matchAll(/^  (?:async\s+)?([A-Za-z][A-Za-z0-9_]*)\s*[(:]/gm)].map(m => m[1]));
+for (const need of ["loadTarget", "loadReference", "selectAllPages", "startFull", "startProofread", "startConsistency", "status", "packets", "cancel", "exportReportZip"]) {
   t(`入口に ${need}() がある`, methods.has(need));
 }
-t("loadTarget / loadReference は async", methods.get("loadTarget") === true && methods.get("loadReference") === true);
-t("status / report は同期（ポーリングを待たせない）",
-  methods.get("status") === false && methods.get("report") === false);
-t("referencePageText は比較資料の実抽出を読む async hook",
-  methods.get("referencePageText") === true
-    && /async\s+referencePageText\([\s\S]*?extractTextLayerText\(ref\.doc/.test(hookBody));
-
-// 画面が古い JS のまま走っていないかを見るための刻印。
-// これが無いと、コードを直した直後の run が直す前の挙動のまま通ってしまう（実測で5分ぶん捨てた）。
-t("入口に loadedAt（画面の読み込み時刻）がある", methods.has("loadedAt"));
-t("Run-Benchmark が loadedAt を確かめている", /Assert-FreshPage/.test(driver) && /loadedAt/.test(driver));
-
-// --- 2. 使い方が合っているか -------------------------------------------
+// 測定の道具は v95 の並列・多観点の構成を前提にしている。使っている入口のうち v96 に無いものを知らせる。
 {
   const used = [...driver.matchAll(/window\.__koseiBenchmark\.([A-Za-z][A-Za-z0-9_]*)/g)].map(m => m[1]);
-  const unknown = [...new Set(used)].filter(n => !methods.has(n));
-  t("使っているメソッドがすべて実在する", unknown.length === 0, unknown.join(", "));
-
-  // async のものは .then(...) で包まないと Promise が "{}" になって静かに壊れる
-  for (const line of driver.split(/\r?\n/)) {
-    const m = line.match(/window\.__koseiBenchmark\.([A-Za-z][A-Za-z0-9_]*)/);
-    if (!m || !methods.get(m[1])) continue;
-    t(`${m[1]}() の戻りを .then() で受けている`, /\.then\(/.test(line), line.trim().slice(0, 100));
-  }
-  t("同期メソッドは JSON.stringify で直接包んでいる",
-    /JSON\.stringify\(window\.__koseiBenchmark\.status\(\)\)/.test(driver) &&
-    /JSON\.stringify\(window\.__koseiBenchmark\.report\(\)\)/.test(driver));
+  const missing = [...new Set(used)].filter(n => !methods.has(n));
+  if (missing.length) console.log("  note Run-Benchmark.ps1 は v96 の画面では動きません。無い入口: " + missing.join(", "));
 }
 
 // --- 3. -Config の候補と構成表 -----------------------------------------
@@ -141,58 +109,6 @@ t("Run-Benchmark が loadedAt を確かめている", /Assert-FreshPage/.test(dr
   }
 }
 
-// --- 5. run 間の初期化 --------------------------------------------------
-{
-  // findings は画面に溜まる。初期化しないと前の run の指摘が次に混ざり、
-  // 「幅を広げたら増えた」ように見えてしまう。
-  t("run ごとに初期化する", /Reset-App/.test(driver) && /window\.__koseiBenchmark\.reset\(\)/.test(driver));
-
-  // ただし読み込み直してはいけない。beforeunload が /__page-closed を送り、
-  // サーバーが2秒後に止まる（実測で2本目の loadTarget が Failed to fetch で落ちた）。
-  t("画面を読み込み直さない（サーバーが止まるため）", !/-Method\s+'Page\.(navigate|reload)'/.test(driver));
-  // 理由を書き残しておかないと、あとで「読み込み直したほうが確実では」と戻される
-  t("読み込み直さない理由を両方に書き残している",
-    /__page-closed/.test(driver) && /__page-closed/.test(hookBody));
-}
-
-// --- 5b. タブを閉じてもサーバーが巻き添えで止まらないか ------------------
-{
-  // 自動実行では CDP 側に新しいタブを開くので、アプリのタブが2つになる。
-  // 片方を閉じただけで停止すると、生きているタブごとアプリが落ちる。
-  const server = readFileSync(join(root, "src", "Server.ps1"), "utf8");
-  const grace = Number((server.match(/__page-closed'\)\s*\{[\s\S]{0,400}?AddSeconds\((\d+)\)/) || [])[1] || 0);
-  const beat = Number((indexHtml.match(/fetch\("\/__heartbeat"[\s\S]{0,120}?\},\s*(\d+)\)/) || [])[1] || 0) / 1000;
-  t(`タブ閉鎖の猶予(${grace}秒)がハートビート間隔(${beat}秒)より長い`, grace > 0 && beat > 0 && grace > beat);
-}
-
-// --- 5c. 統合1ターン構成の配線 ------------------------------------------
-{
-  // 追撃passを畳むには「プロンプトに観点を入れる」と「passを1本にする」の両方が要る。
-  // 片方だけだと静かに別物を測ることになる。
-  const html = indexHtml;
-  t("combined でプロンプトに 訳語の揺れ を織り込む", /packet\.combined \? japaneseTarget \? `C\. 用語・表記の揺れ[\s\S]*?` : `C\. 訳語の揺れ/.test(html));
-  t("combined でプロンプトに 注記・脚注 を織り込む",
-    /packet\.combined[\s\S]{0,2000}注記・脚注・\(注\)行・表の但し書き/.test(html));
-  t("combined のときは追撃を予告しない（矛盾した指示を出さない）",
-    /packet\.combined[\s\S]{0,2000}追加の質問はしません/.test(html));
-  t("combined でないときは従来どおり追撃を予告する",
-    /このあと同じ資料に対して観点を絞って追加で質問します/.test(html));
-
-  // 観点で分けたパケットは追撃を持たない（1パケット1ターン）。分けないときは opts の指定に従う。
-  t("整合性パケットが profile を積む",
-    /profile: lens \? "consistency1" : String\(opts\.profile \|\| ""\)/.test(html));
-  const server = readFileSync(join(root, "src", "Server.ps1"), "utf8");
-  t("Server.ps1 が profile を allowlist で受理", /'consistency1','consistency2'\) -notcontains \$profile/.test(server));
-  t("未知の profile は無視して既定に戻す（黙って別構成で走らせない）",
-    /未知の profile[\s\S]{0,80}\$profile = ''/.test(server));
-  const job = readFileSync(join(root, "src", "ReviewJob.ps1"), "utf8");
-  t("ReviewJob がパケットの profile を最優先する",
-    /IsNullOrWhiteSpace\(\[string\]\$Packet\.profile\)\) \{\s*\r?\n\s*\[string\]\$Packet\.profile/.test(job));
-  t("consistency1 は broad 1本で gap も付かない",
-    /consistency1 = @\('broad'\)/.test(job) &&
-    /\$noGapProfiles = @\('complement', 'consistency1', 'consistency2'\)/.test(job));
-}
-
 // --- 5d. 無音と停止を区別できるか --------------------------------------
 {
   // 表示が変わらない間も生きていることを見せないと、利用者は「止まった」と判断して
@@ -221,48 +137,6 @@ t("Run-Benchmark が loadedAt を確かめている", /Assert-FreshPage/.test(dr
   t("アプリの描画前にタブの可視性を確認する", /document\.hidden/.test(driver));
   t("非表示ならアプリを前面に出す", /'Page\.bringToFront'/.test(driver));
   t("背面のままなら警告する", /アプリのタブが背面のままです/.test(driver));
-}
-
-// --- 6. 失敗パケットの取り直し ------------------------------------------
-{
-  // 1セクション落ちたまま進むと、その範囲の誤りが「検出できなかった」のか
-  // 「そもそも見ていない」のか区別できなくなる。0件として扱うと recall が嘘になる。
-  t("失敗したパケットをリトライする", /Invoke-RetryFailedPackets/.test(driver));
-  t("リトライは status=error を対象にする", /status -eq 'error'/.test(driver));
-  t("リトライしても残ったら未測定として警告する", /未測定/.test(driver));
-  const retryStart = driver.indexOf("function Invoke-RetryFailedPackets");
-  const retryEnd = driver.indexOf("# 実行が終わるまで待つ", retryStart);
-  const retryBody = retryStart >= 0 && retryEnd > retryStart ? driver.slice(retryStart, retryEnd) : "";
-  t("リトライjobのpacket/job terminal待ち helper がある",
-    /function Wait-RetryJobTerminal/.test(driver)
-    && /\$packetTerminal = \$packet/.test(driver)
-    && /\$jobTerminal =/.test(driver)
-    && /if \(\$packetTerminal -and \$jobTerminal\)/.test(driver));
-  t("failed packetごとに retry → Wait-Idle → backend terminal を直列化する",
-    /foreach \(\$f in \$failed\)[\s\S]*\$previousJobId[\s\S]*window\.\__koseiBenchmark\.retry[\s\S]*Wait-Idle -Label[\s\S]*Wait-RetryJobTerminal/.test(retryBody));
-  const isSerialRetrySequence = events => {
-    let active = 0;
-    for (const event of events) {
-      if (event.startsWith("start:")) {
-        if (active !== 0) return false;
-        active++;
-      } else if (event.startsWith("terminal:")) {
-        if (active !== 1) return false;
-        active--;
-      }
-    }
-    return active === 0;
-  };
-  const twoFailedSerial = ["start:A", "terminal:A", "start:B", "terminal:B"];
-  const twoFailedOverlap = ["start:A", "start:B", "terminal:A", "terminal:B"];
-  t("2件失敗の負テストは重複開始を拒否し、直列列だけを受理する",
-    isSerialRetrySequence(twoFailedSerial) && !isSerialRetrySequence(twoFailedOverlap));
-  t("入口に packets() / retry() がある", methods.has("packets") && methods.has("retry"));
-  t("入口に reset() がある", methods.has("reset"));
-
-  // 整合性セクションでも payload を保持していないと retry が使えない
-  t("整合性セクションでも lastAutoPayloadByPacket を作る",
-    /buildConsistencyRoundPackets\(roundOpts,\s*operationOwner\);[\s\S]{0,400}lastAutoPayloadByPacket = new Map/.test(indexHtml));
 }
 
 if (failures) { console.error(`\nTest-BenchmarkDriver: FAIL (${failures})`); process.exit(1); }

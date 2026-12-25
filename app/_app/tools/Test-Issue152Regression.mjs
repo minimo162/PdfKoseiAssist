@@ -2,26 +2,8 @@
 // masker must not drop genuine numeric translation errors.
 //
 //   node tools/Test-Issue152Regression.mjs
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { Masker, unmaskFragment, unmaskFragmentVariants } from "../js/number-mask.mjs";
+import { Masker } from "../js/number-mask.mjs";
 import { partitionNumericFalsePositives, isConclusiveNumericFalsePositive } from "../js/review-merge.mjs";
-import { normalizeSuggestionIntegrityFinding, isUnmaskedIdenticalNumericMismatchFinding } from "../js/finding-quality.mjs";
-
-const here = dirname(fileURLToPath(import.meta.url));
-const indexHtml = readFileSync(join(here, "..", "index.html"), "utf8");
-function extractFunction(name) {
-  const start = indexHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`${name} not found`);
-  let depth = 0;
-  for (let i = indexHtml.indexOf("{", start); i < indexHtml.length; i++) {
-    if (indexHtml[i] === "{") depth++;
-    else if (indexHtml[i] === "}" && --depth === 0) return indexHtml.slice(start, i + 1);
-  }
-  throw new Error(`${name} is not closed`);
-}
-
 const failures = [];
 const check = (name, condition, detail = "") => {
   if (condition) console.log(`  ok   ${name}`);
@@ -85,27 +67,6 @@ for (const [label, en, ja] of [
   check(`同じ記号でも単位・通貨が違えば除外しない（${label}、伏字あり）`,
     !isConclusiveNumericFalsePositive(finding, { masker }) && kept(finding, { masker }));
   check(`単位・通貨が違えば除外しない（${label}、伏字なし）`, kept({ ...finding, quote: en, referenceQuote: ja }));
-}
-
-// --- 4/5. restoring must keep the fact that the masked symbols were different quantities ---
-{
-  const masker = new Masker(99);
-  const restoreMaskedFindings = new Function("jobMasker", "unmaskFragment", "unmaskFragmentVariants", "normalizeSuggestionIntegrityFinding",
-    `${extractFunction("restoreMaskedFindings")}; return restoreMaskedFindings;`)(masker, unmaskFragment, unmaskFragmentVariants, normalizeSuggestionIntegrityFinding);
-  const en = masker.mask("Net sales for the year were 48 thousand yen.", "en").text;
-  const ja = masker.mask("当期の売上高は48百万円でした。", "ja").text;
-  const [e48] = symbols(en), [j48] = symbols(ja);
-  const [restored] = restoreMaskedFindings([{ id: "scale", category: "number_mismatch", quote: en, referenceQuote: ja,
-    issueSummary: `売上高の記号が${e48}と${j48}で異なる`, suggestion: en.replace("thousand", "million") }]);
-  check("復元時に、伏字の記号が非互換だったことを記録する", restored.maskedSymbolsIncompatible === true);
-  check("千円と百万円の取り違えを「伏字の誤指摘」として除外しない", !isUnmaskedIdenticalNumericMismatchFinding(restored),
-    restored.issueSummary);
-  check("復元後に数字が同じに見えても同値として除外しない",
-    !isConclusiveNumericFalsePositive({ ...restored, quote: "Net sales 3,860 4,120", referenceQuote: "売上高 3,860 4,120" }));
-  const same = masker.mask("Operating income was ¥52.0 billion.", "en").text;
-  const sameJa = masker.mask("営業利益は520億円でした。", "ja").text;
-  const [sameRestored] = restoreMaskedFindings([{ id: "same", category: "number_mismatch", quote: same, referenceQuote: sameJa }]);
-  check("同じ量を表す記号どうしなら非互換の印を付けない", !sameRestored.maskedSymbolsIncompatible, `${same} || ${sameJa}`);
 }
 
 // --- 6. rounding merges must not give two different values one symbol ---

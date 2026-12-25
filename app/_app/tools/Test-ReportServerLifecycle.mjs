@@ -5,9 +5,9 @@ import {tmpdir} from 'node:os';
 import {spawn, execFileSync} from 'node:child_process';
 import net from 'node:net';
 import {createInterface} from 'node:readline';
-const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
-const code=html.slice(html.indexOf('    function buildReportServerPs1Text()'),html.indexOf('    function buildReportOpenCmdText()'));
-const text=Function(code+';return buildReportServerPs1Text();')();
+import {buildReportFiles} from '../js/report-exporter.mjs';
+const {files}=await buildReportFiles({target:{fileName:'a.txt',format:'txt',unitCount:1,units:[]}},{css:''});
+const text=new TextDecoder().decode(files.find(f=>f.name==='_data/report-server.ps1').bytes);
 const root=mkdtempSync(join(tmpdir(),'report-lifecycle-'));
 mkdirSync(join(root,'_data'));
 // 起動中のサーバーの記録（ポート・トークン・PID）と覚えたポートは、結果フォルダではなく利用者ごとの場所に置く

@@ -29,7 +29,7 @@ foreach($case in $statusCases){
 $long=ConvertTo-KoseiDropStatusText (New-Progress 'running' ('とても長い段階名'*20) 123 456 '約2時間30分')
 $longTray=ConvertTo-KoseiTrayText $long
 if($longTray.Length -gt 63 -or $longTray.EndsWith('…') -or !$long.EndsWith(' 123/456・残り約2時間30分')){throw ('Long stage label must be shortened before the counts: '+$longTray)}
-foreach($fixed in @('準備中','Copilotの準備を待っています','レポートを作成しています','中止しています')){
+foreach($fixed in @('準備中','Copilotの準備を待っています','サインイン待ち（開いた Edge でサインインしてください）','レポートを作成しています','中止しています')){
     if((ConvertTo-KoseiTrayText $fixed).EndsWith('…')){throw ('Fixed status truncated: '+$fixed)}
 }
 Add-Type -AssemblyName System.IO.Compression
@@ -51,7 +51,7 @@ function Stop-Process { param([int]$Id,[string]$ErrorAction) $script:stoppedPids
 function Invoke-RestMethod {
     param($Uri,$Method,$TimeoutSec,$Body,$Headers,$ContentType,[switch]$UseBasicParsing)
     $script:calls.Add([string]$Uri)
-    if($Uri -like '*/api/show-copilot' -and $Method -eq 'POST'){$script:showCopilotCount++;return @{ok=$true}}
+    if($Uri -like '*/api/show-copilot' -and $Method -eq 'POST'){$script:showCopilotCount++;if($script:signinPlan -eq 'recover'){$script:signinPolls=3};return @{ok=$true}}
     if($Uri -like '*/__health'){if($script:noServer -and !$script:serverLaunched){throw 'offline'};return @{ok=$true;version=$script:serverVersion}}
     if($Uri -like '*/__shutdown'){
         if($script:shutdownError){throw $script:shutdownError}
@@ -63,7 +63,7 @@ function Invoke-RestMethod {
     if($Uri -like '*/api/review/jobs/*/ack'){$script:httpAckCalled++;$parsed=$Body|ConvertFrom-Json;return @{ok=$true;acknowledged=$true;job_id='0123456789abcdef0123456789abcdef';chain_id=[string]$parsed.chain_id}}
     if($Uri -like '*/api/review/recoverable/ack'){$script:retained--;return @{ok=$true;acknowledged=$true}}
     if($Uri -like '*/api/review/recoverable'){return @{recoverable=($script:retained -gt 0)}}
-    if($Uri -like '*/api/ready-state'){if($script:transientSignin){$script:transientSignin=$false;return @{state='signin_required';job_running=$false}};return @{state='ready';job_running=$script:busy}}
+    if($Uri -like '*/api/ready-state'){if($script:signinPlan){if($script:signinPolls -gt 0){$script:signinPolls--;if(!$script:signinPolls){$script:signinPlan=''}};$script:statusDuringSignin=$script:shared.Status;return @{state='signin_required';job_running=$false}};if($script:transientSignin){$script:transientSignin=$false;return @{state='signin_required';job_running=$false}};return @{state='ready';job_running=$script:busy}}
     if($Uri -like '*/json/version'){return @{webSocketDebuggerUrl='ws://browser'}}
     if($Uri -like '*/api/review/jobs/*'){
         $script:checkpointPoll++
@@ -77,7 +77,11 @@ function Invoke-RestMethod {
 function Get-KoseiCdpTargets { param($Port) return @{id='target';webSocketDebuggerUrl='ws://page'} }
 $script:edgeRunning=$true;$script:edgeStarts=0
 function Test-KoseiDevTools { param($Port) return $script:edgeRunning }
-function Start-KoseiCopilotEdge { param($Settings) $script:edgeStarts++;$script:edgeRunning=$true }
+function Start-KoseiCopilotEdge { param($Settings) $script:edgeStarts++;if($script:edgeStartError){throw $script:edgeStartError};$script:edgeRunning=$true }
+$script:edgeStops=New-Object 'System.Collections.Generic.List[string]'
+function Close-KoseiDropEdge { param($Settings,[switch]$OnlyIfBlank,$ClosedTargetId) $script:calls.Add('Close-KoseiDropEdge');$script:edgeStops.Add([string][bool]$OnlyIfBlank+':'+$ClosedTargetId);return 'edge-process' }
+function Wait-KoseiDropEdgeExit { param($Process) if(($Process -join ',') -ne 'edge-process'){throw 'Unexpected Edge process'};$script:edgeWaits++;return $true }
+$script:edgeWaits=0
 function Invoke-KoseiCdpMethod {
     param($WebSocketUrl,$Method,$Params,$TimeoutSeconds)
     $script:calls.Add($Method)
@@ -179,6 +183,38 @@ try {
     $script:poll=0;$script:shared=New-Shared
     Invoke-KoseiDropReview $paths $script:shared -PollIntervalMs 50
     if($script:edgeStarts -ne 1){throw 'Edge was started although it was already running'}
+    # 自分で起動した Edge は、成功・失敗のどちらでもタブを閉じたあとに終了する。使い回した Edge は、空の窓しか無いときだけ閉じる。
+    if($script:edgeStops[$script:edgeStops.Count-2] -ne 'False:target'){throw ('Started Edge was not closed: '+($script:edgeStops -join ','))}
+    if($script:edgeStops[$script:edgeStops.Count-1] -ne 'True:target'){throw ('Reused Edge must be closed only when blank: '+($script:edgeStops -join ','))}
+    if($script:calls.LastIndexOf('Target.closeTarget') -gt $script:calls.LastIndexOf('Close-KoseiDropEdge')){throw 'Edge was closed before the review tab'}
+    $script:edgeRunning=$false;$script:edgeStartError='DevTools did not start';$script:edgeStops.Clear();$script:edgeWaits=0;$script:poll=0;$script:shared=New-Shared
+    Invoke-KoseiDropReview $paths $script:shared -PollIntervalMs 50
+    $script:edgeStartError='';$script:edgeRunning=$true
+    if($script:shared.ExitCode -ne 1 -or ($script:edgeStops -join ',') -ne 'False:' -or $script:edgeWaits -ne 1){throw ('Edge was left behind after a failed start: '+($script:edgeStops -join ','))}
+
+    # サインインが要るときは、案内だけで終わらせず Edge を出して待ち、済んだらそのまま校正へ進む。
+    $previousMode=$env:PDF_KOSEI_VERIFY_MODE
+    try{
+        $env:PDF_KOSEI_VERIFY_MODE=''
+        $script:signinPlan='recover';$script:signinPolls=0;$script:poll=0;$script:showCopilotCount=0;$script:shared=New-Shared
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        Invoke-KoseiDropReview $paths $script:shared -PollIntervalMs 50 -SigninGraceSeconds 2 -SigninWaitSeconds 30
+        if($script:shared.ExitCode -ne 0){throw ('Sign-in did not continue to the review: '+$script:shared.Error)}
+        if($script:showCopilotCount -ne 1 -or $clock.ElapsedMilliseconds -lt 2000){throw ('Sign-in window must open once after the grace period: '+$script:showCopilotCount)}
+        if($script:statusDuringSignin -notmatch 'サインイン待ち'){throw ('Sign-in status missing: '+$script:statusDuringSignin)}
+        if($script:shared.ShowCopilot){throw 'Sign-in display request was not cleared'}
+
+        $script:signinPlan='never';$script:poll=0;$script:showCopilotCount=0;$script:shared=New-Shared
+        Invoke-KoseiDropReview $paths $script:shared -PollIntervalMs 50 -SigninGraceSeconds 0 -SigninWaitSeconds 2
+        if($script:shared.ExitCode -ne 1 -or $script:shared.Error -notmatch 'サインインが時間内に'){throw ('Unfinished sign-in message: '+$script:shared.Error)}
+        if($script:shared.Notification -notmatch '開いた Edge'){throw ('Sign-in notification missing: '+$script:shared.Notification)}
+
+        # 自動検証では Edge を画面に出さない。
+        $env:PDF_KOSEI_VERIFY_MODE='live'
+        $script:showCopilotCount=0;$script:shared=New-Shared;$script:signinPlan='recover';$script:signinPolls=4
+        Invoke-KoseiDropReview $paths $script:shared -PollIntervalMs 50 -SigninGraceSeconds 0
+        if($script:showCopilotCount){throw 'Isolated verification opened the sign-in window'}
+    }finally{$env:PDF_KOSEI_VERIFY_MODE=$previousMode;$script:signinPlan=''}
 
     # M2: 手動の「Copilot画面を表示」と needs_user_visibility の状態遷移を分離する。
     $script:poll=0;$script:showCopilotCount=0;$script:shared=New-Shared

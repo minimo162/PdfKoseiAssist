@@ -15,7 +15,7 @@
 import { checkReportBrowser } from "./report-browser-check.mjs";
 import { existsSync, readFileSync } from "node:fs";
 import { execSync, spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -25,6 +25,7 @@ const REF = "docs/benchmarks/fixtures/aoi-long_ja_REF.pdf";
 // ページ数は gold から読む。ここに数字を直書きすると、フィクスチャを増補したときに
 // 「実機で40分走らせる直前の配線確認」が古い数字で落ちる。
 const PORT = 8791;
+const version = readFileSync(join(appDir, "VERSION"), "utf8").trim();
 const gold = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..",
   "docs", "benchmarks", "fixtures", "gold-long.json"), "utf8"));
 const T_PAGES = gold.target_pages, R_PAGES = gold.ref_pages;
@@ -38,6 +39,10 @@ for (const f of [TARGET, REF]) {
 
 async function loadChromium() {
   try { return (await import("playwright")).chromium; } catch {}
+  const dir = process.env.PDF_KOSEI_PLAYWRIGHT_DIR;
+  if (dir) {
+    try { return (await import(pathToFileURL(join(dir, "playwright", "index.mjs")).href)).chromium; } catch {}
+  }
   try {
     const root = execSync("npm root -g", { encoding: "utf8" }).trim();
     const m = await import(join(root, "playwright", "index.js"));
@@ -49,8 +54,14 @@ if (!chromium) { console.log("SKIP: playwright が見つかりません"); proce
 
 const server = spawn(process.execPath, ["-e", `
   const http=require("http"),fs=require("fs"),path=require("path");
-  const types={".html":"text/html",".mjs":"text/javascript",".js":"text/javascript",".pdf":"application/pdf",".json":"application/json"};
+  const types={".html":"text/html",".css":"text/css",".mjs":"text/javascript",".js":"text/javascript",".pdf":"application/pdf",".json":"application/json"};
   http.createServer((req,res)=>{
+    const J=(o,c=200)=>{res.writeHead(c,{"content-type":"application/json"});res.end(JSON.stringify(o));};
+    if(req.url==="/__health")return J({app:"pdf-kosei-assist",version:${JSON.stringify(version)}});
+    if(req.url==="/api/ready-state")return J({state:"ready"});
+    if(req.url==="/api/review/recoverable")return J({recoverable:false});
+    if(req.url.startsWith("/__"))return J({ok:true});
+    if(req.url.startsWith("/api/"))return J({error:"stub"},500);
     const p=path.join(${JSON.stringify(appDir)}, decodeURIComponent(req.url.split("?")[0]));
     fs.readFile(p,(e,b)=>{ if(e){res.writeHead(404);res.end();return;}
       res.writeHead(200,{"content-type":types[path.extname(p)]||"application/octet-stream"});res.end(b); });
@@ -65,7 +76,9 @@ const t = (name, cond, detail) => {
 
 try {
   await new Promise(r => setTimeout(r, 700));
-  const browser = await chromium.launch();
+  let browser;
+  try { browser = await chromium.launch(); }
+  catch { browser = await chromium.launch({ channel: "msedge" }); }
   try {
     const page = await browser.newPage();
     // 古い Chromium 向け（同梱 PDF.js が要求する新しめの Map API を補う）。
@@ -121,12 +134,6 @@ try {
     t(`全${T_PAGES}ページが校正対象になる`, all.target_pages === T_PAGES, JSON.stringify(all));
     t("全範囲選択直後に候補範囲エラーが出ない", allStatus.last_error === "", JSON.stringify(allStatus));
 
-    // 10ページ上限を外した効果の確認。25 が通らないと Q2 が測れない。
-    const chunk25 = await page.evaluate(() => window.__koseiBenchmark.setChunkSize(25));
-    t("1パケット25ページを設定できる（上限10のままなら10に丸められる）", chunk25.chunk === 25, JSON.stringify(chunk25));
-    const chunk10 = await page.evaluate(() => window.__koseiBenchmark.setChunkSize(10));
-    t("1パケット10ページにも戻せる", chunk10.chunk === 10, JSON.stringify(chunk10));
-
     const status = await page.evaluate(() => window.__koseiBenchmark.status());
     t("status がポーリングに必要な項目を返す",
       status.running === false && status.total_pages === T_PAGES && status.reference_total_pages === R_PAGES &&
@@ -144,7 +151,7 @@ try {
     t("互換エイリアスは同じオブジェクト", await page.evaluate(() => window.__koseiAutomation === window.__koseiBenchmark));
     const beforeDetection = await page.evaluate(() => window.__koseiAutomation.report().file_name);
     const language = await page.evaluate(p => window.__koseiAutomation.detectLanguage(p), `/${REF}`);
-    t("別PDFの先頭5ページから日本語判定", language.language === "日本語" && language.pages === Math.min(5, R_PAGES) && language.sample_chars > 0, JSON.stringify(language));
+    t("別PDF全体から日本語判定", language.language === "日本語" && language.pages === R_PAGES && language.sample_chars > 0, JSON.stringify(language));
     t("言語判定が読み込み済みの対象を変えない", await page.evaluate(() => window.__koseiAutomation.report().file_name) === beforeDetection);
     const autoRange = await page.evaluate(() => window.__koseiAutomation.autoReferenceRange());
     t("比較資料の範囲を自動入力できる", Boolean(autoRange.reference_range));
@@ -162,9 +169,8 @@ try {
     // 開始を確認するので、ここが false のままだと「開始を確認できませんでした」で落ちる。
     // 実測で proofread10 がこれを踏んだ。全ページだと重いので範囲を10ページに絞る。
     {
-      await page.evaluate(() => { document.getElementById("pageRangeInput").value = "1-10"; });
-      const narrowed = await page.evaluate(() => window.__koseiBenchmark.setChunkSize(10));
-      t("10ページに絞れる", narrowed.chunk === 10, JSON.stringify(narrowed));
+      const narrowed = await page.evaluate(() => window.__koseiBenchmark.setPageRange("1-10"));
+      t("10ページに絞れる", narrowed.target_pages === 10, JSON.stringify(narrowed));
 
       await page.evaluate(() => window.__koseiBenchmark.startProofread());
       const running = await page.waitForFunction(
@@ -196,19 +202,18 @@ try {
     t("前の run の指摘が残っていない", report2.count === 0 && report2.findings.length === 0);
     t("パケット状態も初期化される", (await page.evaluate(() => window.__koseiBenchmark.packets())).length === 0);
 
-    // proofread10 と同じ順序（全ページ選択 → 10ページ刻み → 開始）で開始できるか。
+    // proofread10 と同じ順序（全ページ選択 → 開始）で開始できるか。
     // 上の10ページ版と違い、ここは全パケット分の範囲を持ったまま開始する。
     // パケット作成は重いので、開始が確認できた時点で打ち切る（この後ブラウザを閉じる）。
     {
       await page.evaluate(() => window.__koseiBenchmark.selectAllPages());
-      await page.evaluate(() => window.__koseiBenchmark.setChunkSize(10));
       await page.evaluate(() => window.__koseiBenchmark.startProofread());
       const running = await page.waitForFunction(
         () => { const s = window.__koseiBenchmark.status(); return s.running === true || Boolean(s.last_error); },
         null, { timeout: 10000 }
       ).then(() => true).catch(() => false);
       const s = await page.evaluate(() => window.__koseiBenchmark.status());
-      t(`全${T_PAGES}ページ・10ページ刻みでも開始できる（proofread10 と同じ順序）`,
+      t(`全${T_PAGES}ページでも開始できる（proofread10 と同じ順序）`,
         running && s.running === true && !s.last_error, JSON.stringify(s));
     }
 

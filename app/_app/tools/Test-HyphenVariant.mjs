@@ -13,24 +13,7 @@
 //   信用を落とす壊れ方である。確かめられないことは通常の指摘として出さない。
 //
 // ⚠️ 語そのものが違う揺れ（収益/売上）まで畳んではいけない。**本物が消える。**
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const L = readFileSync(join(ROOT, "index.html"), "utf8").split(/\r?\n/);
-const fn = (needle) => {
-  const i = L.findIndex(s => s.includes(needle));
-  if (i < 0) throw new Error("index.html に見つかりません: " + needle);
-  const indent = L[i].match(/^\s*/)[0];
-  for (let j = i + 1; j < L.length; j++) if (L[j] === indent + "}") return L.slice(i, j + 1).join("\n");
-  throw new Error("閉じ括弧が見つかりません: " + needle);
-};
-const src = [fn("function normalizeHyphenationComparisonText(value)"),
-             fn("function citedFormsInReason(text)"),
-             fn("function isHyphenSpaceOnlyVariantClaim(f)")].join("\n");
-const isHyphenSpaceOnlyVariantClaim =
-  eval("(function(){" + src + "; return isHyphenSpaceOnlyVariantClaim})()");
+import { isHyphenSpaceOnlyVariantClaim } from "../js/answer-checks.mjs";
 
 const results = [];
 const check = (name, f, expected) => {

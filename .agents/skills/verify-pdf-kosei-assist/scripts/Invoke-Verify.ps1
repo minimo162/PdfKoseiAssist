@@ -23,7 +23,7 @@ $run = @{
     artifact = $artifact.FullName; relative = $artifact.FullName.Substring($repo.Length+1).Replace('\','/')
     hash = (Get-FileHash -LiteralPath $artifact.FullName).Hash
     temp = Join-Path $env:TEMP $token; base = $base; dir = Join-Path $base $token
-    shared = Join-Path $env:USERPROFILE '.agents\skills\assert-evidence\scripts'
+    shared = Join-Path $PSScriptRoot 'shared'
     required = $required; contract = $contract
 }
 $run.profile = Join-Path $run.temp 'data\edge-profile'

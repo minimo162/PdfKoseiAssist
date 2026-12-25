@@ -90,7 +90,7 @@ try {
     $foreignUpload = Join-Path $saveUploads 'foreign-job'; New-Item -ItemType Directory -Path $foreignUpload -Force | Out-Null
     $foreignUploadSentinel = Join-Path $foreignUpload 'keep.txt'; [IO.File]::WriteAllText($foreignUploadSentinel, 'keep', [Text.Encoding]::UTF8)
     $saveBody = [pscustomobject]@{
-        attach_mode='text'
+        attach_mode='masked-text'
         packets=@([pscustomobject]@{ packet_id='stage-failure'; prompt='saved before stage validation'; text='text'; stage_index=0; stage_total=1 })
     }
     $saveSettings = [pscustomobject]@{ max_prompt_chars=10000 }
@@ -115,7 +115,7 @@ function Get-KoseiSubDir { param([string]$Name) $d = Join-Path $pagesRoot $Name;
 function New-KoseiSafeFileName { param([string]$FileName) return [IO.Path]::GetFileName($FileName) }
 try {
     $pagesBody = [pscustomobject]@{
-        attach_mode='text'
+        attach_mode='masked-text'
         packets=@(
             [pscustomobject]@{ packet_id='omitted'; prompt='p'; text='t' },
             [pscustomobject]@{ packet_id='null'; prompt='p'; text='t'; target_pages=$null },
@@ -202,7 +202,7 @@ try {
     $journalState = [hashtable]::Synchronized(@{
         id = [guid]::NewGuid().ToString('N')
         mode = 'running'
-        attach_mode = 'text'
+        attach_mode = 'masked-text'
         upload_dir = 'x'
         per_packet = @()
     })
@@ -333,7 +333,7 @@ try {
 
     # Recovery must reject a journal whose upload_dir is valid but a packet path escapes it.
     $maliciousState = [hashtable]::Synchronized(@{
-        id=[guid]::NewGuid().ToString('N'); mode='running'; attach_mode='text'; upload_dir=$uploadDir
+        id=[guid]::NewGuid().ToString('N'); mode='running'; attach_mode='masked-text'; upload_dir=$uploadDir
         cancel_requested=$false; journal_revision=0; per_packet=@(
             [pscustomobject]@{packet_id='escape';status='running';prompt_path=$outsidePrompt;text_path=$textPath;pdf_path='';result_path=''}
         )
@@ -401,7 +401,7 @@ try {
             started_at=''; completed_at=(Get-Date).ToString('o'); findings_count=0; pages_checked=@(1); coverage=1.0; warning=''; passes=@()
         }
         $terminalState = [hashtable]::Synchronized(@{
-            id=$terminalId; mode='done'; phase=''; attach_mode='text'; packets_total=1; packets_done=1; current_packet=''; current_packets=@()
+            id=$terminalId; mode='done'; phase=''; attach_mode='masked-text'; packets_total=1; packets_done=1; current_packet=''; current_packets=@()
             current_stage_index=1; current_stage_total=1; current_stage_id=''; current_stage_label=''; stage_statuses=@()
             needs_user_visibility=$false; error=''; cancel_requested=$false; journal_revision=0; created_at=(Get-Date).ToString('o'); updated_at=(Get-Date).ToString('o')
             upload_dir=$terminalUploadDir; target_file_name='target.pdf'; target_page_count=1; declared_stage_total=1; terminal_at=(Get-Date).ToString('o')
@@ -540,7 +540,7 @@ try {
         $makeChainState = {
             param($Id,$Mode,$Packets,$Created,$Retained,$Parent)
             [hashtable]::Synchronized(@{
-                id=$Id; mode=$Mode; phase=''; attach_mode='text'; packets_total=@($Packets).Count; packets_done=@($Packets | Where-Object { @('done','warning') -contains [string]$_.status }).Count; current_packet=''; current_packets=@()
+                id=$Id; mode=$Mode; phase=''; attach_mode='masked-text'; packets_total=@($Packets).Count; packets_done=@($Packets | Where-Object { @('done','warning') -contains [string]$_.status }).Count; current_packet=''; current_packets=@()
                 current_stage_index=1; current_stage_total=1; current_stage_id=''; current_stage_label=''; stage_statuses=@(); needs_user_visibility=($Mode -eq 'needs_user_visibility'); error=''; cancel_requested=$false; journal_revision=0
                 created_at=$Created; updated_at=$Created; upload_dir=(Join-Path $chainUploads ('job-' + $Id)); target_file_name='target.pdf'; target_page_count=1; target_pdf_sha256=$chainTargetHash
                 recovery_metadata=[ordered]@{ schema='kosei-recovery-v1'; target_pdf_sha256=$chainTargetHash; mask_seed=0; packets=@() }; mask_seed=0
@@ -745,7 +745,7 @@ try {
         $makeDiskState = {
             param($Id,$Mode,$Packets,$Upload,$Parent)
             [hashtable]::Synchronized(@{
-                id=$Id; mode=$Mode; phase=''; attach_mode='text'; packets_total=@($Packets).Count; packets_done=@($Packets | Where-Object { @('done','warning') -contains [string]$_.status }).Count; current_packet=''; current_packets=@(); current_stage_index=1; current_stage_total=1; current_stage_id=''; current_stage_label=''; stage_statuses=@(); needs_user_visibility=$false; error=''; cancel_requested=$false; journal_revision=0; created_at=(Get-Date).AddMinutes(-2).ToString('o'); updated_at=(Get-Date).ToString('o'); upload_dir=$Upload; target_file_name='target.pdf'; target_page_count=1; target_pdf_sha256=$diskHash; mask_seed=7; recovery_metadata=[ordered]@{schema='kosei-recovery-v1';target_pdf_sha256=$diskHash;mask_seed=7;packets=@()}; recovery_chain_id=$diskChainId; recovery_parent_job_id=$Parent; recovery_ancestor_job_ids=$(if($Parent){@($Parent)}else{@()}); declared_stage_total=1; terminal_at=(Get-Date).ToString('o'); recovery_expires_at=(Get-Date).AddMinutes(30).ToString('o'); recovery_acknowledged=$false; result_retained=($Mode -eq 'done'); recovery_checkpoint_ready=($Mode -eq 'done'); per_packet=@($Packets)
+                id=$Id; mode=$Mode; phase=''; attach_mode='masked-text'; packets_total=@($Packets).Count; packets_done=@($Packets | Where-Object { @('done','warning') -contains [string]$_.status }).Count; current_packet=''; current_packets=@(); current_stage_index=1; current_stage_total=1; current_stage_id=''; current_stage_label=''; stage_statuses=@(); needs_user_visibility=$false; error=''; cancel_requested=$false; journal_revision=0; created_at=(Get-Date).AddMinutes(-2).ToString('o'); updated_at=(Get-Date).ToString('o'); upload_dir=$Upload; target_file_name='target.pdf'; target_page_count=1; target_pdf_sha256=$diskHash; mask_seed=7; recovery_metadata=[ordered]@{schema='kosei-recovery-v1';target_pdf_sha256=$diskHash;mask_seed=7;packets=@()}; recovery_chain_id=$diskChainId; recovery_parent_job_id=$Parent; recovery_ancestor_job_ids=$(if($Parent){@($Parent)}else{@()}); declared_stage_total=1; terminal_at=(Get-Date).ToString('o'); recovery_expires_at=(Get-Date).AddMinutes(30).ToString('o'); recovery_acknowledged=$false; result_retained=($Mode -eq 'done'); recovery_checkpoint_ready=($Mode -eq 'done'); per_packet=@($Packets)
             })
         }
         $diskParent = & $makeDiskState $diskParentId 'done' @($parentDiskPacket) $diskParentUpload ''

@@ -137,16 +137,14 @@ try {
   try { unlinkSync(pagePath); } catch {}
 }
 
-// index.html 側に対策コードが残っているかも見る（テストだけ通って本体から消える事故を防ぐ）。
-const html = readFileSync(join(appDir, "index.html"), "utf8");
+// 画面と出力レポートで共有するビューア（js/report-exporter.mjs の createViewer）側に対策が残っているかも見る。
+const viewer = readFileSync(join(appDir, "js", "report-exporter.mjs"), "utf8");
 for (const [label, needle] of [
-  ["元PDFビューア: cancelPdfJsOriginalRender", "await cancelPdfJsOriginalRender();"],
-  ["元PDFビューア: RenderTask 保持", "pdfJsOriginalRenderTask = task;"],
-  ["指摘レポート: cancelActiveRender", "await cancelActiveRender();"],
-  ["指摘レポート: RenderTask 保持", "renderTask=task;"],
+  ["紙面ビューア: 描画前に進行中の RenderTask を cancel", "if (rec.task) { try { rec.task.cancel(); } catch {} }"],
+  ["紙面ビューア: RenderTask 保持", "rec.task = page.render("],
 ]) {
-  if (html.includes(needle)) console.log(`  ok   ${label}`);
-  else { failures++; console.error(`  FAIL ${label} が index.html に無い`); }
+  if (viewer.includes(needle)) console.log(`  ok   ${label}`);
+  else { failures++; console.error(`  FAIL ${label} が report-exporter.mjs に無い`); }
 }
 
 if (failures) { console.error(`\nTest-CanvasRenderRace: FAIL (${failures})`); process.exit(1); }

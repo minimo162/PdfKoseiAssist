@@ -2,7 +2,7 @@
     return [ordered]@{
         # 既定は 'masked-text'（本文だけを送り、金額・数値を ⟦#ABC⟧ に伏せる。PDFは添付しない）。
         # 実機検証・ベンチマークはこの構成で行っている（issue #181）。
-        copilot_attach_mode  = 'masked-text'  # 'pdf' | 'text' | 'masked-text'
+        copilot_attach_mode  = 'masked-text'  # 送信は伏字済みテキストのみ（ほかの値は無効）
         copilot_url          = 'https://copilot.cloud.microsoft/'
         cdp_port             = 9444
         request_timeout      = 600             # Copilot回答待機（秒/パケット）
@@ -32,19 +32,8 @@
         coverage_threshold   = 0.95        # 新形式 page_checks 用
         coverage_threshold_legacy = 0.70   # 旧形式回答のフォールバック用
         review_max_passes    = 8
-        # 並列ワーカー数（引き継ぎ書 §6.4 #4）。既定 4 = 整合性観点を並列実行。
-        # 明示的に 1 を指定した場合だけ従来どおりの逐次経路を使う。
-        # 実測（docs/benchmarks/README.md）では 2ワーカーで 1.90x、4ワーカーで 3.55x（8パケット時）。
-        # 4ワーカーまでは実測で速度が伸びることを確認できたため既定を4に引き上げた。
-        # ⚠️ ワーカーごとに Copilot のウィンドウを1つ開く。5以上の上限は未測定なので、
-        #    さらに増やすときは実測してから。1本あたりの生成が遅くなり始めたらそこが上限。
-        # ⚠️ 139ページ・14パケットの実機通しでも計測済み（783秒→282秒 / 2.78x、
-        #    strict recall 90.5%）。8パケット時の3.55xより低いのは、14パケットが4ワーカーで
-        #    割り切れず最後の巡で2ワーカーが遊ぶため（詳細は docs/benchmarks/README.md
-        #    「2.78x であって 3.55x ではない理由」参照）。未計測のまま残っているのは
-        #    **追撃pass（Reuse）を含む consistency プロファイルでの並列干渉**のみ
-        #    （同一チャットを使い回す追撃passが並列で干渉しないか）。
-        review_max_workers   = 4
+        # Copilot への依頼は常に1件ずつ順に行う。settings.json に大きい値が残っていても 1 として扱う。
+        review_max_workers   = 1
         response_stall_seconds = 180       # 本文が伸びないまま生成中を名乗り続ける状態の打ち切り
         response_stable_accept_seconds = 45 # 完成JSONが変化しない状態が続いたら生成中でも受理
         # 0=回答raw/診断をジョブ終了時に削除。1以上なら指定日数だけ保持する。
@@ -89,6 +78,15 @@ function Get-KoseiSettings {
     }
     # 以前の既定値がそのまま残っている settings.json は、現在の既定（空＝モデル選択なし）へ読み替える。
     if (@('GPT 5.6 Think deeper,Opus,Think Deeper', 'GPT 最新,Opus,Think Deeper') -contains [string]$defaults.copilot_model) { $defaults.copilot_model = (Get-KoseiDefaultSettings).copilot_model }
+    # 送信方式と直列実行は利用者設定で変えられない。以前の版の settings.json に残った値もここで揃える。
+    if ([string]$defaults.copilot_attach_mode -ne 'masked-text') {
+        if (-not $script:KoseiAttachModeWarned) {
+            $script:KoseiAttachModeWarned = $true
+            Write-KoseiLog ("設定 copilot_attach_mode='{0}' は使えないため 'masked-text' で送信します。" -f [string]$defaults.copilot_attach_mode) 'WARN'
+        }
+        $defaults.copilot_attach_mode = 'masked-text'
+    }
+    $defaults.review_max_workers = 1
     if ($env:PDF_KOSEI_DROP_MODE -eq '1') { $defaults.browser_display_mode = 'offscreen' }
     return [pscustomobject]$defaults
 }
@@ -123,22 +121,6 @@ function Get-KoseiValidatedReviewFlags {
         if ($v -is [bool]) { return $v }
         return [bool]([string]$v -match '^(?i:true|1|yes)$')
     }
-    # 並列ワーカー数。ワーカーごとに Copilot のウィンドウを1つ開くので、
-    # 設定ミスで大量のウィンドウが開かないよう上限を設ける。
-    # ⚠️ 上限8は「安全側の歯止め」であって、8まで出せるという実測ではない。
-    #    実測できているのは4ワーカー（3.55x）まで。
-    $asWorkers = {
-        $raw = $Settings.review_max_workers
-        $n = 0
-        if (-not [int]::TryParse([string]$raw, [ref]$n)) { $n = 1 }
-        if ($n -lt 1 -or $n -gt 8) {
-            if (Get-Command Write-KoseiLog -ErrorAction SilentlyContinue) {
-                Write-KoseiLog ("設定 review_max_workers='{0}' は範囲外(1-8)のため 1 を使用します。" -f $raw) 'WARN'
-            }
-            $n = 1
-        }
-        return $n
-    }
     return [pscustomobject]@{
         review_engine                 = & $resolve 'review_engine'
         review_prompt_version         = & $resolve 'review_prompt_version'
@@ -148,6 +130,6 @@ function Get-KoseiValidatedReviewFlags {
         review_gap_pass               = & $asBool 'review_gap_pass'
         review_page_checks            = & $asBool 'review_page_checks'
         review_cross_document_context = & $asBool 'review_cross_document_context'
-        review_max_workers            = & $asWorkers
+        review_max_workers            = 1
     }
 }

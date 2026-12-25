@@ -16,10 +16,11 @@
     {"path":"app/_app/tools/Test-DropLauncherArgs.ps1","suite":"fast"},
     {"path":"app/_app/tools/Test-DropResultFolder.ps1","suite":"fast"},
     {"path":"app/_app/tools/Test-ReportServerLifecycle.mjs","suite":"fast"},
-    {"path":"app/_app/tools/Test-ReportDirectOpenGuard.mjs","suite":"fast"},
+    {"path":"app/_app/tools/Test-ReportDirectOpenGuard.mjs","suite":"retired-v95"},
     {"path":"app/_app/tools/Test-ReportFolderLayout.mjs","suite":"fast"},
     {"path":"app/_app/tools/Test-DropApi.ps1","suite":"fast"},
-    {"path":"app/_app/tools/Test-DropReportExport.mjs","suite":"fast"},
+    {"path":"app/_app/tools/Test-ReportExporter.mjs","suite":"fast"},
+    {"path":"app/_app/tools/Test-DropReportExport.mjs","suite":"retired-v95"},
     {"path": "app/_app/tools/Test-AppVersion.ps1", "suite": "fast"},
     {
       "path": "app/_app/tools/Test-EdgeLaunchIntegration.ps1",
@@ -91,11 +92,11 @@
     },
     {
       "path": "app/_app/tools/Test-Issue163Regression.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-Issue164Regression.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-Issue170Regression.mjs",
@@ -104,7 +105,7 @@
     },
     {
       "path": "app/_app/tools/Test-Issue182Regression.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Syntax-Check.ps1",
@@ -113,7 +114,7 @@
     },
     {
       "path": "app/_app/tools/Test-AutoReviewAnnounceRuntime.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-AttachedResultRegression.mjs",
@@ -190,7 +191,7 @@
     },
     {
       "path": "app/_app/tools/Test-StartupDirectOpen.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-DialogTopmost.mjs",
@@ -208,11 +209,11 @@
     },
     {
       "path": "app/_app/tools/Test-CategoryLabels.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-CheckedPagesAll.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-ConsistencyLenses.mjs",
@@ -232,7 +233,7 @@
     },
     {
       "path": "app/_app/tools/Test-ElapsedEstimate.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-FindingQuality.mjs",
@@ -264,7 +265,7 @@
     },
     {
       "path": "app/_app/tools/Test-ReviewOverviewUi.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-LanguageDetection.mjs",
@@ -322,7 +323,7 @@
     },
     {
       "path": "app/_app/tools/Test-PacketValidationTimeout.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-PdfJsRunner.mjs",
@@ -359,27 +360,27 @@
     },
     {
       "path": "app/_app/tools/Test-ReportRender.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-Issue190ReportReadability.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-IssueDetailsOpenByDefault.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-ReportViewNavigation.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-ReportDesign.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-ReportLauncher.mjs",
-      "suite": "fast",
+      "suite": "retired-v95",
       "timeout_seconds": 30
     },
     {
@@ -426,11 +427,11 @@
     },
     {
       "path": "app/_app/tools/Test-AutoReviewCardUi.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-AutoReviewVisibilityResume.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-ReviewPrimitives.ps1",
@@ -511,13 +512,13 @@
     },
     {
       "path": "app/_app/tools/Test-AutoReviewDetailsPersistence.mjs",
-      "suite": "headless-integration",
+      "suite": "retired-v95",
       "timeout_seconds": 180,
       "allow_skip": true
     },
     {
       "path": "app/_app/tools/Test-ResultsWorkbenchLayout.mjs",
-      "suite": "headless-integration",
+      "suite": "retired-v95",
       "timeout_seconds": 180,
       "allow_skip": true
     },
@@ -529,7 +530,7 @@
     },
     {
       "path": "app/_app/tools/Test-ReportViewSwitch.mjs",
-      "suite": "headless-integration",
+      "suite": "retired-v95",
       "timeout_seconds": 180,
       "allow_skip": true
     },
@@ -569,12 +570,19 @@
     },
     {
       "path": "app/_app/tools/Test-CancelReviewUx.mjs",
-      "suite": "fast"
+      "suite": "retired-v95"
     },
     {
       "path": "app/_app/tools/Test-ServerSecurityAndLifecycle.ps1",
       "suite": "fast",
       "timeout_seconds": 60
-    }
+    },
+    {"path":"app/_app/tools/Test-MultiFormatAndLocalChecks.mjs","suite":"fast","timeout_seconds":90},
+    {"path":"app/_app/tools/Test-FailClosedMaskingAllFormats.mjs","suite":"fast","timeout_seconds":120},
+    {"path":"app/_app/tools/Test-SerialPlanner.mjs","suite":"fast","timeout_seconds":60},
+    {"path":"app/_app/tools/Test-EngineController.mjs","suite":"fast","timeout_seconds":90},
+    {"path":"app/_app/tools/Test-AttachmentChipMatch.mjs","suite":"fast"},
+    {"path":"app/_app/tools/Test-SerialSettings.ps1","suite":"fast","timeout_seconds":60},
+    {"path":"app/_app/tools/Test-VerifyEvidenceGate.ps1","suite":"fast","timeout_seconds":120}
   ]
 }

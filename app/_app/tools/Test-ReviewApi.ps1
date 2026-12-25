@@ -1,9 +1,6 @@
 ﻿param(
     # サーバーURL。省略時は %USERPROFILE%\.pdf-kosei-ps\runtime\local-app.url から読む
     [string]$ServerUrl = '',
-    # 実パケットで試す場合に指定（省略時はテスト用PDF/TEXTを自動生成）
-    [string]$PdfPath = '',
-    [string]$TextPath = '',
     [int]$PollTimeoutSeconds = 720
 )
 
@@ -37,49 +34,8 @@ if ([string]::IsNullOrWhiteSpace($ServerUrl)) {
 $ServerUrl = $ServerUrl.TrimEnd('/')
 Write-Host ("サーバー: " + $ServerUrl)
 
-# ---- テスト用PDF（最小構成）とTEXT ----
-function New-KoseiTestPdf {
-    param([Parameter(Mandatory=$true)][string]$Path)
-    $ascii = [System.Text.Encoding]::ASCII
-    $content = "BT /F1 24 Tf 72 720 Td (PDF Kosei API Test $Stamp) Tj ET"
-    $objs = @(
-        "1 0 obj`n<< /Type /Catalog /Pages 2 0 R >>`nendobj`n",
-        "2 0 obj`n<< /Type /Pages /Kids [3 0 R] /Count 1 >>`nendobj`n",
-        "3 0 obj`n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>`nendobj`n",
-        ("4 0 obj`n<< /Length {0} >>`nstream`n{1}`nendstream`nendobj`n" -f $ascii.GetByteCount($content), $content),
-        "5 0 obj`n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>`nendobj`n"
-    )
-    $header = "%PDF-1.4`n"
-    $offsets = New-Object System.Collections.Generic.List[int]
-    $pos = $ascii.GetByteCount($header)
-    foreach ($o in $objs) { $offsets.Add($pos); $pos += $ascii.GetByteCount($o) }
-    $xrefPos = $pos
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append($header)
-    foreach ($o in $objs) { [void]$sb.Append($o) }
-    [void]$sb.Append("xref`n0 6`n0000000000 65535 f `n")
-    foreach ($off in $offsets) { [void]$sb.Append(('{0:d10} 00000 n ' -f $off) + "`n") }
-    [void]$sb.Append("trailer`n<< /Size 6 /Root 1 0 R >>`nstartxref`n$xrefPos`n%%EOF`n")
-    [System.IO.File]::WriteAllBytes($Path, $ascii.GetBytes($sb.ToString()))
-}
-
-$tempDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.pdf-kosei-ps\uploads'
-if (!(Test-Path -LiteralPath $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
-
-if ([string]::IsNullOrWhiteSpace($PdfPath)) {
-    $PdfPath = Join-Path $tempDir ("APITEST_{0}_PACKET.pdf" -f $Stamp)
-    New-KoseiTestPdf -Path $PdfPath
-}
-$textBody = ''
-if ([string]::IsNullOrWhiteSpace($TextPath)) {
-    $textBody = "PAGE_MAP: api test`nTARGET_CHECK page 1: PDF Kosei API Test $Stamp`n"
-} else {
-    $textBody = [System.IO.File]::ReadAllText($TextPath, [System.Text.Encoding]::UTF8)
-}
-
-$pdfName = [System.IO.Path]::GetFileName($PdfPath)
-$pdfBase64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($PdfPath))
-Write-Host ("添付PDF: {0} ({1:n0} bytes)" -f $pdfName, (Get-Item -LiteralPath $PdfPath).Length)
+# ---- 合成の伏字済みテキスト（送信できるのは masked-text だけ） ----
+$textBody = "【P.1】`nPDF Kosei API Test`n売上高は ⟦#ABC⟧ です。`n"
 
 # ---- 最小プロンプト（回答形式と終端マーカーの検証のみ） ----
 $prompt = @"
@@ -96,14 +52,12 @@ $prompt = @"
 
 # ---- ジョブ投入 ----
 $body = @{ 
-    attach_mode = 'pdf'
+    attach_mode = 'masked-text'
     packets = @(@{
         packet_id = 'APITEST_001'
         prompt    = $prompt
         text      = $textBody
         text_name = ("APITEST_{0}_TEXT.txt" -f $Stamp)
-        pdf_base64 = $pdfBase64
-        pdf_name  = $pdfName
     })
 } | ConvertTo-Json -Depth 10
 

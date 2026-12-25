@@ -2,6 +2,8 @@
 . "$PSScriptRoot\..\copilot-bridge\BridgeCommon.ps1"
 . "$PSScriptRoot\..\copilot-bridge\BridgeCdp.ps1"
 $session=@{}
+$context=@{}
+function Assert-BridgeActive($Context) { if ($null -eq $Context) { throw 'missing context' } }
 function Get-BridgePageOrigin { Get-BridgeOrigin $script:url }
 function Invoke-BridgeCdp($Method,$Parameters) {
     $script:operations++

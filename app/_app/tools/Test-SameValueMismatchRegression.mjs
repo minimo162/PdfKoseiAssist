@@ -7,34 +7,13 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  isUnmaskedIdenticalNumericMismatchFinding,
-  isSelfIdenticalValueClaim,
-  analyzeSelfIdenticalValueClaim,
-  extractClaimedValuePairs,
-  isSelfIdenticalComparisonInstruction,
-  isNoOpSuggestionFinding,
-  normalizeSuggestionIntegrityFinding,
-  MASKED_SCALE_UNCERTAIN_NOTE,
-} from "../js/finding-quality.mjs";
-import { partitionNumericFalsePositives, runNumericImportTwoPass, isConclusiveNumericFalsePositive, isNumericClaimFinding, hasExplicitDirectionConflict } from "../js/review-merge.mjs";
-import { Masker, unmaskFragment, unmaskFragmentVariants } from "../js/number-mask.mjs";
+import { isUnmaskedIdenticalNumericMismatchFinding, isSelfIdenticalValueClaim, analyzeSelfIdenticalValueClaim, extractClaimedValuePairs, isSelfIdenticalComparisonInstruction, isNoOpSuggestionFinding } from "../js/finding-quality.mjs";
+import { partitionNumericFalsePositives } from "../js/review-merge.mjs";
+import { Masker } from "../js/number-mask.mjs";
 import { measureMaskSplits, MASK_SPLIT_FIXTURES } from "./Measure-MaskSplits.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const indexHtml = readFileSync(join(here, "..", "index.html"), "utf8");
 const fixture = name => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8"));
-function extractFunction(name) {
-  const start = indexHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`${name} not found`);
-  let depth = 0;
-  for (let i = indexHtml.indexOf("{", start); i < indexHtml.length; i++) {
-    if (indexHtml[i] === "{") depth++;
-    else if (indexHtml[i] === "}" && --depth === 0) return indexHtml.slice(start, i + 1);
-  }
-  throw new Error(`${name} is not closed`);
-}
-
 const failures = [];
 const check = (name, condition, detail = "") => {
   if (condition) console.log(`  ok   ${name}`);
@@ -93,9 +72,6 @@ check("quote/ref の数値列が違えば、挙げた値が同じでも除外し
   category: "number_mismatch", quote: "Net sales 48 million yen", referenceQuote: "Net sales 49 million yen",
   suggestion: "48 million yen と 48 million yen のどちらが正しいか確認する" }));
 check("片側しか数値を持たない（reference_quote が空）ときはガードを通す", excluded({ ...S1, quote: "売上高は584でした。" }));
-check("取り込み処理が数値列ガードの警告を付ける", /analyzeSelfIdenticalValueClaim\(f\)\.vectorDiffers/.test(indexHtml)
-  && /appendFindingQualityWarning\(f, SELF_IDENTICAL_VALUE_WARNING\)/.test(indexHtml));
-
 // --- T15: hard drop はしない（後段の除外一覧ゲートの担当） ---
 {
   const labelled = { id: "T15", category: "value_inconsistency", suggestion: "P.4の304とP.15の304のどちらが正しいか確認する" };
@@ -124,84 +100,6 @@ check("P4 F0040（行の数値列に差）は対象外", (() => {
   return !isSelfIdenticalComparisonInstruction({ ...raw, referenceQuote: raw.reference_quote });
 })());
 {
-  const appLabels = (indexHtml.match(/const EXCLUDED_REASON_LABELS = \{([\s\S]*?)\};/) || [])[1] || "";
-  const reportLabels = (indexHtml.match(/const reportExcludedReasonLabels = \{([\s\S]*?)\};/) || [])[1] || "";
-  const markSrc = (indexHtml.match(/function markNoOpSuggestionFindings\(findingsToCheck\) \{[\s\S]*?\n    \}/) || [])[0] || "";
-  check("P4 取り込み直後と引用検証後の両方で呼ばれるゲートに入っている",
-    /isSelfIdenticalComparisonInstruction\(finding\)/.test(markSrc) && /excludedReason = "self-identical-comparison"/.test(markSrc)
-      && (indexHtml.match(/markNoOpSuggestionFindings\((?:rawFindings|findingsToCheck)\)/g) || []).length >= 2);
-  check("P4 除外理由のラベルがアプリとレポートの両方にある",
-    appLabels.includes('"self-identical-comparison"') && reportLabels.includes('"self-identical-comparison"'));
-}
-
-// --- P2: 記号割れの痕跡（合成の回答JSONを、本番の取り込み順で通す） ---
-{
-  const data = fixture("same-value-mismatch-20261102.json");
-  const masker = new Masker(data.seed);
-  const symbolsBySource = new Map();
-  for (const source of data.sources) {
-    symbolsBySource.set(source.key, masker.mask(source.text, source.lang).text.match(/⟦#[A-Z]{3}⟧/g) || []);
-  }
-  const resolve = value => typeof value === "string"
-    ? value.replace(/\{([A-Za-z0-9]+)#(\d+)\}/g, (_all, key, index) => {
-      const symbol = symbolsBySource.get(key)?.[Number(index)];
-      if (!symbol) throw new Error(`fixture symbol ${key}#${index} not found`);
-      return symbol;
-    })
-    : value;
-  const restoreMaskedFindings = new Function("jobMasker", "unmaskFragment", "unmaskFragmentVariants", "normalizeSuggestionIntegrityFinding",
-    `${extractFunction("restoreMaskedFindings")}; return restoreMaskedFindings;`)(masker, unmaskFragment, unmaskFragmentVariants, normalizeSuggestionIntegrityFinding);
-  // index.html の取り込みと同じ順: coerce → markNoOpSuggestionFindings（自己同一の確認指示）→
-  // runNumericImportTwoPass（伏字のまま → 復元 → 復元後）→ 復元後ゲート → 引用検証後の markNoOpSuggestionFindings。
-  const markSelfIdentical = list => {
-    for (const f of list) {
-      if (!f.excludedReason && isSelfIdenticalComparisonInstruction(f)) {
-        f.excludedReason = "self-identical-comparison";
-        f.displayReason = "比べている2つの値が同じ" + (f.maskedScaleUncertain ? MASKED_SCALE_UNCERTAIN_NOTE : "");
-      }
-    }
-  };
-  const raw = data.findings.map((item, index) => {
-    const f = Object.fromEntries(Object.entries(item.finding).map(([key, value]) => [key, resolve(value)]));
-    // coerceFindings と同じ写像: compared_values → comparedValues（referenceQuote には写さない）。
-    const comparedValues = (item.finding.compared_values || []).map(value => ({ ...value, quote: resolve(value.quote) }));
-    delete f.compared_values;
-    return { id: `F${String(index + 1).padStart(4, "0")}`, ...f, comparedValues,
-      referenceQuote: f.reference_quote ?? "", issueSummary: f.issue_summary ?? "", reason: f.reason ?? "", displayReason: f.reason ?? "" };
-  });
-  markSelfIdentical(raw);
-  const pass = await runNumericImportTwoPass(raw, {
-    prepareValidatedSameDocumentCounterparts: async () => new Map(),
-    collectNumericFindingContexts: async () => new Map(),
-    restoreMaskedFindings,
-    isMaskerCompatibleNumericFinding: (finding, context) => isConclusiveNumericFalsePositive(finding, { masker, ...context }),
-    masker,
-  });
-  const incoming = pass.coerced;
-  for (const f of incoming) {
-    if (!f.excludedReason && isUnmaskedIdenticalNumericMismatchFinding(f)) {
-      f.excludedReason = "unmasked-identical-numeric-mismatch";
-      f.displayReason = "数値を元に戻すと同じ値だった" + (f.maskedScaleUncertain ? MASKED_SCALE_UNCERTAIN_NOTE : "");
-    }
-  }
-  markSelfIdentical(incoming);
-  data.findings.forEach((item, index) => {
-    const id = `F${String(index + 1).padStart(4, "0")}`;
-    const out = incoming.find(f => f.id === id);
-    const state = !out ? "dropped" : out.excludedReason ? "excluded" : "kept";
-    const detail = out ? `${state} ${out.excludedReason || ""} ${out.suggestion} | ${out.quote || ""} | ${out.referenceQuote || ""}` : "hard drop";
-    check(`${item.case}（取り込み経路）: ${item.expect}`, state === item.expect, detail);
-    if (item.scaleNote) {
-      check(`${item.case}: 単位を読み取れなかった可能性の注記と maskedScaleUncertain`,
-        out?.maskedScaleUncertain === true && String(out?.displayReason || "").includes(MASKED_SCALE_UNCERTAIN_NOTE), detail);
-    }
-  });
-  const t8 = incoming.find(f => f.id === `F${String(data.findings.findIndex(item => item.case === "T8") + 1).padStart(4, "0")}`);
-  check("T8 両側明示の単位誤りは maskedSymbolsIncompatible", t8?.maskedSymbolsIncompatible === true
-    && t8?.maskedSymbolSplit?.kind === "explicit-scale-conflict");
-  check("除外は全件 excludedReason 付きで残り、hard drop は無い", pass.numericFilteredCount === 0, String(pass.numericFilteredCount));
-}
-{
   const masker = new Masker(9);
   const [summary] = masker.mask("当期の売上高は584億円となりました。", "ja").text.match(/⟦#[A-Z]{3}⟧/g);
   const [bare] = masker.mask("売上高 584 612", "ja").text.match(/⟦#[A-Z]{3}⟧/g);
@@ -216,52 +114,12 @@ check("P4 F0040（行の数値列に差）は対象外", (() => {
     && masker.occurrences.some(rec => rec.explicitScale === false));
 }
 
-// --- P3: 数値の同値証明の範囲（translation_consistency・suggestion/issue_summary） ---
-{
-  const s3 = { id: "S3", category: "translation_consistency", quote: "Operating loss (579)", referenceQuote: "営業損失 △579",
-    suggestion: "英語版の (579) と日本語版の (579) を整合させる。" };
-  check("P3 S3（translation_consistency・出典本文なし）は引用どうしが同値なので isConclusiveNumericFalsePositive",
-    isConclusiveNumericFalsePositive(s3));
-  check("P3 reference_quote が △597 なら同値にしない", !isConclusiveNumericFalsePositive({ ...s3, referenceQuote: "営業損失 △597" }));
-  check("P3 T10 Operating income (579) ⇔ 営業損失 △579 は向きの食い違いとして残す",
-    hasExplicitDirectionConflict({ ...s3, quote: "Operating income (579)" })
-      && !isConclusiveNumericFalsePositive({ ...s3, quote: "Operating income (579)" }));
-  check("P3 出典本文が結び付いた指摘は理由文で迂回しない（#128）",
-    !isConclusiveNumericFalsePositive(s3, { targetText: "Operating loss (579)", referenceText: "営業損失 △597" }));
-  check("P3 terminology / omission は数値の入口に入れない",
-    !isNumericClaimFinding({ ...s3, category: "terminology" }) && !isNumericClaimFinding({ ...s3, category: "omission" }));
-  check("P3 translation_consistency でも片側の引用に数値が無ければ入れない",
-    !isNumericClaimFinding({ ...s3, referenceQuote: "営業損失" }));
-  check("P3 自由文の同値主張だけでは hard drop しない（引用が無い）",
-    partitionNumericFalsePositives([{ id: "free", category: "translation_consistency", suggestion: s3.suggestion }]).kept.length === 1);
-  check("P3 引用の数値列に差があれば hard drop しない（F0040 型）", (() => {
-    const raw = fixture("review-merge-live-q4-0840-f0040.json").findings[0];
-    return partitionNumericFalsePositives([{ ...raw, referenceQuote: raw.reference_quote }]).kept.length === 1;
-  })());
-  const aliases = (indexHtml.match(/const MODEL_CATEGORY_ALIASES = Object\.freeze\((\{[\s\S]*?\})\);/) || [])[1] || "{}";
-  const aliasMap = new Function(`return ${aliases};`)();
-  check("P3 T16 日本語名の category を英語名へ寄せる（数値不一致・数値の食い違い・計算の食い違い）",
-    aliasMap["数値不一致"] === "number_mismatch" && aliasMap["数値の食い違い"] === "value_inconsistency"
-      && aliasMap["計算の食い違い"] === "accounting_inconsistency");
-  check("P3 coerceFindings が寄せた category を使い、元の値を modelCategory に残す",
-    /const category = MODEL_CATEGORY_ALIASES\[modelCategory\.trim\(\)\] \|\| modelCategory;/.test(indexHtml)
-      && /\n\s+modelCategory,\n/.test(indexHtml));
-  check("P3 T16 日本語名から寄せた value_inconsistency の S3 型も同値証明に入る",
-    isConclusiveNumericFalsePositive({ ...s3, category: aliasMap["数値の食い違い"] }));
-}
-
 // --- P5: compared_values を第一の根拠にする・プロンプト ---
 check("P5 compared_values が同値なら、suggestion に数値が無くても自己同一の確認指示",
   isSelfIdenticalComparisonInstruction({ ...S1, suggestion: "要点ページの値と詳細表の値のどちらが正しいか確認してください。",
     comparedValues: [{ quote: "売上高 1,208" }, { quote: "売上高 1,208" }] }));
 check("P5 compared_values が別値なら、自由文が同値でも除外しない（compared_values が優先）",
   kept({ ...S1, comparedValues: [{ quote: "売上高 584" }, { quote: "売上高 548" }] }));
-check("P5 取り込みが compared_values を comparedValues へ写し、比較資料の引用には写さない",
-  /const comparedValuesRaw = item\.compared_values \?\? item\.comparedValues;/.test(indexHtml)
-    && /\n\s+comparedValues,\n/.test(indexHtml));
-check("P5 復元が compared_values の記号も戻し、記号割れの検査に含める",
-  /out\.comparedValues = f\.comparedValues\.map/.test(indexHtml) && /symbolsOf\(compared\[0\]\?\.quote\)/.test(indexHtml));
-
 // --- P6: マスカー側の記号割れを減らす ---
 {
   const symbolOf = (masker, text, lang, index = 0) => (masker.mask(text, lang).text.match(/⟦#[A-Z]{3}⟧/g) || [])[index];

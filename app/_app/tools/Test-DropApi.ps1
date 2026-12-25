@@ -14,8 +14,9 @@ function Invoke-Probe {
     $stream = [IO.MemoryStream]::new($Bytes, $false)
     $output = [IO.MemoryStream]::new()
     $request = [pscustomobject]@{HttpMethod=$Method;Url=[uri]('http://127.0.0.1:8098'+$Path);RawUrl=$Path;Headers=@{Origin=$Origin;Referer=$Referer};RemoteEndPoint=[Net.IPEndPoint]::new([Net.IPAddress]::Loopback,1234);ContentLength64=$Bytes.Length;InputStream=$stream}
-    $response = [pscustomobject]@{StatusCode=0;ContentType='';ContentLength64=0;OutputStream=$output}
+    $response = [pscustomobject]@{StatusCode=0;ContentType='';ContentLength64=0;Headers=@{};OutputStream=$output}
     $script:status = 0
+    $script:response = $response
     try {
         Invoke-KoseiRoute -Context ([pscustomobject]@{Request=$request;Response=$response}) -Settings @{drop_report_max_bytes=$Limit} -ServerState @{Url='http://127.0.0.1:8098/'}
         if ($response.StatusCode) { return $response.StatusCode }
@@ -25,7 +26,7 @@ function Invoke-Probe {
 function Expect($Actual, $Expected) { if ($Actual -ne $Expected) { throw "Expected $Expected, got $Actual" } }
 try {
     Expect (Invoke-Probe "/api/drop/$id/input/1") 404
-    [IO.File]::WriteAllText((Join-Path $session 'session.json'), '{}')
+    [IO.File]::WriteAllText((Join-Path $session 'session.json'), '{"names":["a_en.pdf","原稿 1.XLSX","notes.txt"]}')
     [IO.File]::WriteAllBytes((Join-Path $session 'input1.pdf'), [byte[]]@(37,80,68,70))
     Expect (Invoke-Probe "/api/drop/$id/input/1") 200
     Expect (Invoke-Probe "/api/drop/$id/input/1" -Origin '' -Referer 'http://127.0.0.1:8098/?drop=x') 200
@@ -33,7 +34,15 @@ try {
     Expect (Invoke-Probe "/api/drop/$id/input/1" -Origin 'https://evil.example') 403
     Expect (Invoke-Probe '/api/drop/UPPERCASE/input/1') 400
     Expect (Invoke-Probe "/api/drop/$id/input/../input/1") 400
-    Expect (Invoke-Probe "/api/drop/$id/input/3") 400
+    Expect (Invoke-Probe "/api/drop/$id/input/1") 200
+    Expect $script:response.ContentType 'application/pdf'
+    Expect (Invoke-Probe "/api/drop/$id/input/3") 404
+    Expect (Invoke-Probe "/api/drop/$id/input/7") 400
+    # 元の拡張子・MIME・ファイル名を返す（読み込み側は形式をここから決める）。
+    [IO.File]::WriteAllBytes((Join-Path $session 'input2.xlsx'), [byte[]]@(80,75,3,4))
+    Expect (Invoke-Probe "/api/drop/$id/input/2") 200
+    Expect $script:response.ContentType 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    Expect $script:response.Headers['Content-Disposition'] ("inline; filename*=UTF-8''" + [Uri]::EscapeDataString('原稿 1.XLSX'))
     Expect (Invoke-Probe "/api/drop/$id/report" -Method POST -Bytes ([byte[]]@(1,2,3)) -Limit 2) 413
     $large = New-Object byte[] (50MB)
     $large[0]=80; $large[$large.Length-1]=75
@@ -48,7 +57,7 @@ try {
 } finally {
     $env:PDF_KOSEI_DATA_DIR = $previous
     # Only files created by this test, in its unique temporary directory.
-    foreach ($name in @('report.zip','report.zip.partial','session.json','input1.pdf')) { [IO.File]::Delete((Join-Path $session $name)) }
+    foreach ($name in @('report.zip','report.zip.partial','session.json','input1.pdf','input2.xlsx')) { [IO.File]::Delete((Join-Path $session $name)) }
     [IO.Directory]::Delete($session)
     [IO.Directory]::Delete((Join-Path $testRoot 'drop'))
     [IO.Directory]::Delete($testRoot)

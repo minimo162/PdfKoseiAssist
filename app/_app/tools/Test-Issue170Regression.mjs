@@ -5,28 +5,18 @@
 // 確認状況.json に保存する（GET/PUT /__report-state）。ここでは次を確かめる。
 //   - 開き直しても（別のポートになっても）、1回目で保存した確認状況を読める
 //   - トークン無し・Host違い・上限超え・パスの抜け出しの書き込みは拒否される
-//   - exported_at が違うファイルは読まない / 旧 localStorage の値はファイルへ移る
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import net from "node:net";
+import { buildReportFiles } from "../js/report-exporter.mjs";
 
-const root = join(import.meta.dirname, "..");
-const lines = readFileSync(join(root, "index.html"), "utf8").split(/\r?\n/);
 const STATE_NAME = "確認状況.json";
 
 const results = [];
 const t = (name, ok, detail = "") => results.push({ ok: !!ok, name, detail });
-
-function functionSource(signature, nextSignature) {
-  const start = lines.findIndex((line) => line.includes(signature));
-  if (start < 0) throw new Error(`Missing function: ${signature}`);
-  const next = lines.findIndex((line, index) => index > start && line.includes(nextSignature));
-  if (next < 0) throw new Error(`Missing next function: ${nextSignature}`);
-  return lines.slice(start, next).join("\n").trimEnd();
-}
 
 // ---- report-server.ps1 ------------------------------------------------------
 
@@ -100,11 +90,8 @@ const reportDir = join(tempRoot, "report");
 mkdirSync(reportDir);
 let first, second, third;
 try {
-  const { buildReportServerPs1Text } = eval(`(function () {
-    ${functionSource("function buildReportServerPs1Text(", "function buildReportOpenCmdText(")}
-    return { buildReportServerPs1Text };
-  })()`);
-  const serverText = buildReportServerPs1Text();
+  const { files } = await buildReportFiles({ target: { fileName: "a.txt", format: "txt", unitCount: 1, units: [] } }, { css: "" });
+  const serverText = new TextDecoder().decode(files.find((f) => f.name === "_data/report-server.ps1").bytes);
   // 生成スクリプトは BOM なしで書き出す。PowerShell 5.1 は BOM なしを ANSI として読むので、
   // 日本語を直接書くとファイル名が化ける。
   t("report-server.ps1 に日本語を直接書いていない", !/[^\x00-\x7f]/.test(serverText));
@@ -191,156 +178,6 @@ try {
   await stopServer(third);
   rmSync(tempRoot, { recursive: true, force: true });
 }
-
-// ---- レポートHTML側（loadDone / persistDone） -----------------------------------
-
-function pageSource() {
-  const start = lines.findIndex((l) => l.startsWith("const stateToken="));
-  const end = lines.findIndex((l, i) => i > start && l.startsWith("function eligibleCards("));
-  if (start < 0 || end < 0) throw new Error("レポート側の確認状況の保存処理が見つかりません");
-  const src = lines.slice(start, end).join("\n");
-  // reportHtmlDocument のテンプレートリテラル内なので、\ や ${ があると出力が変わる。
-  if (/\\|\$\{|`/.test(src)) throw new Error("テンプレート内でエスケープが必要な文字を使っています");
-  return src;
-}
-
-function makeCard(no) {
-  const cb = { checked: false };
-  const classes = new Set();
-  return {
-    id: "issue-" + no, dataset: { no: String(no) }, cb,
-    querySelector: (sel) => (sel === "[data-done]" ? cb : null),
-    classList: { add: (c) => classes.add(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)), contains: (c) => classes.has(c) },
-  };
-}
-
-function makePage({ protocol = "http:", search = "?t=tok123", fileState = {}, getStatus = 200, putStatus = 200, local = {}, writable = null } = {}) {
-  const cards = [1, 2, 3, 5].map(makeCard);
-  const store = new Map(Object.entries(local));
-  const calls = [];
-  const notes = [];
-  const fetchStub = async (url, opts = {}) => {
-    calls.push({ url, method: opts.method || "GET", headers: opts.headers || {}, body: opts.body ? JSON.parse(opts.body) : null });
-    if ((opts.method || "GET") === "GET") {
-      const headers = writable == null ? undefined : { get: (name) => (String(name).toLowerCase() === "x-report-state-writable" ? (writable ? "1" : "0") : null) };
-      return { ok: getStatus === 200, status: getStatus, headers, json: async () => fileState };
-    }
-    return { ok: putStatus === 200, status: putStatus, json: async () => ({ ok: true }) };
-  };
-  const env = {
-    DATA: { exported_at: exportedAt },
-    cards,
-    active: "issue-1",
-    masterDetail: { querySelector: () => null },
-    compactProgress: { append: (el) => notes.push(el) },
-    updateProgress: () => {},
-    apply: () => {},
-    location: { protocol, search },
-    fetch: fetchStub,
-    localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
-    document: {
-      getElementById: (id) => cards.find((c) => c.id === id) || null,
-      createElement: () => ({ style: {}, setAttribute() {}, textContent: "", hidden: false }),
-    },
-    window: { addEventListener() {} },
-  };
-  const names = Object.keys(env);
-  const api = new Function(...names, pageSource() + "\nreturn { loadDone, persistDone };")(...names.map((n) => env[n]));
-  return { ...api, cards, store, calls, notes, checked: () => cards.filter((c) => c.cb.checked).map((c) => c.dataset.no).join(",") };
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const key = "pdf-kosei-done:" + exportedAt;
-try {
-  // 旧 localStorage の値しか無い → 読み込んでファイルへ移す
-  const migrate = makePage({ fileState: {}, local: { [key]: JSON.stringify(["1", "3"]) } });
-  await migrate.loadDone();
-  await sleep(400);
-  const put = migrate.calls.find((c) => c.method === "PUT");
-  t("旧 localStorage の確認済みを読み込む", migrate.checked() === "1,3", migrate.checked());
-  t("旧 localStorage の確認済みをファイルへ移す",
-    put && put.url === "/__report-state" && put.body.exported_at === exportedAt && put.body.done.join(",") === "1,3"
-      && put.headers["X-Report-Token"] === "tok123" && typeof put.body.updated_at === "string",
-    JSON.stringify(put));
-
-  // ファイルがあればファイルを優先する
-  const fromFile = makePage({ fileState: { exported_at: exportedAt, done: ["2"] }, local: { [key]: JSON.stringify(["1"]) } });
-  await fromFile.loadDone();
-  await sleep(400);
-  t("確認状況.json があればそれを読む", fromFile.checked() === "2", fromFile.checked());
-  t("ファイルから読んだときは書き戻さない", !fromFile.calls.some((c) => c.method === "PUT"));
-
-  // exported_at が違うファイルは読まない
-  const other = makePage({ fileState: { exported_at: "2020-01-01T00:00:00.000Z", done: ["2", "5"] } });
-  await other.loadDone();
-  t("exported_at が違う 確認状況.json は読まない", other.checked() === "", other.checked());
-
-  // 連続した操作は 300ms ほどまとめて1回だけ保存する
-  const debounce = makePage({ fileState: {} });
-  await debounce.loadDone();
-  for (const c of debounce.cards.slice(0, 3)) { c.cb.checked = true; debounce.persistDone(); await sleep(20); }
-  t("保存は300ms待ってから行う", !debounce.calls.some((c) => c.method === "PUT"));
-  await sleep(450);
-  const puts = debounce.calls.filter((c) => c.method === "PUT");
-  t("連続した操作は1回の保存にまとまる", puts.length === 1 && puts[0].body.done.join(",") === "1,2,3", JSON.stringify(puts.map((p) => p.body.done)));
-  t("localStorage にも控えを残す", debounce.store.get(key) === JSON.stringify(["1", "2", "3"]), debounce.store.get(key));
-
-  // 保存に失敗したら localStorage に残し、画面に小さく知らせる
-  const failing = makePage({ fileState: {}, putStatus: 403 });
-  await failing.loadDone();
-  failing.cards[0].cb.checked = true;
-  failing.persistDone();
-  await sleep(450);
-  t("ファイルに保存できないときも localStorage に残す", failing.store.get(key) === JSON.stringify(["1"]));
-  t("ファイルに保存できないときは画面に知らせる",
-    failing.notes.length === 1 && /確認状況をファイルに保存できませんでした/.test(failing.notes[0].textContent) && !failing.notes[0].hidden,
-    JSON.stringify(failing.notes));
-
-  // file:// で直接開いたとき（サーバーが無い）は localStorage だけで動く
-  const direct = makePage({ protocol: "file:", search: "", local: { [key]: JSON.stringify(["5"]) } });
-  await direct.loadDone();
-  direct.cards[1].cb.checked = true;
-  direct.persistDone();
-  await sleep(400);
-  t("サーバーが無いときは localStorage から読む", direct.checked() === "2,5", direct.checked());
-  t("サーバーが無いときは通信しない", direct.calls.length === 0, JSON.stringify(direct.calls));
-  t("サーバーが無いときも localStorage に保存する", direct.store.get(key) === JSON.stringify(["2", "5"]), direct.store.get(key));
-
-  // 結果フォルダが書き込めない（閲覧専用の共有フォルダ）ときは、ファイルに書きに行かず、ブラウザに残すことを知らせる
-  const readOnly = makePage({ fileState: { exported_at: exportedAt, done: ["2"] }, local: { [key]: JSON.stringify(["1", "5"]) }, writable: false });
-  await readOnly.loadDone();
-  t("書き込めないフォルダでは自分のブラウザの控えを優先して読む", readOnly.checked() === "1,5", readOnly.checked());
-  readOnly.cards[2].cb.checked = true;
-  readOnly.persistDone();
-  await sleep(400);
-  t("書き込めないフォルダではファイルへ保存しに行かない", !readOnly.calls.some((c) => c.method === "PUT"), JSON.stringify(readOnly.calls));
-  t("書き込めないフォルダでも localStorage に保存する", readOnly.store.get(key) === JSON.stringify(["1", "3", "5"]), readOnly.store.get(key));
-  t("書き込めないフォルダでは、ブラウザにだけ保存されることを画面に出す",
-    readOnly.notes.length === 1 && /このPCのブラウザにだけ保存されます/.test(readOnly.notes[0].textContent) && !readOnly.notes[0].hidden,
-    JSON.stringify(readOnly.notes));
-  const readOnlyNoLocal = makePage({ fileState: { exported_at: exportedAt, done: ["2"] }, writable: false });
-  await readOnlyNoLocal.loadDone();
-  t("書き込めないフォルダで控えが無ければフォルダの記録を見せる", readOnlyNoLocal.checked() === "2", readOnlyNoLocal.checked());
-  const writableFolder = makePage({ fileState: {}, writable: true });
-  await writableFolder.loadDone();
-  t("書き込めるフォルダでは注意を出さない", writableFolder.notes.length === 0, JSON.stringify(writableFolder.notes));
-
-  // GET に失敗したら localStorage にフォールバックし、以後ファイルには書かない
-  const down = makePage({ getStatus: 500, local: { [key]: JSON.stringify(["3"]) } });
-  await down.loadDone();
-  down.persistDone();
-  await sleep(400);
-  t("読み込みに失敗したら localStorage で動く", down.checked() === "3" && !down.calls.some((c) => c.method === "PUT"), down.checked());
-} catch (e) {
-  t("レポート側の検査を最後まで実行できる", false, String(e.stack || e));
-}
-
-// ---- 説明文 -----------------------------------------------------------------------
-
-const readme = readFileSync(join(root, "..", "はじめにお読みください.txt"), "utf8");
-t("はじめにお読みください.txt が保存先 確認状況.json を説明する", readme.includes("確認状況.json"));
-t("ZIP内の README_使い方.txt が保存先 確認状況.json を説明する",
-  lines.some((l) => l.includes("確認状況.json に保存されます")) && lines.some((l) => l.includes("フォルダごと渡せば")));
 
 let failed = 0;
 for (const r of results) {

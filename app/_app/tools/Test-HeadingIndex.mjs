@@ -1,6 +1,3 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
 import { buildNumberedHeadingIndexPrompt, extractNumberedHeadingIndex } from "../js/heading-index.mjs";
 
 const sidecar = `PDF校正アシスト 抽出テキスト: PKT-01
@@ -43,16 +40,6 @@ test("存在確認済み一覧としてページ付きでプロンプト化す�
 test("一覧にある見出しの欠番報告を禁止する",
   /一覧に1件でもあれば、その欠番候補は報告禁止/.test(prompt)
   && /一覧に無いことだけでは欠番の証明になりません/.test(prompt));
-
-const html = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "index.html"), "utf8");
-test("手動ZIP・通常校正・整合性校正の伏字TEXTから一覧を作る",
-  (html.match(/buildNumberedHeadingIndexPrompt\((?:maskedText|text)\)/g) || []).length === 3
-  && /generatedPromptText = buildPacketPromptText\(effectivePacket\) \+ buildNumberedHeadingIndexPrompt\(maskedText\)/.test(html));
-test("手動ZIPの依頼文ファイルとコピーボタンが同じ一覧付きプロンプトを使う",
-  /bytes: encodeUtf8\(generatedPromptText\)/.test(html)
-  && (html.match(/firstPacket\.generatedPromptText \|\| buildPacketPromptText\(firstPacket\)/g) || []).length === 2);
-test("整合性では観点指示とquality gateより後に一覧を置く",
-  /prompt: basePrompt \+ suffix \+ \(suffix \? "\\n\\n" \+ candidateValidationPromptSection\(hasRef, \{\s*lens,\s*round,\s*includeScopedRules: false,\s*\}\) : ""\) \+ headingIndex/.test(html));
 
 if (failures) {
   console.error(`\nTest-HeadingIndex: FAIL (${failures})`);

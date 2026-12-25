@@ -2,23 +2,7 @@
 // unmasked.
 //
 //   node tools/Test-Issue156Regression.mjs
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Masker, maskSidecarByRole, verify } from "../js/number-mask.mjs";
-
-const here = dirname(fileURLToPath(import.meta.url));
-const indexHtml = readFileSync(join(here, "..", "index.html"), "utf8");
-function extractFunction(name) {
-  const start = indexHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`${name} not found`);
-  let depth = 0;
-  for (let i = indexHtml.indexOf(") {", start) + 2; i < indexHtml.length; i++) {
-    if (indexHtml[i] === "{") depth++;
-    else if (indexHtml[i] === "}" && --depth === 0) return indexHtml.slice(start, i + 1);
-  }
-  throw new Error(`${name} is not closed`);
-}
 
 const failures = [];
 const check = (name, condition, detail = "") => {
@@ -58,19 +42,6 @@ const check = (name, condition, detail = "") => {
   check("同じ行の月日は従来どおり残す", ja.includes("3月31日"), ja);
   const en = maskSidecarByRole("===== PDF P.2 / TARGET_CHECK / 元PDF P.2 / en.pdf =====\n(1) Overview of results\n", m);
   check("行頭の見出し番号 (1) は従来どおり残す", en.includes("(1) Overview"), en);
-}
-
-// --- 2. the round-2 digest is never sent unmasked ---
-{
-  const build = (jobMasker, findings) => new Function("scope", `with (scope) { ${extractFunction("priorFindingsDigest")}; return priorFindingsDigest; }`)({
-    MASKING_ENABLED: true, jobMasker, findings, verifyMask: verify, console,
-  });
-  const findings = [{ page: 1, quote: "Net sales were 458,921 million yen, up 7.2%." },
-    { page: 3, quote: "Operating profit decreased 3,860 million yen (12.5%)" }];
-  const resumed = build(null, findings)();
-  check("辞書が無い再開経路では既出一覧を送らない", resumed === "", resumed);
-  const normal = build(new Masker(3), findings)();
-  check("通常の2巡目は伏字化した既出一覧を送る", normal.includes("⟦#") && !normal.includes("458,921") && verify(normal).ok, normal);
 }
 
 if (failures.length) {

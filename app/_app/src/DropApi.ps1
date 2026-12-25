@@ -3,7 +3,7 @@ function Invoke-KoseiDropRoute {
     param($Request, $Response, $Settings, $ServerState)
     $method = $Request.HttpMethod.ToUpperInvariant()
     $path = $Request.Url.AbsolutePath
-    if ($path -cnotmatch '^/api/drop/([0-9a-f]{32})/(input/([12])|report)$' -or $Request.RawUrl -match '(?i)%2e|%2f|%5c|\.\.') {
+    if ($path -cnotmatch '^/api/drop/([0-9a-f]{32})/(input/([1-6])|report)$' -or $Request.RawUrl -match '(?i)%2e|%2f|%5c|\.\.') {
         Send-KoseiJson $Response 400 @{error='Invalid drop route'}; return
     }
     $id = $Matches[1]; $operation = $Matches[2]; $number = $Matches[3]
@@ -30,13 +30,23 @@ function Invoke-KoseiDropRoute {
         }
     }
     if ($method -eq 'GET') {
-        $inputPath = Join-Path $session ('input' + $number + '.pdf')
+        # 拡張子はセッションに記録された元のファイル名から決める。要求のパスからは受け取らない。
+        $name = ''
+        try {
+            $names = @(([IO.File]::ReadAllText((Join-Path $session 'session.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).names)
+            if ([int]$number -le $names.Count) { $name = [string]$names[[int]$number - 1] }
+        } catch {}
+        $contentType = Get-KoseiDropContentType $name
+        if (!$contentType) { Send-KoseiJson $Response 404 @{error='Input not found'}; return }
+        $inputPath = Join-Path $session ('input' + $number + [IO.Path]::GetExtension($name).ToLowerInvariant())
         if (!(Test-Path -LiteralPath $inputPath -PathType Leaf)) { Send-KoseiJson $Response 404 @{error='Input not found'}; return }
         if ((Get-Item -LiteralPath $inputPath).Attributes -band [IO.FileAttributes]::ReparsePoint) { Send-KoseiJson $Response 403 @{error='Reparse point'}; return }
         $file = [IO.File]::OpenRead($inputPath)
         try {
             $Response.StatusCode = 200
-            $Response.ContentType = 'application/pdf'
+            $Response.ContentType = $contentType
+            $Response.Headers['X-Content-Type-Options'] = 'nosniff'
+            $Response.Headers['Content-Disposition'] = "inline; filename*=UTF-8''" + [Uri]::EscapeDataString($name)
             $Response.ContentLength64 = $file.Length
             $file.CopyTo($Response.OutputStream)
         } finally { $file.Dispose(); $Response.OutputStream.Close() }

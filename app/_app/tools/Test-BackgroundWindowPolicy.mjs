@@ -10,9 +10,9 @@ if (!review.includes("$State.needs_user_visibility = $true") || !review.includes
   throw new Error("ReviewJob上位へneeds_user_visibilityを伝播していない");
 }
 if (!review.includes("-Status 'paused'")) throw new Error("後続packetを一時停止していない");
-if (!review.includes("worker_stop = [hashtable]::Synchronized")) throw new Error("worker単位の停止状態がない");
+if (!/worker_stop\s*=\s*\[hashtable\]::Synchronized/.test(review)) throw new Error("worker単位の停止状態がない");
 if (!review.includes("$Shared.worker_stop[[string]$WorkerIndex] = $true")) throw new Error("失敗workerを局所停止していない");
-if (!review.includes("stop_reasons = [hashtable]::Synchronized") || !review.includes("$Shared.stop_reasons[[string]$WorkerIndex]")) throw new Error("worker停止理由がない");
+if (!/stop_reasons\s*=\s*\[hashtable\]::Synchronized/.test(review) || !review.includes("$Shared.stop_reasons[[string]$WorkerIndex]")) throw new Error("worker停止理由がない");
 if (!review.includes("function Set-KoseiPacketTerminalStatus") || !review.includes("Set-KoseiPacketTerminalStatus -State $State -Index")) throw new Error("terminal metadata helperがない");
 if (!review.includes("stopReason -eq 'needs_user_visibility'") || !review.includes("@('queued','running') -contains [string]$packet.status")) throw new Error("visibility停止の残queued保持がない");
 if (review.includes("$Shared.fatal") || review.includes("$shared.fatal")) throw new Error("worker失敗がジョブ全体のfatalへ昇格している");

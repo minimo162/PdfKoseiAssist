@@ -127,6 +127,59 @@ function Start-KoseiCopilotEdge {
         throw "Edge DevTools Protocol が起動しませんでした。Port=$port。この専用プロファイルの既存Edgeウィンドウをすべて閉じてから再実行してください。"
     }
 }
+function Get-KoseiDropEdgeProcess {
+    # 「送る」専用の Edge の本体だけを返す。ポートと専用プロファイルの両方が起動引数に一致するものに限り、
+    # 利用者のふだんの Edge や、bridge など別プロファイルの Edge は対象にしない。
+    param([int]$Port,[string]$ProfileDir)
+    $portArg='(?:^|\s)"?--remote-debugging-port='+$Port+'"?(?:\s|$)'
+    $profileArg='(?:^|\s)"?--user-data-dir="?'+[regex]::Escape($ProfileDir)+'"?(?:\s|$)'
+    return @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -ErrorAction Stop | Where-Object {
+        $_.CommandLine -match $portArg -and $_.CommandLine -match $profileArg -and $_.CommandLine -notmatch '\s--type='
+    })
+}
+
+function Close-KoseiDropEdge {
+    # 「送る」専用の Edge に終了を頼み、終了を待つ相手（本体のプロセス）を返す。窓は1秒ほどで消える。
+    param(
+        [Parameter(Mandatory=$true)]$Settings,
+        # 今回起動した Edge ではないとき: 空の画面しか残っていない場合（前回の閉じ残し）だけ閉じる。
+        [switch]$OnlyIfBlank,
+        [string]$ClosedTargetId=''
+    )
+    $port=[int]$Settings.cdp_port
+    $found=@(Get-KoseiDropEdgeProcess -Port $port -ProfileDir (Get-KoseiSubDir 'drop-edge-profile'))
+    # 番号の使い回しで別のプロセスを止めないよう、確かめた時点のハンドルを持ち続ける。
+    $owned=@(foreach ($item in $found) { try { $process=[Diagnostics.Process]::GetProcessById([int]$item.ProcessId);$null=$process.Handle;if (!$process.HasExited) { $process } } catch {} })
+    if (!$owned.Count) { return }
+    if ($OnlyIfBlank) {
+        $inUse=@(Get-KoseiCdpTargets -Port $port | Where-Object { $_.type -eq 'page' -and $_.id -ne $ClosedTargetId -and $_.url -notin 'about:blank','edge://newtab/' })
+        if ($inUse.Count) { return }
+    }
+    try {
+        $browser=Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 3
+        $null=Invoke-KoseiCdpMethod -WebSocketUrl ([string]$browser.webSocketDebuggerUrl) -Method 'Browser.close' -TimeoutSeconds 5
+    } catch {} # 応答を返す前に閉じることがある。閉じたかどうかは、プロセスの終了で決める。
+    return $owned
+}
+
+function Wait-KoseiDropEdgeExit {
+    # 本体の終了を待つ（実測4〜11秒、高負荷時は20秒ほど）。自分から終わらないときだけ強制終了する。すべて終われば $true。
+    param([Diagnostics.Process[]]$Process=@(),[int]$TimeoutSeconds=15)
+    $deadline=(Get-Date).AddSeconds($TimeoutSeconds);$ok=$true
+    foreach ($item in $Process) {
+        try {
+            # 高負荷だと、終了済み（終了コードあり・ハンドル0）のまま Windows の後始末だけが長引くことがある。HasExited ならもう動いていない。
+            if (!$item.WaitForExit([int][Math]::Max(0,($deadline-(Get-Date)).TotalMilliseconds)) -and !$item.HasExited) {
+                Write-KoseiLog "drop Edge pid=$($item.Id) did not exit by itself; stopping it" 'WARN'
+                # 終了処理に入ったプロセスは「アクセス拒否」になる。止まったかどうかは、このあとの待ちで決める。
+                try { $item.Kill() } catch { Write-KoseiLog "drop Edge stop request: $($_.Exception.Message)" 'WARN' }
+                if (!$item.WaitForExit(10000) -and !$item.HasExited) { $ok=$false }
+            }
+        } finally { $item.Dispose() }
+    }
+    return $ok
+}
+
 function Get-KoseiCdpTargets {
     param([int]$Port)
     $raw = $null
@@ -379,8 +432,7 @@ function Get-KoseiBridgeConnection($Settings,$BridgeState=$script:KoseiBridgeSta
         if (!$BridgeState.Connection) {
             if ($env:PDF_KOSEI_VERIFY_MODE -eq 'fast' -and $env:PDF_KOSEI_BRIDGE_TRANSPORT -ne 'mock') { throw 'Fast verification requires bridge mock.' }
             $transport=if ($env:PDF_KOSEI_BRIDGE_TRANSPORT -eq 'mock') { 'mock' } else { 'cdp' }
-            $pool=(Get-KoseiValidatedReviewFlags -Settings $Settings).review_max_workers
-            $BridgeState.Connection=Connect-CopilotBridge -ClientName PdfKoseiAssist -StateDir (Get-KoseiSubDir 'copilot-bridge') -EdgeProfileDir (Get-KoseiEdgeProfileDir) -PoolSize $pool -Transport $transport
+            $BridgeState.Connection=Connect-CopilotBridge -ClientName PdfKoseiAssist -StateDir (Get-KoseiSubDir 'copilot-bridge') -EdgeProfileDir (Get-KoseiEdgeProfileDir) -PoolSize 1 -Transport $transport
         }
         return $BridgeState.Connection
     } finally { [Threading.Monitor]::Exit($BridgeState.SyncRoot) }
@@ -439,6 +491,17 @@ function Remove-KoseiBridgeSession($Page) {
     try { $null=Remove-CopilotBridgeSession $Page.Connection $Page.SessionId }
     catch { if ($_.Exception.Message -ne 'Bridge HTTP 404') { throw } }
     $Page.SessionId=$null
+}
+
+function Release-KoseiBridgeSlotForSignin($Page) {
+    if ($Page -and $Page.SessionId) {
+        try { Remove-KoseiBridgeSession $Page }
+        catch {
+            $Page.SessionId=$null
+            Write-KoseiLog ('サインイン待ちの会話を閉じられませんでした: '+$_.Exception.Message) 'WARN'
+        }
+    }
+    Write-KoseiWarmupStatus -State 'signin_required' -Detail 'Edgeでサインインしてください'
 }
 
 function Connect-KoseiWorkerPage($Settings,$Page) {
@@ -1147,7 +1210,7 @@ function Invoke-KoseiCopilotWarmup {
         $conn=Get-KoseiBridgeConnection $Settings
         if (!$script:KoseiBridgeState.Signin) {
             $alreadyReady=$ReuseExisting -and (Invoke-BridgeHttp $conn GET health).state -eq 'ready'
-            if (!$alreadyReady) { $null=Initialize-CopilotBridge $conn }
+            if (!$alreadyReady) { $null=Initialize-CopilotBridge $conn -TargetReadyTabs 1 }
         }
         $watch=[Diagnostics.Stopwatch]::StartNew()
         do {
@@ -1259,7 +1322,7 @@ function Write-KoseiRefusalStat {
 
 function Get-KoseiLatestResponseText {
     param([Parameter(Mandatory=$true)][string]$WsUrl)
-    # RuntimeReviewFixes の引数名は維持し、識別には現在の bridge jobId を使う。
+    # 引数名は互換のため維持し、識別には現在の bridge jobId を使う。
     if ($WsUrl -ne $script:KoseiLatestJob.jobId) { throw '回答のジョブが一致しません。' }
     $record=$script:KoseiLatestJob
     $text=if ($record.status -eq 'succeeded') { $record.replyText } else { $record.partialText }
@@ -1311,8 +1374,26 @@ function ConvertFrom-KoseiBridgeResult($Record,$ExpectedPages,$ExpectedPacketId,
         ok=[bool]$info.transport_complete;completedBy=$reason;refusalKind=$refusal
         json=$answer;rawJson=$text;salvageText=$text;tail=$text.Substring([Math]::Max(0,$text.Length-200))
         diagnostics=$meta;repaired=[bool]$meta.repaired;fixes=@($meta.fixes);elapsedMs=$ElapsedMs
-        findingsCount=[int]$info.findingsCount;pagesChecked=@($info.pagesChecked);coverage=[double]$info.coverage;warning=[string]$info.warning
+        findingsCount=[int]$info.findingsCount;pagesChecked=@($info.pagesChecked);coverage=[double]$info.coverage;warning=[string]$info.warning;modelUsed=[string]$Record.modelUsed
     }
+}
+
+function Get-KoseiBridgeTimeouts($Settings) {
+    # 生成中のまま止まった応答を全体期限より先に検知し、既存の自動再試行へ渡す。
+    $timeouts=@{stuckSec=180}
+    # 短すぎる設定で回答を途中で打ち切らないよう、実際の Copilot では下限を守る。模擬の接続では設定どおりに使う。
+    $isMock=$env:PDF_KOSEI_BRIDGE_TRANSPORT -eq 'mock'
+    foreach ($item in @(
+        @{Name='request_timeout';Key='totalSec';Floor=60},
+        @{Name='response_stable_accept_seconds';Key='incompleteStopSec';Floor=10}
+    )) {
+        $seconds=0
+        # 未設定・数値でない・0以下なら渡さず、bridge の既定（600秒・45秒）に任せる。
+        if (![int]::TryParse([string]$Settings.($item.Name),[ref]$seconds) -or $seconds -lt 1) { continue }
+        if (!$isMock) { $seconds=[Math]::Max($seconds,$item.Floor) }
+        $timeouts[$item.Key]=[int]$seconds
+    }
+    return $timeouts
 }
 
 function New-KoseiBridgeRequest($Settings,$Prompt,$AttachPaths,$Marker,$SessionId) {
@@ -1321,8 +1402,7 @@ function New-KoseiBridgeRequest($Settings,$Prompt,$AttachPaths,$Marker,$SessionI
         $file.FullName
     })
     $request=@{prompt=$Prompt;promptMode='raw';sessionId=$SessionId;attachments=$files
-        # 生成中のまま止まった応答を全体期限より先に検知し、既存の自動再試行へ渡す。
-        completion=@{endMarker=$Marker;appendEndMarkerInstruction=$false;timeouts=@{stuckSec=180}}}
+        completion=@{endMarker=$Marker;appendEndMarkerInstruction=$false;timeouts=(Get-KoseiBridgeTimeouts $Settings)}}
     $models=@(([string]$Settings.copilot_model).Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($models.Count) { $request.modelCandidates=$models;$request.fallbackOnLimit=($models.Count -gt 1) }
     return $request
@@ -1351,8 +1431,8 @@ function Invoke-KoseiCopilotReviewRequest {
         $textAttachments = @($AttachPaths | Where-Object { [IO.Path]::GetExtension($_) -ieq '.txt' })
         if ([string]$Settings.copilot_url -ne 'https://copilot.cloud.microsoft/' -or
             [string]$Settings.copilot_attach_mode -ne 'masked-text' -or
-            @($AttachPaths).Count -ne 2 -or $textAttachments.Count -ne 2) {
-            throw 'Live verification requires the dedicated M365 endpoint and the two masked-text review attachments.'
+            @($AttachPaths).Count -ne 1 -or $textAttachments.Count -ne 1) {
+            throw 'Live verification requires the dedicated M365 endpoint and the single masked-text review attachment.'
         }
         try {
             $claim = [IO.File]::Open($budget, [IO.FileMode]::CreateNew)
@@ -1454,6 +1534,10 @@ function Invoke-KoseiCopilotReviewRequest {
                 if ($Page) { $Page.SessionId=$null }
                 $_.Exception.Data['KoseiFailureKind']='cdp_reconnect_required'
             }
+        }
+        if ($_.Exception.Message -eq 'Bridge HTTP 423' -or [string]$_.Exception.Data['KoseiFailureKind'] -eq 'needs_user_visibility') {
+            # プールは1枠なので、会話を持ったまま待つとサインイン画面を開けない。先に枠を返し、サインイン待ちを画面へ伝える。
+            Release-KoseiBridgeSlotForSignin $Page
         }
         if ($_.Exception.Message -eq 'Bridge HTTP 423') { throw (New-KoseiFailureException -Kind needs_user_visibility -Message 'Copilotへのサインインが必要です。') }
         if ($_.Exception.Message -eq 'Bridge HTTP 403') { throw (New-KoseiFailureException -Kind untrusted_origin -Message '業務版 Copilot の接続先を確認してください。') }

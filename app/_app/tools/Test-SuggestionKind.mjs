@@ -11,15 +11,7 @@
 //    誤りをそのまま含んだ置き換え文（`... is 48百万 thousand yen.`）を
 //    やること側に落としてしまい、**本物の修正案が貼れなくなる**。
 //    見るのは **末尾** だけ。英文書類に貼る文が日本語で終わることはない。
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const html = readFileSync(join(ROOT, "index.html"), "utf8");
-const m = html.match(/function suggestionKind\(s\) \{[\s\S]*?\n    \}/);
-if (!m) { console.error("index.html から判定式を取り出せません"); process.exit(1); }
-const suggestionKind = eval("(function(){" + m[0] + "; return suggestionKind})()");
+import { suggestionKind } from "../js/answer-checks.mjs";
 
 const results = [];
 const check = (name, text, expected) => {

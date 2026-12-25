@@ -304,3 +304,175 @@ export function buildStructuralCandidateLedger({
   }
   return createCandidateLedger(candidates, { createdAt });
 }
+
+// ---- 形式を問わない表記・番号の確認 ------------------------------------------------
+// どの関数も { summary, quote, suggestion, kind, severity, confidence, reason } を返す。言い切れないものは返さない。
+
+const BRACKET_FAMILIES = [["(（", ")）"], ["[［", "]］"], ["「", "」"], ["『", "』"], ["【", "】"], ["〔", "〕"], ["《", "》"], ["“", "”"]];
+
+function bracketState(text, [opens, closes]) {
+  const open = [], stray = [];
+  for (let i = 0; i < text.length; i++) {
+    if (opens.includes(text[i])) open.push(i);
+    else if (closes.includes(text[i])) {
+      if (open.length) open.pop();
+      // 「1)」「a)」「ア）」のような箇条書きの番号と、顔文字などの単独の閉じ括弧は対象にしない。
+      else if (!/(?:^|[\s、。,;・])(?:[0-9０-９]{1,3}|[A-Za-zａ-ｚＡ-Ｚ]|[ivxIVX]{1,4}|[ア-ンあ-ん①-⑳※*注])$/.test(text.slice(0, i)) && /[^\s:;]$/.test(text.slice(0, i))) stray.push(i);
+    }
+  }
+  return { open, stray };
+}
+
+export function findUnbalancedBrackets(text, { context = "" } = {}) {
+  const source = String(text || ""), out = [];
+  for (const family of BRACKET_FAMILIES) {
+    const { open, stray } = bracketState(source, family);
+    if (!open.length && !stray.length) continue;
+    // 紙面の都合で段落が分かれただけのときは、ページ全体では対応が取れている。
+    if (context) { const whole = bracketState(context, family); if (!whole.open.length && !whole.stray.length) continue; }
+    const at = open[0] ?? stray[0], missing = open.length ? family[1] : family[0];
+    const mark = source[at], partner = missing[family[open.length ? 0 : 1].indexOf(mark)] || missing[0];
+    out.push({
+      summary: open.length ? `括弧「${mark}」が閉じられていません` : `閉じ括弧「${mark}」に対応する開き括弧がありません`,
+      quote: source.slice(Math.max(0, at - 30), at + 50).split("\n").find(line => line.includes(mark)) || source.slice(at, at + 40),
+      suggestion: `「${partner}」を補うか、余分な「${mark}」を消す`, kind: "action", severity: "low", confidence: 0.85, reason: "同じ段落の中で、括弧の開きと閉じの数が合いません。",
+    });
+  }
+  return out;
+}
+
+const REPEAT_ALLOWED = /^(?:had|that|very|bye|so|no|now|ha|blah|bora|pago|out|more|many|long|her|there)$/i;
+export function findRepeatedWords(text) {
+  const source = String(text || ""), out = [];
+  const add = (index, length, fixed) => {
+    const start = Math.max(0, source.lastIndexOf("\n", index) + 1, index - 30), next = source.indexOf("\n", index + length), end = Math.min(next < 0 ? source.length : next, index + length + 30);
+    const quote = source.slice(start, end), raw = source.slice(index, index + length);
+    if (out.some(item => item.quote === quote)) return;
+    out.push({ summary: `同じ語が続いています（${raw}）`, quote, suggestion: source.slice(start, index) + fixed + source.slice(index + length, end), kind: "replacement", severity: "medium", confidence: 0.95, reason: "同じ語が続けて書かれています。消し忘れの可能性があります。" });
+  };
+  for (const m of source.matchAll(/\b([A-Za-z]{1,20})[ \n]+\1\b(?![-'’])/gi)) {
+    const [first, second] = m[0].split(/\s+/);
+    // Duran Duran のような固有名と、記号としての1文字は除く。
+    if (REPEAT_ALLOWED.test(first) || (/^[A-Z]/.test(second)) || (first.length === 1 && !/^a$/i.test(first)) || /[-'’]$/.test(source.slice(0, m.index))) continue;
+    add(m.index, m[0].length, first);
+  }
+  for (const m of source.matchAll(/をを|(?:がが|にに|でで|(?<!も)のの)(?=[一-龠ァ-ヶ0-9０-９、])|(?:ました|します|である|という|について|において|により|として)(?=(ました|します|である|という|について|において|により|として))|、、|(?<!。)。。(?!。)/g)) {
+    if (m[1]) { if (!source.startsWith(m[0], m.index + m[0].length)) continue; add(m.index, m[0].length * 2, m[0]); } else add(m.index, m[0].length, m[0].slice(0, m[0].length / 2));
+  }
+  return out;
+}
+
+const VARIANT_GROUPS = [
+  ["打ち合わせ", "打合せ", "打合わせ", "打ち合せ"], ["問い合わせ", "問合せ", "問合わせ", "問い合せ"], ["見積もり", "見積り"], ["売り上げ", "売上げ"], ["引き渡し", "引渡し"], ["取り扱い", "取扱い"],
+  ["お客様", "お客さま"], ["子ども", "子供"], ["ウェブサイト", "ウエブサイト", "Webサイト", "WEBサイト"], ["申し込み", "申込み"], ["受け付け", "受付け"], ["組み合わせ", "組合せ", "組み合せ"],
+  ["organization", "organisation"], ["color", "colour"], ["center", "centre"], ["labor", "labour"], ["e-mail", "email"], ["program", "programme"], ["fulfill", "fulfil"], ["judgment", "judgement"], ["recognize", "recognise"], ["utilize", "utilise"], ["analyze", "analyse"],
+];
+const blockWith = (unit, needle) => (unit.blocks || []).find(block => String(block.text || "").includes(needle)) || null;
+function snippet(text, index, length) {
+  const start = Math.max(0, text.lastIndexOf("\n", index) + 1, index - 16), next = text.indexOf("\n", index), end = Math.min(next < 0 ? text.length : next, index + length + 16);
+  return text.slice(start, end).trim();
+}
+export function findSpellingVariants(units = []) {
+  const uses = new Map(), out = [];
+  const record = (word, unit, index, length) => { const entry = uses.get(word) || { count: 0, unit, index, length }; entry.count++; uses.set(word, entry); };
+  for (const unit of units) {
+    const text = String(unit.plainText || "");
+    for (const m of text.matchAll(/[ァ-ヶー]{3,}/g)) record(m[0], unit, m.index, m[0].length);
+    for (const group of VARIANT_GROUPS) for (const word of group) {
+      const latin = /^[a-z-]+$/.test(word);
+      for (const m of text.matchAll(latin ? new RegExp(`(?<![\\w@.-])${word}s?(?![\\w@-]|\\.[a-z])`, "gi") : new RegExp(word, "g"))) record(word, unit, m.index, m[0].length);
+    }
+  }
+  const report = words => {
+    const used = words.filter(word => uses.has(word)).sort((a, b) => uses.get(b).count - uses.get(a).count);
+    if (used.length < 2) return;
+    const [main, ...others] = used;
+    for (const word of others) {
+      const { unit, index, length, count } = uses.get(word), text = String(unit.plainText || "");
+      out.push({ unit, block: blockWith(unit, word), summary: `表記がそろっていません（「${main}」と「${word}」）`, quote: snippet(text, index, length), suggestion: `「${main}」か「${word}」のどちらかにそろえる`, kind: "action", severity: "low", confidence: 0.8, reason: `この文書では「${main}」が${uses.get(main).count}回、「${word}」が${count}回使われています。` });
+    }
+  };
+  for (const group of VARIANT_GROUPS) report(group);
+  for (const word of [...uses.keys()]) if (/^[ァ-ヶー]+[^ー]$/.test(word) && word.length >= 3 && uses.has(`${word}ー`)) report([word, `${word}ー`]);
+  return out;
+}
+
+const KANJI_VALUE = { 〇: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+function numeralValue(text) {
+  const value = String(text).normalize("NFKC");
+  if (/^\d+$/.test(value)) return Number(value);
+  let total = 0, digit = 0;
+  for (const ch of value) {
+    if (ch === "百" || ch === "十") { total += (digit || 1) * (ch === "百" ? 100 : 10); digit = 0; } else if (ch in KANJI_VALUE) digit = digit * 10 + KANJI_VALUE[ch]; else return NaN;
+  }
+  return total + digit;
+}
+const CAPTION_KINDS = [
+  { name: "図表", pattern: "図表", foreign: false }, { name: "図", pattern: "図(?!表)", foreign: false }, { name: "表", pattern: "(?<![図別一代発公年月裏])表", foreign: false }, { name: "別紙", pattern: "別紙", foreign: false }, { name: "別表", pattern: "別表", foreign: false }, { name: "付録", pattern: "付録", foreign: false },
+  { name: "Figure ", pattern: "\\b(?:Figure|Fig\\.)", foreign: true }, { name: "Table ", pattern: "\\bTable", foreign: true }, { name: "Appendix ", pattern: "\\bAppendix", foreign: true }, { name: "Exhibit ", pattern: "\\bExhibit", foreign: true }, { name: "Note ", pattern: "\\bNote", foreign: true }, { name: "注記", pattern: "注記", foreign: false },
+];
+/** 図表・別紙・条・注記の番号について、参照先が無いものと、番号の飛びを見つける。units は確認する範囲、allUnits は文書全体。 */
+export function findNumberingIssues(units = [], allUnits = units) {
+  const out = [], allowed = new Set(units), linesOf = unit => String(unit.plainText || "").split("\n");
+  const push = (unit, needle, item) => out.push({ unit, block: blockWith(unit, needle), kind: "action", confidence: 0.75, ...item });
+  const gaps = (found, label, suffix = "") => {
+    const numbers = [...found.keys()].sort((a, b) => a - b);
+    // 1から続く番号の途中が1つか2つだけ抜けているときに限る。
+    if (numbers.length < 3 || numbers[0] !== 1) return;
+    const missing = [];
+    for (let n = 1; n < numbers[numbers.length - 1]; n++) if (!found.has(n)) missing.push(n);
+    if (!missing.length || missing.length > 2) return;
+    for (const n of missing) {
+      const next = found.get(numbers.find(value => value > n));
+      if (allowed.has(next.unit)) push(next.unit, next.line, { summary: `${label}${n}${suffix}が見当たりません（番号が飛んでいます）`, quote: next.line.trim().slice(0, 120), suggestion: "番号が正しいか、抜けている項目がないか確かめる", severity: "low", reason: `${label}${n - 1}${suffix}の次が${label}${numbers.find(value => value > n)}${suffix}になっています。` });
+    }
+  };
+  for (const kind of CAPTION_KINDS) {
+    const caption = new RegExp(`^\\s*[（(【\\[<＜]?\\s*${kind.pattern}\\s*([0-9０-９]{1,2})(?![0-9０-９.．\\-－‐])\\s*(?:[:：.．、】\\])）>＞　\\s]|$)`, kind.foreign ? "i" : "");
+    const found = new Map();
+    for (const unit of allUnits) for (const line of linesOf(unit)) {
+      const m = line.match(caption);
+      if (!m || line.trim().length > 90 || /[。]$|(?:に示|を参照|のとおり|は、)/.test(line) || (kind.foreign && /^\s*\S+\s*\d+\s+(?:shows?|presents?|is|are|illustrates?|describes?)\b/i.test(line))) continue;
+      const n = numeralValue(m[1]);
+      if (!found.has(n)) found.set(n, { unit, line });
+    }
+    if (!found.size) continue;
+    gaps(found, kind.name);
+    const reported = new Set(), max = Math.max(...found.keys());
+    if (!found.has(1) || found.size < Math.max(1, max - 2)) continue;
+    const reference = new RegExp(`${kind.pattern}\\s*([0-9０-９]{1,2})(?![0-9０-９.．\\-－‐年月日%％])`, kind.foreign ? "g" : "g");
+    for (const unit of units) for (const line of linesOf(unit)) for (const m of line.matchAll(reference)) {
+      const n = numeralValue(m[1]);
+      if (found.has(n) || reported.has(n) || n === 0 || /(?:同社|他社|資料|報告書|白書|規程|規則|契約書)の?$/.test(line.slice(0, m.index))) continue;
+      reported.add(n);
+      push(unit, m[0], { summary: `「${m[0].trim()}」が文書の中に見当たりません`, quote: snippet(line, m.index, m[0].length) || line.trim(), suggestion: "参照先の番号を確かめる", severity: "medium", reason: `本文で参照していますが、${kind.name.trim()}の見出しは${[...found.keys()].sort((a, b) => a - b).join("・")}だけです。` });
+    }
+  }
+  // 条番号
+  const articles = new Map(), numeral = "[0-9０-９〇一二三四五六七八九十百]{1,5}";
+  for (const unit of allUnits) for (const line of linesOf(unit)) {
+    const m = line.match(new RegExp(`^\\s*第\\s*(${numeral})\\s*条(?!の[0-9０-９〇一二三四五六七八九十])\\s*(?:[（(【　\\s]|$)`));
+    if (m && !articles.has(numeralValue(m[1]))) articles.set(numeralValue(m[1]), { unit, line });
+  }
+  const text = allUnits.map(unit => unit.plainText || "").join("\n");
+  if (articles.size >= 3 && articles.has(1)) {
+    if (!/第[^\n]{1,12}条(?:から|及び|[~〜～、・]|まで)[^\n]{0,20}削除/.test(text)) gaps(articles, "第", "条");
+    const reported = new Set(), max = Math.max(...articles.keys());
+    for (const unit of units) for (const line of linesOf(unit)) for (const m of line.matchAll(new RegExp(`第\\s*(${numeral})\\s*条`, "g"))) {
+      const n = numeralValue(m[1]), before = line.slice(0, m.index);
+      // 法令やほかの契約の条番号（会社法第362条、同法第3条、施行規則第5条）は対象外。
+      if (articles.has(n) || reported.has(n) || !(n > 0) || n <= max || /(?:法|令|則|規程|規約|規則|条例|契約|契約書|約款|定款|要領|同|」|』|[)）])\s*の?\s*$/.test(before) || /(?:法|令|則|規程|条例|約款)[^。]{0,30}$/.test(before)) continue;
+      reported.add(n);
+      push(unit, m[0], { summary: `「${m[0]}」が文書の中に見当たりません`, quote: snippet(line, m.index, m[0].length), suggestion: "参照先の条番号を確かめる", severity: "medium", reason: `この文書の条は第1条から第${max}条までです。` });
+    }
+  }
+  // 「1.」「2.」の大見出し
+  const headings = new Map();
+  for (const unit of allUnits) for (const block of unit.blocks || []) {
+    const m = block.type === "heading" ? String(block.text).normalize("NFKC").match(/^(\d{1,2})\.\s*(?=\D)/) : null;
+    if (m && !headings.has(Number(m[1]))) headings.set(Number(m[1]), { unit, line: block.text });
+  }
+  const largest = Math.max(0, ...headings.keys());
+  if ([...Array(largest).keys()].every(i => headings.has(i + 1) || !new RegExp(`(?:^|\\n)\\s*${i + 1}\\s*[.．]`).test(text.normalize("NFKC")))) gaps(headings, "見出し ");
+  return out;
+}

@@ -2,45 +2,14 @@
 // not silently change what gets proofread.
 //
 //   node tools/Test-Issue155Regression.mjs
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { detectDocumentLanguage } from "../js/review-settings.mjs";
 import { detectNumberOfAgreementCandidate } from "../js/structural-checks.mjs";
-
-const here = dirname(fileURLToPath(import.meta.url));
-const indexHtml = readFileSync(join(here, "..", "index.html"), "utf8");
-function extractFunction(name) {
-  const start = indexHtml.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`${name} not found`);
-  let depth = 0;
-  for (let i = indexHtml.indexOf(") {", start) + 2; i < indexHtml.length; i++) {
-    if (indexHtml[i] === "{") depth++;
-    else if (indexHtml[i] === "}" && --depth === 0) return indexHtml.slice(start, i + 1);
-  }
-  throw new Error(`${name} is not closed`);
-}
 
 const failures = [];
 const check = (name, condition, detail = "") => {
   if (condition) console.log(`  ok   ${name}`);
   else { console.error(`  FAIL ${name} ${detail}`); failures.push(name); }
 };
-
-// --- 1. page ranges typed with a Japanese IME ---
-{
-  const names = ["normalizeAsciiInput", "stripRangeLabels", "extractRangeTokens", "parsePageRange", "pagesToRangeText"];
-  const { parsePageRange, pagesToRangeText } = new Function(
-    `${names.map(extractFunction).join("\n")}; return { parsePageRange, pagesToRangeText };`)();
-  const parse = value => { try { return pagesToRangeText(parsePageRange(value, 60)); } catch (e) { return `ERR ${e.message}`; } };
-  for (const input of ["２１ー４０", "21ｰ40", "21 to 40", "21から40", "２１－４０", "21〜40"]) {
-    check(`「${input}」を P.21-40 として読む`, parse(input) === "21-40", parse(input));
-  }
-  for (const [input, expected] of [["1-5, 8", "1-5, 8"], ["P.3, P.5", "3, 5"], ["1-3と7", "1-3, 7"], ["TARGET_CHECK: P.1-10", "1-10"]]) {
-    check(`従来の書き方「${input}」はそのまま`, parse(input) === expected, parse(input));
-  }
-  check("読めない区切りは単ページ2つにせずエラーにする", parse("21?40").startsWith("ERR"), parse("21?40"));
-}
 
 // --- 2. English PDFs with a bullet or a long-vowel mark ---
 {

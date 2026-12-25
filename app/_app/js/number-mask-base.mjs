@@ -97,7 +97,7 @@ const spacedScale = (word) => word.split("").join("\\s*");
 // §4.2。**構造番号を外すと出力が丸ごと無価値になる**（実測: ページ見出しを伏せたら
 // モデルが page に記号を返し、指摘が1件も使えなくなった）。
 export const DEFAULT_ALLOW = {
-  years: true,      // 西暦（1900-2099）
+  years: true,      // 西暦（1900-2099）。**年・日付だと文脈で言い切れるものだけ**（yearStarts）
   structure: true,  // 見出し番号・注番号・ページ番号（**書式で判定する。桁数では判定しない**）
 };
 
@@ -106,6 +106,9 @@ export const DEFAULT_ALLOW = {
 //    **表の中の2桁の実データが平文のまま残りました**。桁数は構造番号の目印になりません。
 //    そこで、構造番号と**書式で分かる**ものだけを残す。当たらなければ伏せる（フェイルクローズ）。
 // 年月日は残す（利用者の判断）。大半は公知で、伏せると時系列の推論ができなくなる。
+const MONTH_SRC = String.raw`(?:January|February|March|April|May|June|July|August|September|October|November|December|(?:Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\b\.?|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEPT?|OCT|NOV|DEC)\b\.?)`;
+// 直後に付いていれば、4桁でも年ではなく量だと分かる語。
+const QUANTITY_UNIT_SRC = String.raw`[ \t　]*(?:[%％‰℃°]|円|[兆億万千百十]|ドル|米ドル|ユーロ|ポンド|元(?!年)|ウォン|[名人件社株台個本枚冊点回度倍秒分票席戸室棟床口組箱袋箇隻基両匹頭問行列字語]|時間|日間|年間|[かカヶケヵ](?:所|国|月|年)|店|拠点|世帯|施設|品目|種類|ポイント|トン|キロ|メートル|グラム|リットル|平方|立方|パーセント|(?:yen|dollars?|euros?|pounds?|JPY|USD|EUR|GBP|percent(?:age)?|pct|points?|pts?|bps|units?|shares?|cases?|items?|people|persons?|employees?|staff|members?|customers?|users?|companies|stores?|sites?|households?|votes?|times|hours?|hrs?|minutes?|mins?|seconds?|secs?|days?|weeks?|months?|pieces?|pcs|copies|participants?|visitors?|trillions?|billions?|millions?|thousands?|hundreds?|oku|bn|mn|tn|k|m|kg|g|t|tons?|tonnes?|km|cm|mm|kwh|mwh|gwh|kw|mw|gw|mb|gb|tb)(?![A-Za-z]))`;
 const DATE_PATTERNS = [
   // #156: 空白は同じ行の中だけ許す。`\s*` だと表の行末 `+7` と次行の「日本」の「日」が
   // 改行をまたいで「7日」になり、金額が平文のまま送られる。
@@ -115,6 +118,13 @@ const DATE_PATTERNS = [
   // ひと続きの公開日付として保護し、後段の「カンマ接続セル」補正と競合させない。
   /(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}\s*[,，]\s*(?:19|20)\d{2}/gi,
   /(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}/gi,
+  // 略した月名と、日が先に来る書き方。助動詞の may などを拾わないよう、大文字始まりだけ。
+  new RegExp(`\\b${MONTH_SRC}[ \\t]+\\d{1,2}(?:st|nd|rd|th)?(?!\\d)(?:[ \\t]*,[ \\t]*(?:19|20)\\d{2}(?!\\d))?`, "g"),
+  new RegExp(`(?<![\\d,.])\\d{1,2}(?:st|nd|rd|th)?[ \\t]+${MONTH_SRC},?[ \\t]+(?:19|20)\\d{2}(?!\\d)`, "g"),
+  // 2025/03/31・2026-12-25・31/03/2026・2025/3。番号の一部（INV-2031-12-25）は日付とみなさない。
+  /(?<![\dA-Za-z#\/\-.,])(?:19|20)\d{2}([\/-])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?![\d\/\-]|[,.]\d)/g,
+  /(?<![\dA-Za-z#\/\-.,])(?:0?[1-9]|[12]\d|3[01])\/(?:0?[1-9]|[12]\d|3[01])\/(?:19|20)\d{2}(?![\d\/\-]|[,.]\d)/g,
+  new RegExp(`(?<![\\dA-Za-z#/\\-.,¥￥$€£△▲])(?:19|20)\\d{2}/(?:0?[1-9]|1[0-2])(?![\\d/\\-]|[,.]\\d|${QUANTITY_UNIT_SRC})`, "gi"),
 ];
 
 const STRUCTURE_PATTERNS = [
@@ -216,7 +226,115 @@ const STRUCTURE_PATTERNS = [
   /(?<![\d,.])\d{1,2}(?:\s*[,、]\s*\d{1,2})+(?![\d,.])/g,
 ];
 
-const YEAR_RE = /^(?:19|20)\d\d$/;
+// --- 西暦かどうか -------------------------------------------------------
+// ⚠️ 桁区切りの無い 1900〜2099 を一律に西暦とみなすと、`参加費は2000円` `$2050` `社員数は2035名`
+//    `売上,2031` のような金額・人数・数量が平文のまま送られる。
+//    **年・日付だと前後の書き方から言い切れるときだけ残し、分からないものは伏せる**（§4.1 フェイルクローズ）。
+//    伏字にしたあとの文でも同じ判定になるよう、記号 ⟦#ABC⟧ は数字と同じに扱う。
+const YEAR_TOKEN_RE = /(?<!\d|\d[.,，])(?:19|20)\d{2}(?!\d|\.\d|[,，]\d)/g;
+const MONEY_BEFORE_RE = /(?:[¥￥$＄€£△▲]|(?<![A-Za-z])(?:JPY|USD|EUR|GBP|CNY|RMB|yen))[ \t　]*[-−(（]?[ \t　]*$/i;
+const QUANTITY_AFTER_RE = new RegExp(`^[)）]?${QUANTITY_UNIT_SRC}`, "i");
+const QUANTITY_NEXT_LINE_RE = new RegExp(`^[ \\t]*\\n\\s*${QUANTITY_UNIT_SRC}(?![一-鿿])`, "i");
+// 後ろに続いても「in 2025」を年と読める語。`in 2031 stores` のような未知の名詞は量とみなす。
+const YEAR_FOLLOW_RE = /^(?:['’]s\b)?(?:\s*$|[ \t　]*(?:[.,;:!?)\]"”’|、。，．：；）」』(（\d¥￥$€£⟦]|[-–—\/~〜～][ \t]*(?![A-Za-z]))|\s*\n\s*[^a-z\s]|\s+(?:and|or|to|until|through|was|were|is|are|be|has|have|had|will|would|as|at|the|a|an|by|for|with|from|in|on|due|because|compared|relative|when|while|after|before|which|that|this|these|we|our|it|its|they|their|under|over|versus|vs|than|but|if|onwards?|inclusive|respectively)(?![A-Za-z]))/;
+const LIST_END_RE = /^(?:\s*$|[ \t　]*[.;:!?)\]。）、」])/;
+const YEAR_BEFORE_STRONG_RE = /(?:(?<![A-Za-z])(?:FY|CY)[ \t]*['’-]?|(?<![A-Za-z])(?:fiscal|financial|calendar)(?:[ \t]+years?)?(?:[ \t]+(?:ended|ending|end))?[ \t]+|西暦[ \t　]*|©[ \t]*|\(c\)[ \t]*|copyright[ \t]*)$/i;
+// 1Q・Q1 の数字は伏せられることがあるので、記号になった形も同じに読む。
+const QUARTER_SRC = String.raw`(?:[QH](?:[1-4]|⟦#[A-Z]{3}⟧)|(?:(?<!\d)[1-4]|⟦#[A-Z]{3}⟧)[QH])`;
+const QUARTER_BEFORE_RE = new RegExp(`(?<![A-Za-z])${QUARTER_SRC}[ \\t-]*(?:of[ \\t]+)?$`, "i");
+const YEAR_BEFORE_WEAK_RE = new RegExp(
+  `(?:(?<![A-Za-z])(?<!\\b(?:result|total|bring|brought|came|come|number)[a-z]*\\s+)in|(?<![A-Za-z])(?:since|during|throughout|as[ \\t]+of|early|late|(?:quarter|half|end|beginning|start|close|spring|summer|autumn|fall|winter|middle)[ \\t]+of)|(?<!\\b(?:per|a|each|every|last|this|next|prior|previous|one)[ \\t]+)(?<![A-Za-z])years?(?:[ \\t]+(?:ended|ending|end|of))?)\\s+$|(?<![A-Za-z])(?:mid|early|late)-$`, "i");
+const MONTH_BEFORE_RE = new RegExp(`(?<![A-Za-z])${MONTH_SRC}(?:[ \\t]+\\d{1,2}(?:st|nd|rd|th)?)?,?[ \\t-]*$`);
+// 「in 2031 to 2048 units」のように、並びの先に単位がある書き方。
+const QUANTITY_CHAIN_RE = new RegExp(`^\\s*(?:and|or|to|through|[-–—~〜～]|から)\\s*(?:\\d[\\d,.]*|⟦#[A-Z]{3}⟧)${QUANTITY_UNIT_SRC}`, "i");
+const YEAR_AFTER_RE = new RegExp(`^(?:[)）]?[ 　]*年(?!間|齢|収|俸|金|利|率|賃|会費|輪|商)|[ 　]*\\n[ 　]*年(?:度(?=[のにはがをでとも、。末比])|[ 　]*\\d{1,2}[ 　]*月)|[ \\t]*${QUARTER_SRC}(?![A-Za-z0-9])|[ \\t]+(?:fiscal|financial|calendar)[ \\t]+year|[ \\t]+(?:annual|integrated|sustainability)[ \\t]+report)`, "i");
+// 表の見出し行・年の列。見出しに使う語だけでできていて、年が1年刻みで並ぶ行を年見出しとみなす。
+const YEAR_LABEL_RE = /^(?:年|年度|西暦|会計年度|事業年度|決算期|決算年度|対象年度?|years?|fiscal|fy)$/i;
+const YEAR_ROW_LABEL_RE = /^(?:項目|科目|勘定科目|区分|種別|品目|部門|セグメント|指標|名称|地域|期|期間|年月|注|注記|備考|単位[:：].*|items?|category|account|segment|metric|description|region|notes?|period|end|ended|ending|as|of|at|for|the|january|february|march|april|may|june|july|august|september|october|november|december|[\-–—\/:：・#]+)$/i;
+const YEAR_ROW_TAIL_RE = /^(?:増減|増減額|増減率|前年比|前期比|前年度比|前年同期比|差異|差額|構成比|比率|注記|備考|実績|予想|計画|見込み?|通期|上期|下期|合計|累計|平均|changes?|yoy|increase|decrease|variance|difference|notes?|actual|forecast|plan|budget|total|average|cagr|vs\.?|and|[%％\-–—\/:：・()（）]+)$/i;
+const UNIT_CAPTION_RE = /[(（][^()（）\n]*(?:円|単位|[%％株台人名]|yen|dollars?|millions?|thousands?|billions?|units|shares)[^()（）\n]*[)）]/gi;
+const NUMERIC_MARK_RE = /\d|⟦#/;
+
+/** 区切りのある表で、行の名前の列が空いているか（空のセルが省かれ、下の行の方が列が多い形も含む）。 */
+function isLabelColumnBlank(line, next) {
+  const mark = line.includes("|") ? "|" : line.includes("\t") ? "\t" : "";
+  if (!mark) return true;
+  const cells = line.split(mark), below = next.split(mark);
+  return !cells[0].trim() || (below.length > cells.length && /\S/.test(below[0]) && !NUMERIC_MARK_RE.test(below[0]));
+}
+function isYearHeaderLine(line, found, previous, next) {
+  if (line.includes("⟦#")) return false;
+  const rest = line.replace(UNIT_CAPTION_RE, caption => " ".repeat(caption.length));
+  let core = rest;
+  for (const item of found) core = core.slice(0, item.at) + "    " + core.slice(item.at + 4);
+  if (/\d/.test(core)) return false;
+  const words = text => text.split(/[\s　|,、]+/).filter(Boolean);
+  const labels = words(core.slice(0, found[0].at)), tails = words(core.slice(found[0].at));
+  const named = labels.some(word => YEAR_LABEL_RE.test(word));
+  if (!labels.every(word => YEAR_LABEL_RE.test(word) || YEAR_ROW_LABEL_RE.test(word)) || !tails.every(word => YEAR_ROW_TAIL_RE.test(word) || YEAR_LABEL_RE.test(word))) return false;
+  const years = found.map(item => item.year), distinct = new Set(years);
+  if (years.length === 1) return named || (labels.length === 1 && /[|\t]/.test(line) && /^(?:項目|科目|勘定科目|区分|items?)$/i.test(labels[0]));
+  if (named && (years.every((year, i) => !i || year > years[i - 1]) || years.every((year, i) => !i || year < years[i - 1]))) return true;
+  if (distinct.size < 2 || Math.max(...years) - Math.min(...years) !== distinct.size - 1) return false;
+  // 名前の無い行は、値だけの行かもしれない。上が値の行でなく、下に値の行が続くときだけ見出しとみなす。
+  return labels.some(word => /[^\-–—\/:：・#]/.test(word)) || (isLabelColumnBlank(line, next) && !/(?:\d|⟧)[)）%％]*\s*\|?\s*$/.test(previous) && NUMERIC_MARK_RE.test(next));
+}
+/** 見出しが「年度」「Year」の列にある年。区切りのある表はどの列でも、空白区切りの表は先頭の列だけを見る。 */
+function yearColumnStarts(lines, offsets) {
+  const out = new Set();
+  const cellsOf = (line, mark) => { let at = 0; return line.split(mark).map(text => { const start = at + text.length - text.trimStart().length; at += text.length + 1; return { text: text.trim(), start }; }); };
+  let mark = "", columns = new Set(), plain = false;
+  lines.forEach((line, index) => {
+    if (/^[\s|:\-]+$/.test(line) && /-/.test(line)) return;
+    const own = line.includes("|") ? "|" : line.includes("\t") ? "\t" : "";
+    if (own !== mark || !line.trim()) { mark = own; columns = new Set(); }
+    if (own) {
+      plain = false;
+      cellsOf(line, own).forEach((cell, col) => {
+        if (/^(?:年|年度|西暦|会計年度|事業年度|決算年度|years?|fiscal years?|fy)$/i.test(cell.text)) columns.add(col);
+        else if (columns.has(col) && /^(?:19|20)\d{2}$/.test(cell.text)) out.add(offsets[index] + cell.start);
+      });
+      return;
+    }
+    const first = line.match(/^[ 　]*((?:19|20)\d{2})(?=[ 　]|$)/);
+    if (plain && first) out.add(offsets[index] + first[0].length - 4);
+    else plain = /^[ 　]*(?:年度|西暦|会計年度|事業年度|決算年度|(?:fiscal )?year)[ 　]+[^\d\s⟦][^\d⟦。.]*$/i.test(line);
+  });
+  return out;
+}
+/** 年だと言い切れる4桁の数（1900〜2099）の開始位置。ここに無い4桁は、西暦に見えても量として伏せる。 */
+export function yearStarts(text) {
+  const src = foldWidth(text), out = new Set();
+  const tokens = [...src.matchAll(YEAR_TOKEN_RE)].map(m => ({ index: m.index, year: Number(m[0]) }));
+  if (!tokens.length) return out;
+  // 日付の書き方（March 31, 2026・2025/03/31）の中にある年。
+  for (const re of DATE_PATTERNS) for (const m of src.matchAll(re)) if (m[0].length > 6) for (const { index } of tokens) if (index >= m.index && index + 4 <= m.index + m[0].length) out.add(index);
+  const around = tokens.map(({ index }) => ({ index, before: src.slice(Math.max(0, index - 60), index), after: src.slice(index + 4, index + 64) }));
+  const amounts = new Set(around.filter(({ before, after }) => MONEY_BEFORE_RE.test(before) || QUANTITY_AFTER_RE.test(after) || QUANTITY_CHAIN_RE.test(after)).map(item => item.index));
+  for (const { index, before, after } of around) {
+    if (YEAR_AFTER_RE.test(after) || YEAR_BEFORE_STRONG_RE.test(before)) out.add(index);
+    else if (amounts.has(index)) continue;
+    else if (QUARTER_BEFORE_RE.test(before) || (/^s\b/.test(after) && /\b(?:the|early|late|mid)[ -]$/i.test(before)) || ((YEAR_BEFORE_WEAK_RE.test(before) || MONTH_BEFORE_RE.test(before)) && YEAR_FOLLOW_RE.test(after) && !QUANTITY_NEXT_LINE_RE.test(after))) out.add(index);
+  }
+  const usable = tokens.filter(token => out.has(token.index) || !amounts.has(token.index));
+  // 「2025〜2030年」「FY2025-2026」「in 2025 and 2026」のように、片方だけに印がある並び。
+  for (let i = usable.length - 2; i >= 0; i--) if (out.has(usable[i + 1].index) && /^[ 　]*(?:[〜～~\-–—\/・]|から)[ 　]*$/.test(src.slice(usable[i].index + 4, usable[i + 1].index)) && usable[i].year < usable[i + 1].year && YEAR_AFTER_RE.test(src.slice(usable[i + 1].index + 4, usable[i + 1].index + 64))) out.add(usable[i].index);
+  for (let i = 1; i < usable.length; i++) if (out.has(usable[i - 1].index) && (usable[i].year > usable[i - 1].year ? /^[ \t]*(?:[〜～~\-–—\/]|(?:and|or|to)(?=[ \t]))[ \t]*$/ : usable[i].year >= usable[i - 1].year - 5 ? /^[ \t]+(?:and|or)[ \t]+$/ : /^$/).test(src.slice(usable[i - 1].index + 4, usable[i].index)) && LIST_END_RE.test(src.slice(usable[i].index + 4, usable[i].index + 64))) out.add(usable[i].index);
+  if (usable.every(token => out.has(token.index))) return out;
+  const lines = src.split("\n"), offsets = [];
+  lines.reduce((at, line) => { offsets.push(at); return at + line.length + 1; }, 0);
+  const allowed = new Set(usable.map(token => token.index));
+  for (const start of yearColumnStarts(lines, offsets)) if (allowed.has(start)) out.add(start);
+  const nearest = (index, step) => { do index += step; while (lines[index] !== undefined && !lines[index].trim()); return lines[index] || ""; };
+  let cursor = 0;
+  lines.forEach((line, index) => {
+    const from = offsets[index], to = from + line.length, found = [];
+    while (cursor < tokens.length && tokens[cursor].index < to) { found.push({ at: tokens[cursor].index - from, year: tokens[cursor].year }); cursor++; }
+    if (!found.length || found.some(item => !allowed.has(from + item.at))) return;
+    if (isYearHeaderLine(line, found, nearest(index, -1), nearest(index, 1))) for (const item of found) out.add(from + item.at);
+  });
+  return out;
+}
 // 「(25.4～25.6)」のような年月範囲。数値ではなく期間の表記なので丸ごと除外する。
 const PERIOD_RANGE_RE = /[（(]\s*\d{2}\.\d\s*[～~ｰ\-­]\s*\d{2}\.\d\s*[）)]/g;
 
@@ -1121,7 +1239,7 @@ export function tokenizeJa(text, allow = DEFAULT_ALLOW, evidenceAmounts = null, 
   const orig = String(text);
   const src = foldWidth(orig);
   const layoutMarks=appLayoutBlockMarks(src);
-  const skip = skipSpans(src, allow);
+  const skip = skipSpans(src, allow), years = yearStarts(src);
   const scaleContext = lineScaleContext(src, rowFamilyEvidence);
   const lineExp = scaleContext.exps;
   const rowIds = tableRowIdStarts(src);
@@ -1158,9 +1276,7 @@ export function tokenizeJa(text, allow = DEFAULT_ALLOW, evidenceAmounts = null, 
     // 符号は数値の直前にある △▲ を見る（範囲には含めない。符号は平文で残すため）
     const before = src.slice(Math.max(0, i - 2), i);
     const sm = before.match(JA_SIGN_RE);
-    // 単位を継承したものは金額であって西暦ではない（bare 扱いを外す）
-    const only = bareJa && !inherited;
-    if (keep(src.slice(i, end), micro, only, allow, isCommaJoinedNumericCell(src, i, end), !bareJa)) { i = end; continue; }
+    if (keep(allow, years.has(i) && end === i + 4, isCommaJoinedNumericCell(src, i, end), !bareJa)) { i = end; continue; }
     out.push({ start: i, end, micro, quantum, sign: sm ? sm[0] : "", raw: orig.slice(i, end),
       chosenExp: bareJa ? inherited : null,
       family: bareJa ? resolvedFamily : explicitFamily(src, i, end, scaleMeta),
@@ -1178,7 +1294,7 @@ export function tokenizeEn(text, allow = DEFAULT_ALLOW, evidenceAmounts = null, 
   const orig = String(text);
   const src = foldWidth(orig);
   const layoutMarks=appLayoutBlockMarks(src);
-  const skip = skipSpans(src, allow);
+  const skip = skipSpans(src, allow), years = yearStarts(src);
   const scaleContext = lineScaleContext(src, rowFamilyEvidence);
   const lineExp = scaleContext.exps;
   const rowIds = tableRowIdStarts(src);
@@ -1235,7 +1351,7 @@ export function tokenizeEn(text, allow = DEFAULT_ALLOW, evidenceAmounts = null, 
     const between = closeIdx >= 0 ? src.slice(i + m[1].length, closeIdx) : null;
     const sign = (openIdx >= 0 && !src.slice(openIdx + 1, i).trim() &&
                   between !== null && !between.trim()) ? "(" : "";
-    if (keep(src.slice(i, end), micro, !word && !inherited, allow, isCommaJoinedNumericCell(src, i, end), !!word)) { i = end; continue; }
+    if (keep(allow, years.has(i) && end === i + 4, isCommaJoinedNumericCell(src, i, end), !!word)) { i = end; continue; }
     out.push({ start: i, end, micro, quantum, sign, raw: orig.slice(i, end), chosenExp: exp,
       family: word ? explicitFamily(src, i, re.lastIndex, scaleMeta) : resolvedFamily,
       source: rowId ? "row-id" : word ? "explicit" : (evidence.source || scaleMeta.source || "bare"),
@@ -1247,25 +1363,15 @@ export function tokenizeEn(text, allow = DEFAULT_ALLOW, evidenceAmounts = null, 
 }
 
 /** 許可リストに当たるか（true なら伏せない） */
-function keep(raw, micro, bare, allow, forceMask = false, explicitScale = false) {
+function keep(allow, isYear, forceMask = false, explicitScale = false) {
   if (forceMask) return false;
   // ⚠️ スケール語が直に付いた数字（`2000 million yen` / `1985 oku yen` / `2050千株`）は
-  //    年ではなく金額。下の「継承した4桁は西暦」の分岐に当ててはいけない（#129 で素通りしていた）。
+  //    年ではなく金額（#129 で素通りしていた）。
   if (explicitScale) return false;
-  const plain = raw.replace(/[,，\s]/g, "");
-  if (allow.years && bare && !/[,，\s]/.test(raw) && YEAR_RE.test(plain)) return true;
-  // ⚠️ **桁区切りの無い4桁は、単位を継承していても西暦として残す。**
-  //    実測（2026-08-06・実物の有報 p4）: 主要な経営指標のページは
-  //      Year end March / 2021 2022 2023 2024 2025
-  //    という年の行を持つ。このページは金額表でもあるのでページ単位のスケールが立ち、
-  //    年が「継承あり＝bare でない」と判定されて**伏せられていた**。
-  //    他ページの同じ年（伏せない）と別物になり、記号の割れ＝幻の不一致の元になる。
-  //
-  //    金額と年を分けるのは**桁区切りの有無**である。金額は表の中では 2,026 のように
-  //    3桁ごとに区切って書く。年は 2026 と区切らない。
-  //    （区切りのある `2,026` は金額として伏せる。Test-NumberMask の
-  //      「継承した4桁は西暦として素通りしない」がその側を守っている。）
-  if (allow.years && !bare && !/[,，\s]/.test(raw) && YEAR_RE.test(plain)) return true;
+  // ⚠️ 年かどうかは yearStarts が**前後の書き方**で決める。桁区切りの有無だけで決めると
+  //    `2000円` `2035名` が平文で残る。逆に、単位を継承した表の年見出し
+  //    （有報 p4 の `2021 2022 2023 2024 2025`）は見出し行として残るので、継承の有無は見ない。
+  if (allow.years && isYear) return true;
   // 構造番号は skipSpans が書式で拾う。ここで桁数を見てはいけない（表の2桁データが漏れる）。
   return false;
 }
@@ -1602,7 +1708,7 @@ export function verify(maskedText, allow = DEFAULT_ALLOW) {
   // 全角数字も数字。畳んでから検査しないと `１，２３４` が素通りする（#129）。
   const s = foldWidth(maskedText);
   const leaks = [];
-  const skip = skipSpans(s, allow);
+  const skip = skipSpans(s, allow), years = yearStarts(s);
 
   // (1) 記号に数字が隣接していないか。**部分マスクの検出はこれが本命**。
   //     残った桁が1〜2桁だと (2) の許可リストを素通りしてしまい、そこから値を逆算される。
@@ -1623,8 +1729,7 @@ export function verify(maskedText, allow = DEFAULT_ALLOW) {
   // (2) 許可リスト外の数字が残っていないか
   for (const m of s.matchAll(new RegExp(NUM_SRC, "g"))) {
     if (spanCovers(skip, m.index, m.index + m[0].length)) continue;
-    const plain = m[0].replace(/[,，]/g, "");
-    if (allow.years && !/[,，\s]/.test(m[0]) && YEAR_RE.test(plain)) continue;
+    if (allow.years && m[0].length === 4 && years.has(m.index)) continue;
     leaks.push({ index: m.index, why: "unmasked-number", detail: "許可リスト外の数字が残っています" });
   }
   // (3) 記号の形が壊れていないか（壊れた記号は復元できず、辞書との対応も崩れる）

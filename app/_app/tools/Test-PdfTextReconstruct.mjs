@@ -241,17 +241,7 @@ assert(capped.stats.uncertain&&capped.warnings.some(w=>w.startsWith("degraded-it
 
 const auditSource=readFileSync(join(appRoot,"tools","Audit-DocumentMask.mjs"),"utf8");
 const fixtureSource=readFileSync(join(appRoot,"tools","Test-FixtureTextLayer.mjs"),"utf8");
-const productSource=readFileSync(join(appRoot,"index.html"),"utf8");
 assert(auditSource.includes("reconstructTextContentDetailed.toString()"),"audit does not embed shared layout extractor");
 assert(fixtureSource.includes("reconstructTextContentDetailed.toString()"),"fixture does not embed shared layout extractor");
 assert(auditSource.includes("serializeLayoutBlocksForPrompt.toString()"),"audit does not share product prompt projection");
-assert(productSource.includes("serializeLayoutBlocksForPrompt(entry.layout)"),"product does not use shared prompt projection");
-assert(!productSource.includes("protectPacketTextStructure(normalizePacketTextForSidecar"),"product still protects its own app markers");
-assert(productSource.includes('normalized += "\\u0000"'),"quote search can cross layout block boundaries");
-assert(productSource.includes("if (!layoutAuthoritative)")
-  && productSource.includes("単一レイアウトblock内の全文に一致しません")
-  && productSource.includes("別blockを連結した引用は受理せず"),"quote validation fails closed across layout blocks");
-assert(productSource.includes("const strictProfile = HIGHLIGHT_MATCH_PROFILES.find(profile => profile.key === \"strict\")")
-  && productSource.includes("for (const profile of [strictProfile])"),"quote validation uses single-block strict profile only");
-assert(productSource.includes("REPORT_TEXT_CACHE_LIMIT = 96")&&productSource.includes("clearReportTextCaches();"),"report text caches are not bounded and invalidated");
 console.log("Test-PdfTextReconstruct: PASS");

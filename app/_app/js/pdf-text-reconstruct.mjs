@@ -647,3 +647,116 @@ export function serializeLayoutBlocksForPrompt(layout) {
     })
     .join("\n\n").trim();
 }
+
+/**
+ * 座標のそろいから表を組み直す。PDF には表という情報が無いので、
+ * 数値の入った行が2行以上続き、2列以上に分かれる範囲だけを表とみなす。
+ * 段組みの本文を表にしないため、数値だけの部品が無い行は見出し行としてだけ加える。
+ */
+export function extractTablesFromTextContent(content) {
+  const items = [];
+  (Array.isArray(content?.items) ? content.items : []).forEach((item, index) => {
+    const text = String(item?.str || "");
+    const t = Array.isArray(item?.transform) ? item.transform : [];
+    const x = Number(t[4]), y = Number(t[5]);
+    if (!text.trim() || !Number.isFinite(x) || !Number.isFinite(y) || Math.abs(Number(t[1]) || 0) > Math.abs(Number(t[0]) || 1)) return;
+    const height = Math.max(1, Number(item.height) || Math.abs(Number(t[3])) || 10);
+    items.push({ index, text, x, y, right: x + Math.max(0.1, Number(item.width) || 0), height });
+  });
+  if (items.length < 4) return [];
+  const heights = items.map(item => item.height).sort((a, b) => a - b);
+  const em = heights[Math.floor(heights.length / 2)];
+  const NUMERIC = /^[\s(（△▲+\-−–¥￥$€]*\d[\d,，.]*\s*(?:%|％|円|百万円|千円|億円|件|人|社|台|pt|bps)?[\s)）]*$/;
+  const DASH = /^[\s\-−–—－―]+$/;
+
+  // 視覚行 → セル。語間の空きより広い隙間、または数値どうしの隙間で分ける。
+  const rows = [];
+  for (const item of items.sort((a, b) => (b.y - a.y) || (a.x - b.x))) {
+    const row = rows[rows.length - 1];
+    if (row && Math.abs(row.y - item.y) <= Math.max(2, em * 0.45)) row.items.push(item); else rows.push({ y: item.y, items: [item] });
+  }
+  for (const row of rows) {
+    row.items.sort((a, b) => a.x - b.x);
+    row.cells = [];
+    for (const item of row.items) {
+      const last = row.cells[row.cells.length - 1];
+      const gap = last ? item.x - last.right : Infinity;
+      const bothNumbers = last && NUMERIC.test(last.text) && NUMERIC.test(item.text) && /\d\s*$|[)）%％]\s*$/.test(last.text) && /^\s*[\d(（△▲¥￥$+\-]/.test(item.text) && gap > em * 0.2;
+      if (last && gap <= em * 0.9 && !bothNumbers) {
+        last.text += (gap > em * 0.2 && !/\s$/.test(last.text) && !/^\s/.test(item.text) ? " " : "") + item.text;
+        last.right = Math.max(last.right, item.right); last.items.push(item.index);
+      } else row.cells.push({ text: item.text, x: item.x, right: item.right, items: [item.index] });
+    }
+    // PDF の部品が「1,000   1,200」のように空白で桁をそろえている場合も、数値ごとに分ける。
+    row.cells = row.cells.flatMap(cell => {
+      const pieces = [...cell.text.matchAll(/\S+(?:\s\S+)*?(?=\s{2,}|$)/g)];
+      if (pieces.length < 2 || pieces.filter(piece => NUMERIC.test(piece[0])).length < 2) return [cell];
+      const scale = (cell.right - cell.x) / cell.text.length;
+      return pieces.map(piece => ({ text: piece[0], x: cell.x + piece.index * scale, right: cell.x + (piece.index + piece[0].length) * scale, items: cell.items }));
+    });
+    for (const cell of row.cells) { cell.text = cell.text.trim(); cell.numeric = NUMERIC.test(cell.text); }
+    row.values = row.cells.filter((cell, index) => cell.numeric && (index > 0 || row.cells.length > 1)).length;
+    row.height = Math.max(...row.items.map(item => item.height));
+  }
+
+  const near = (upper, lower) => upper.y - lower.y <= Math.max(upper.height, lower.height) * 3.2;
+  const regions = [];
+  let region = null;
+  rows.forEach((row, index) => {
+    const isData = row.cells.length >= 2 && row.values >= 1;
+    if (isData) {
+      if (region && near(rows[index - 1], row)) region.end = index; else { region = { start: index, end: index }; regions.push(region); }
+      region.data = (region.data || 0) + 1;
+      region.pending = 0;
+    } else if (region && near(rows[index - 1], row) && row.cells.length === 1 && row.cells[0].text.length <= 24 && !/[。.]$/.test(row.cells[0].text) && (region.pending || 0) < 1) {
+      region.pending = 1;   // 「資産の部」のような小見出しの行。次も表の行なら範囲に含める。
+    } else region = null;
+  });
+
+  const tables = [];
+  let previousEnd = -1;
+  for (const { start, end, data } of regions) {
+    if (data < 2) continue;
+    // 列は、数値のある行のセルの重なりから決める（列をまたぐ見出しに引きずられない）。
+    const columns = [];
+    for (const row of rows.slice(start, end + 1)) {
+      if (!row.values || row.cells.length < 2) continue;
+      for (const cell of row.cells) {
+        const hits = columns.filter(column => Math.min(column.right, cell.right) - Math.max(column.x, cell.x) > Math.min(column.right - column.x, cell.right - cell.x) * 0.3);
+        if (hits.length > 1) { cell.spans = true; continue; }
+        if (hits.length) { hits[0].x = Math.min(hits[0].x, cell.x); hits[0].right = Math.max(hits[0].right, cell.right); hits[0].count++; } else columns.push({ x: cell.x, right: cell.right, count: 1 });
+      }
+    }
+    columns.sort((a, b) => a.x - b.x);
+    if (columns.length < 2) continue;
+    // 表の直上にある見出し行（数値なし、2セル以上）を加える。
+    let top = start;
+    while (top - 1 > previousEnd && start - top < 3 && near(rows[top - 1], rows[top]) && rows[top - 1].cells.length >= 2 && rows[top - 1].cells.every(cell => cell.text.length <= 30)) top--;
+    const caption = top - 1 > previousEnd && near(rows[top - 1], rows[top]) && rows[top - 1].cells.length <= 2 ? rows[top - 1].cells.map(cell => cell.text).join(" ") : "";
+    const used = new Set(), out = [];
+    for (const row of rows.slice(top, end + 1)) {
+      const placed = new Map();
+      for (const cell of row.cells) {
+        const center = (cell.x + cell.right) / 2;
+        const overlaps = columns.map((column, i) => ({ i, size: Math.min(column.right, cell.right) - Math.max(column.x, cell.x) })).filter(hit => hit.size > 0);
+        const spanned = overlaps.filter(hit => hit.size > (columns[hit.i].right - columns[hit.i].x) * 0.6);
+        const first = spanned.length > 1 && !cell.numeric ? spanned[0].i
+          : overlaps.length ? overlaps.sort((a, b) => b.size - a.size)[0].i
+            : columns.reduce((best, column, i) => (Math.abs((column.x + column.right) / 2 - center) < Math.abs((columns[best].x + columns[best].right) / 2 - center) ? i : best), 0);
+        const existing = placed.get(first);
+        if (existing) existing.text += ` ${cell.text}`;
+        else placed.set(first, { row: out.length + 1, col: first + 1, colSpan: spanned.length > 1 && !cell.numeric ? spanned.length : 1, text: DASH.test(cell.text) ? "-" : cell.text });
+        cell.items.forEach(item => used.add(item));
+      }
+      out.push([...placed.entries()].sort((a, b) => a[0] - b[0]).map(entry => entry[1]));
+    }
+    const inside = items.filter(item => used.has(item.index));
+    const x = Math.min(...inside.map(item => item.x)), y = Math.min(...inside.map(item => item.y));
+    tables.push({
+      title: caption.length <= 60 ? caption : "", rows: out, itemIndexes: [...used],
+      bbox: { x, y, width: Math.max(...inside.map(item => item.right)) - x, height: Math.max(...inside.map(item => item.y + item.height)) - y },
+    });
+    previousEnd = end;
+  }
+  return tables;
+}

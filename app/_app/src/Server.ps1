@@ -241,6 +241,7 @@ function Test-KoseiAllowedStaticRelativePath {
     if ([string]::IsNullOrWhiteSpace($rel)) { return $false }
     if ($rel -ieq 'index.html' -or $rel -ieq 'VERSION') { return $true }
     if ($rel -match '^js/[A-Za-z0-9_.-]+\.(?:mjs|js)$') { return $true }
+    if ($rel -match '^css/[A-Za-z0-9_.-]+\.css$') { return $true }
     if ($rel -match '^pdfjs/build/[A-Za-z0-9_.-]+\.(?:mjs|js)$') { return $true }
     if ($rel -match '^pdfjs/cmaps/[A-Za-z0-9_.-]+\.bcmap$') { return $true }
     if ($rel -match '^pdfjs/wasm/[A-Za-z0-9_.-]+\.(?:wasm|js)$') { return $true }
@@ -329,16 +330,22 @@ function Get-KoseiPacketStageMetadata {
     }
 }
 
+# 画面側の伏字化（number-mask の verify）とは別に、明らかな金額・実績値の形だけをサーバーでも検査する。
+# 年月日・条番号などの許可は画面側の規則に任せ、ここでは誤検出しない形（桁区切り・5桁以上・記号との密着）に限る。
+function Test-KoseiMaskedPayloadText {
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $true }
+    $folded = $Text.Normalize([System.Text.NormalizationForm]::FormKC)
+    return -not ($folded -match '[0-9]{1,3}(?:,[0-9]{3})+(?![0-9])' -or $folded -match '(?<![0-9A-Za-z_])[0-9]{5,}(?![0-9A-Za-z_])' -or
+        $folded -match '[0-9]⟦#' -or $folded -match '⟦#[A-Z]{3}⟧[0-9]')
+}
+
 function Save-KoseiIncomingJob {
     param([Parameter(Mandatory=$true)]$Body, [Parameter(Mandatory=$true)]$Settings)
     if ($null -eq $Body.packets) { throw 'packets がありません。' }
-    # 数値マスキングのときは PDF を **受け取っても保存しない**（多層防御）。
-    # クライアント側で送らない作りにしてあるが、片方だけ直された状態で
-    # 「テキストは伏せたのにPDFは素通り」になるのが一番まずい。
-    $maskedMode = $false
-    if ($Body.PSObject.Properties.Name -contains 'attach_mode') {
-        $maskedMode = ([string]$Body.attach_mode -eq 'masked-text')
-    }
+    # 送ってよいのは伏字済みテキストだけ。画面側の作りにかかわらず、ここでも原本ファイルと伏字漏れを止める（多層防御）。
+    $attachMode = if ($Body.PSObject.Properties.Name -contains 'attach_mode') { [string]$Body.attach_mode } else { '' }
+    if ($attachMode -and $attachMode -cne 'masked-text') { throw ("attach_mode '{0}' では送信できません。伏字済みテキスト（masked-text）だけを受け付けます。" -f $attachMode) }
     $packets = @($Body.packets)
     if ($packets.Count -eq 0) { throw 'packets が空です。' }
     $jobDirName = 'job-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -359,6 +366,10 @@ function Save-KoseiIncomingJob {
         $cleanupPackets += $cleanupPacket
         $prompt = [string]$p.prompt
         if ([string]::IsNullOrWhiteSpace($prompt)) { throw ("packet {0}: prompt がありません。" -f $packetId) }
+        if ([string]::IsNullOrWhiteSpace([string]$p.text)) { throw ("packet {0}: 伏字済みの本文がありません。" -f $packetId) }
+        foreach ($payload in @($prompt, [string]$p.text, [string]$p.prompt_name, [string]$p.text_name)) {
+            if (-not (Test-KoseiMaskedPayloadText -Text $payload)) { throw ("packet {0}: 数値を伏せきれていないため送信を中止しました。" -f $packetId) }
+        }
         if ($prompt.Length -gt [int]$Settings.max_prompt_chars) {
             throw ("packet {0}: 依頼文が上限 {1} 文字を超えています。" -f $packetId, [int]$Settings.max_prompt_chars)
         }
@@ -377,17 +388,8 @@ function Save-KoseiIncomingJob {
             [System.IO.File]::WriteAllText($textPath, [string]$p.text, (New-Object System.Text.UTF8Encoding($true)))
         }
 
-        $pdfPath = ''
-        if ($maskedMode -and -not [string]::IsNullOrWhiteSpace([string]$p.pdf_base64)) {
-            Write-KoseiLog ("masked-text なので PDF を破棄しました packet=" + $packetId) 'WARN'
-        }
-        if (-not $maskedMode -and -not [string]::IsNullOrWhiteSpace([string]$p.pdf_base64)) {
-            $pdfName = [string]$p.pdf_name
-            if ([string]::IsNullOrWhiteSpace($pdfName)) { $pdfName = $safeId + '.pdf' }
-            $pdfPath = Join-Path $jobDir (New-KoseiSafeFileName -FileName $pdfName)
-            $cleanupPacket.pdf_path = $pdfPath
-            $bytes = [Convert]::FromBase64String([string]$p.pdf_base64)
-            [System.IO.File]::WriteAllBytes($pdfPath, $bytes)
+        if (-not [string]::IsNullOrWhiteSpace([string]$p.pdf_base64)) {
+            Write-KoseiLog ("原本ファイルは保存も送信もしません packet=" + $packetId) 'WARN'
         }
 
         # kind: 'proofread'(既定) | 'consistency'。has_ref: 比較資料(REF)を同梱したか。
@@ -405,7 +407,7 @@ function Save-KoseiIncomingJob {
         $saved += @{
             packet_id    = $packetId
             prompt_path  = $promptPath
-            pdf_path     = $pdfPath
+            pdf_path     = ''
             text_path    = $textPath
             # PS 5.1 では $null | ForEach-Object { [int]$_ } が @(0) を返す（target_pages 省略で page 0 が対象になり、
             # 正しい checked_pages:[1] が「対象外page」で拒否された）。ReviewJob と同じく正の整数だけを採る。
@@ -508,50 +510,30 @@ function Write-KoseiPassStat {
 # ---------------------------------------------------------------------
 # ルーティング
 # ---------------------------------------------------------------------
+# 中止APIは即時に応答する一方、worker の停止と最後の checkpoint 確立には少し時間がかかる。
+# ここで待たずに 409 を返すと、終了時に保持結果だけが残るため、最大30秒待つ。
 function Acknowledge-KoseiCancelledShutdownCheckpoint {
-    param([Parameter(Mandatory=$true)][string]$JobId, [string]$ChainId = '')
-    $state = if (Get-Command Get-KoseiJobState -ErrorAction SilentlyContinue) { Get-KoseiJobState -JobId $JobId } else { $null }
-    if ($null -eq $state) { return $false }
-    if ([string]$state.mode -ne 'cancelled' -or -not [bool]$state.cancel_requested) { return $false }
-    if (-not [bool]$state.result_retained) { return $false }
-    if ((Get-Command Test-KoseiRecoveryCheckpointReady -ErrorAction SilentlyContinue) -and
-        -not (Test-KoseiRecoveryCheckpointReady -State $state)) {
-        throw '結果checkpointの保持確立を待っています。'
-    }
-    $stateChain = if (Get-Command Get-KoseiStateRecoveryChainId -ErrorAction SilentlyContinue) {
-        [string](Get-KoseiStateRecoveryChainId -State $state)
-    } else {
-        [string]$state.recovery_chain_id
-    }
-    if ($stateChain) { $stateChain = $stateChain.ToLowerInvariant() }
-    $providedChain = [string]$ChainId
-    if ($stateChain) {
-        if ([string]::IsNullOrWhiteSpace($providedChain) -or $providedChain.ToLowerInvariant() -ne $stateChain) { return $false }
-    } elseif (-not [string]::IsNullOrWhiteSpace($providedChain)) {
-        return $false
-    }
-    if ((Get-Command Test-KoseiRecoveryChainHasActiveDescendant -ErrorAction SilentlyContinue) -and
-        (Test-KoseiRecoveryChainHasActiveDescendant -State $state)) {
-        return $false
-    }
-    # Keep the exact terminal state in memory so the following shutdown request
-    # can prove which checkpoint was acknowledged.  Only its durable artifacts
-    # and recovery lease are purged; unrelated jobs stay untouched.
-    $state.recovery_acknowledged = $true
-    $state.shutdown_discard_approved = $true
-    $state.result_retained = $false
-    $state.audit_retained = $true
-    $state.updated_at = (Get-Date).ToString('s')
-    try { $null = Update-KoseiAuditAck -State $state -Status 'imported' } catch {}
-    try { Write-KoseiJobJournal -State $state } catch {}
-    if (Get-Command Remove-KoseiRetainedJobArtifacts -ErrorAction SilentlyContinue) {
-        try { Remove-KoseiRetainedJobArtifacts -State $state -Settings $null } catch {}
-    }
-    if ([string]$script:KoseiRecoverableJobId -eq $JobId) { $script:KoseiRecoverableJobId = $null }
-    if ([string]$script:KoseiActiveJobId -eq $JobId) { $script:KoseiActiveJobId = $null }
-    return $true
+    param([Parameter(Mandatory=$true)][string]$JobId, [string]$ChainId = '', [int]$TimeoutSeconds = 30)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $state = Get-KoseiJobState -JobId $JobId
+        if ($null -eq $state) { return $false }
+        if ([bool]$state.shutdown_discard_approved -and -not [bool]$state.result_retained) { return $true }
+        if (-not [bool]$state.cancel_requested) { return $false }
+        if ([string]$state.mode -eq 'cancelled' -and (Test-KoseiRecoveryCheckpointReady -State $state)) {
+            $stateChain = Get-KoseiStateRecoveryChainId -State $state
+            if ($stateChain) {
+                if ([string]::IsNullOrWhiteSpace($ChainId) -or $ChainId.ToLowerInvariant() -ne $stateChain) { return $false }
+            } elseif (-not [string]::IsNullOrWhiteSpace($ChainId)) { return $false }
+            return (Complete-KoseiCancelledResultDiscard -State $state)
+        }
+        if (@('done','error','needs_user_visibility') -contains [string]$state.mode) { return $false }
+        Start-Sleep -Milliseconds 100
+    } while ((Get-Date) -lt $deadline)
+    return $false
 }
 
+. (Join-Path $PSScriptRoot 'DropFiles.ps1')
 . (Join-Path $PSScriptRoot 'DropApi.ps1')
 
 if ($null -eq $script:KoseiServerBackgroundHandles) { $script:KoseiServerBackgroundHandles = New-Object System.Collections.ArrayList }
@@ -814,10 +796,8 @@ function Invoke-KoseiRoute {
             # filename, or masking seed after uploads have been written.
             $null = Resolve-KoseiRecoverySourceBinding -TargetFileName $targetFileName -TargetPageCount $targetPageCount -TargetPdfSha256 $targetPdfSha256 -RecoveryMetadata $recoveryMetadata -ParentState $parentState
             $packets = Save-KoseiIncomingJob -Body $body -Settings $Settings
-            $attachMode = ''
-            if ($body.PSObject.Properties.Name -contains 'attach_mode') { $attachMode = [string]$body.attach_mode }
             try {
-                $jobId = Start-KoseiReviewJob -Settings $Settings -Packets $packets -AttachMode $attachMode -TargetFileName $targetFileName -TargetPageCount $targetPageCount -TargetPdfSha256 $targetPdfSha256 -RecoveryMetadata $recoveryMetadata -RecoveryChainId $chainId -RecoveryParentJobId $parentJobId -RecoveryAncestorJobIds $ancestorJobIds
+                $jobId = Start-KoseiReviewJob -Settings $Settings -Packets $packets -AttachMode 'masked-text' -TargetFileName $targetFileName -TargetPageCount $targetPageCount -TargetPdfSha256 $targetPdfSha256 -RecoveryMetadata $recoveryMetadata -RecoveryChainId $chainId -RecoveryParentJobId $parentJobId -RecoveryAncestorJobIds $ancestorJobIds
             } catch {
                 # A concurrent retry can pass the route preflight and still be
                 # rejected at Start-KoseiReviewJob's registration lock.  Do

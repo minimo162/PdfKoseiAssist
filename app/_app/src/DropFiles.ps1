@@ -1,16 +1,35 @@
-﻿function Resolve-KoseiDropInputs {
+﻿# 「送る」と CMD へのドロップで受け付ける形式。画面側（js/engine-controller.mjs の SUPPORTED_EXTENSIONS）と同じ並びにする。
+$script:KoseiDropContentTypes = [ordered]@{
+    '.pdf'  = 'application/pdf'
+    '.docx' = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    '.xlsx' = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    '.xlsm' = 'application/vnd.ms-excel.sheet.macroEnabled.12'
+    '.csv'  = 'text/csv'
+    '.tsv'  = 'text/tab-separated-values'
+    '.pptx' = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+    '.txt'  = 'text/plain'
+    '.md'   = 'text/markdown'
+}
+# 校正する文書1つと、日本語の原稿など比べる資料5つまで。
+$script:KoseiDropMaxInputs = 6
+
+function Get-KoseiDropContentType {
+    param([string]$Path)
+    return [string]$script:KoseiDropContentTypes[[IO.Path]::GetExtension($Path).ToLowerInvariant()]
+}
+
+function Resolve-KoseiDropInputs {
     param([string[]]$Paths)
     $result = New-Object 'System.Collections.Generic.List[string]'
     foreach ($path in $Paths) {
         if ([string]::IsNullOrWhiteSpace($path)) { continue }
         $full = [IO.Path]::GetFullPath($path)
-        if ([IO.Path]::GetExtension($full) -ine '.pdf') { throw ('「' + [IO.Path]::GetFileName($path) + '」はPDFではないため校正できません。PDFファイル（.pdf）を選んでください。ZIPの中のPDFは、先に「すべて展開」してから選んでください。') }
-        if (![IO.File]::Exists($full)) { throw ('「' + [IO.Path]::GetFileName($path) + '」が見つかりません。ZIPの中のPDFは、先に「すべて展開」してから選んでください。') }
+        if (!(Get-KoseiDropContentType $full)) { throw ('「' + [IO.Path]::GetFileName($path) + '」は校正できない形式です。PDF・Word（.docx）・Excel（.xlsx / .xlsm）・CSV（.csv / .tsv）・PowerPoint（.pptx）・テキスト（.txt / .md）のファイルを選んでください。古い形式（.doc など）は新しい形式で保存し直し、ZIPの中のファイルは先に「すべて展開」してから選んでください。') }
+        if (![IO.File]::Exists($full)) { throw ('「' + [IO.Path]::GetFileName($path) + '」が見つかりません。ZIPの中のファイルは、先に「すべて展開」してから選んでください。') }
         if (-not ($result -contains $full)) { $result.Add($full) }
     }
-    if ($result.Count -eq 0) { throw 'PDFを選んで、右クリックの「送る」→「PDF校正アシストで校正」から実行してください。' }
-    if ($result.Count -gt 2) { throw '1回に選べるのは2ファイル（英文と日本語原稿）までです。英文のPDFと日本語原稿のPDFの2つ（または英文か日本語のPDF1つ）を選んで、もう一度「送る」を実行してください。' }
-    if ($result.Count -eq 2 -and [IO.Path]::GetDirectoryName($result[0]) -ine [IO.Path]::GetDirectoryName($result[1])) { throw '英文PDFと日本語原稿PDFを同じフォルダに置いてから、2つを選んで、もう一度「送る」を実行してください。' }
+    if ($result.Count -eq 0) { throw '校正するファイルを選んで、右クリックの「送る」→「PDF校正アシストで校正」から実行してください。' }
+    if ($result.Count -gt $script:KoseiDropMaxInputs) { throw ('1回に選べるのは' + $script:KoseiDropMaxInputs + 'ファイル（校正する文書1つと、比べる資料5つ）までです。ファイルを減らして、もう一度「送る」を実行してください。') }
     return $result.ToArray()
 }
 
@@ -31,39 +50,54 @@ function Get-KoseiDropStartNotification {
     return '校正を始めました：' + $TargetName + $suffix
 }
 
-# PDFを読み込めなかったときの案内。読めなかった方のファイルだけを名指しする。
-# 読み込みエラーにパスワードの兆候があれば、同じPDFを送り直しても直らないことをはっきり伝える。
+# ファイルを読み込めなかったときの案内。読めなかった方のファイルだけを名指しする。
+# 読み込みエラーにパスワードの兆候があれば、同じファイルを送り直しても直らないことをはっきり伝える。
 function Get-KoseiDropLoadFailureMessage {
     param([ValidateSet('target','reference','japanese')][string]$Role, [string]$Name, [string]$Detail)
-    $label = switch ($Role) { 'target' { '英文PDF' } 'japanese' { '日本語のPDF' } default { '日本語の原稿' } }
+    $kind = if ([IO.Path]::GetExtension($Name) -ieq '.pdf') { 'PDF' } else { 'ファイル' }
+    $label = switch ($Role) { 'target' { '英文' + $kind } 'japanese' { '日本語の' + $kind } default { '日本語の原稿' } }
     $head = $label + '「' + $Name + '」を読み込めませんでした。'
     if ($Detail -match '(?i)password|パスワード') {
-        return $head + 'パスワード付きのPDFには対応していません。資料の管理者に、パスワードのない校正用のPDFを用意してもらってから、もう一度「送る」を実行してください。'
+        return $head + 'パスワード付きの' + $kind + 'には対応していません。資料の管理者に、パスワードのない校正用の' + $kind + 'を用意してもらってから、もう一度「送る」を実行してください。'
     }
-    return $head + 'パスワード付きのPDFか、壊れたPDFの可能性があります。パスワード付きの場合は、資料の管理者にパスワードのない校正用のPDFを依頼してください。そうでない場合は、元の資料からPDFを作り直して、もう一度「送る」を実行してください。'
+    if ($kind -eq 'PDF') {
+        return $head + 'パスワード付きのPDFか、壊れたPDFの可能性があります。パスワード付きの場合は、資料の管理者にパスワードのない校正用のPDFを依頼してください。そうでない場合は、元の資料からPDFを作り直して、もう一度「送る」を実行してください。'
+    }
+    return $head + 'パスワード付きか、壊れている可能性があります。元のアプリで開けるか確かめ、パスワードを外して保存し直してから、もう一度「送る」を実行してください。'
 }
 
+# 校正する文書（target）と比べる資料（references）を決める。
+# reference は2ファイルまでの従来の呼び出しとの互換用（references の先頭、なければ -1）。
 function Get-KoseiDropAssignment {
     param([string[]]$Names, [string[]]$Languages)
-    if ($Names.Count -eq 1) { return @{target=0;reference=-1;needs_prompt=$false} }
-    if ($Names.Count -ne 2) { throw 'Expected one or two inputs' }
+    if ($Names.Count -lt 1) { throw 'Expected at least one input' }
+    if ($Names.Count -eq 1) { return @{target=0;reference=-1;references=@();needs_prompt=$false} }
+    $all = @(0..($Names.Count - 1))
+    $known = $Languages.Count -eq $Names.Count
     $target = -1
-    if ($Languages.Count -eq 2) {
-        if ($Languages[0] -eq '英語' -and $Languages[1] -eq '日本語') { $target=0 }
-        if ($Languages[1] -eq '英語' -and $Languages[0] -eq '日本語') { $target=1 }
+    if ($known) {
+        # 英文がちょうど1つで、残りがすべて日本語のときだけ本文の言語で決める。
+        $english = @($all | Where-Object { $Languages[$_] -eq '英語' })
+        $japanese = @($all | Where-Object { $Languages[$_] -eq '日本語' })
+        if ($english.Count -eq 1 -and $japanese.Count -eq $Names.Count - 1) { $target = $english[0] }
     }
     if ($target -lt 0) {
-        $en = @($Names | ForEach-Object { Test-KoseiDropNameMarker $_ 'en' })
-        $ja = @($Names | ForEach-Object { Test-KoseiDropNameMarker $_ 'ja' })
+        $en = @($all | Where-Object { Test-KoseiDropNameMarker $Names[$_] 'en' })
+        $ja = @($all | Where-Object { Test-KoseiDropNameMarker $Names[$_] 'ja' })
         $votes = @()
-        if ($en[0] -and !$en[1]) { $votes += 0 }; if ($en[1] -and !$en[0]) { $votes += 1 }
-        if ($ja[0] -and !$ja[1]) { $votes += 1 }; if ($ja[1] -and !$ja[0]) { $votes += 0 }
+        if ($en.Count -eq 1) { $votes += $en[0] }
+        if ($ja.Count -eq $Names.Count - 1) { $votes += @($all | Where-Object { $ja -notcontains $_ }) }
         $unique = @($votes | Select-Object -Unique)
         if ($unique.Count -eq 1) { $target = $unique[0] }
         # ファイル名で決めても、本文の言語と食い違うとき（英文に選んだ方の本文が日本語、など）は決めずに利用者に聞く。
-        if ($target -ge 0 -and $Languages.Count -eq 2 -and ($Languages[$target] -eq '日本語' -or $Languages[1-$target] -eq '英語')) { $target = -1 }
+        if ($target -ge 0 -and $known -and ($Languages[$target] -eq '日本語' -or @($all | Where-Object { $_ -ne $target -and $Languages[$_] -eq '英語' }).Count)) { $target = -1 }
     }
-    return @{target=$target;reference=(1-$target);needs_prompt=($target -lt 0)}
+    if ($target -lt 0) {
+        # 3つ以上のときの選択画面は無い。先頭を仮の対象として返し、呼び出し側が案内する。
+        return @{target=-1;reference=$(if ($Names.Count -eq 2) { 2 } else { -1 });references=@();needs_prompt=$true}
+    }
+    $references = @($all | Where-Object { $_ -ne $target })
+    return @{target=$target;reference=$references[0];references=$references;needs_prompt=$false}
 }
 
 # 展開し終えた作業フォルダを結果フォルダの名前へ移す。

@@ -6,10 +6,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const read = relative => fs.readFileSync(path.resolve(here, relative), "utf8");
 const review = read("../src/ReviewJob.ps1");
-const runtime = read("../src/RuntimeReviewFixes.ps1");
 const copilot = read("../src/CopilotClient.ps1");
-const html = read("../index.html");
-
 assert.ok(!review.includes("Test-KoseiTerminalJobMode -State $State -and -not"), "terminal predicate must group the function call");
 assert.ok(!review.includes("[IO.File]::Replace($resultTemp, $resultPath, $null, $true)"), "checkpoint replace needs a PS5.1-compatible backup");
 assert.match(review, /checked_pages_all is only a model assertion/);
@@ -19,22 +16,11 @@ assert.match(review, /\$mergedUniquePages\.Count\/\[double\]\$expectedUniquePage
 assert.match(review, /\$lastLeaseTouch = \(Get-Date\)\.AddMinutes\(-1\)/);
 assert.match(review, /-not \$protectedRetainedJobIds\.ContainsKey\(\$uploadId\)/);
 
-const lookup = runtime.match(/function Get-KoseiJobStateRuntime \{[\s\S]*?\n\}/)?.[0] || "";
-assert.ok(lookup && !lookup.includes("Complete-KoseiCancelledResultDiscardRuntime"), "state lookup must be side-effect free");
+const lookup = review.match(/function Get-KoseiJobState \{[\s\S]*?\n\}/)?.[0] || "";
+assert.ok(lookup && !lookup.includes("Complete-KoseiCancelledResultDiscard"), "state lookup must be side-effect free");
 
 assert.match(copilot, /CDP WebSocket受信失敗/);
 assert.match(copilot, /'"\(\?:findings\|read_error\)"\\s\*:'/);
-
-assert.match(html, /function repairJsonOutsideStrings/);
-assert.match(html, /raw\.matchAll\(\/\x60\x60\x60\(\?:json\)\?/);
-assert.match(html, /activeImportAllowedPages instanceof Set && activeImportAllowedPages\.size/);
-assert.match(html, /role: "unmapped".*nonActionable: true/);
-assert.ok(!html.includes("role: \"fallback\", source: \"fallback\""), "unmappable pages must not be assigned to the first allowed page");
-assert.match(html, /const visuallyOrderedItems = sourceItems\.slice\(\)\.sort/);
-assert.match(html, /const autoImportedPasses = new Set\(\)/);
-assert.match(html, /autoImportedPasses\.add\(passImportKey\)/);
-assert.match(html, /named\.replace\(\/\^REF\\d\+_\//);
-assert.match(html, /\[502, 503\]\.includes\(res\.status\)/);
 
 // --- #130 item 3: 原文引用の境界判定は正規化前テキストの隣接文字で行う ---
 {

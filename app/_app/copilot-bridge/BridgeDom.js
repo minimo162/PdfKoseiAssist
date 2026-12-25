@@ -585,14 +585,23 @@ function attachmentName(value) {
     return value.normalize('NFKC').toLowerCase().replace(/…|\.{3}/g,'').trim().replace(/^(ファイル|file)\s*:\s*/,'');
 }
 
+function chipTypeMatches(value,ext) {
+    const label=value.replace(/^\./,'').replace(/\s*(ファイル|file|文書|ドキュメント|document|ワークシート|worksheet|ブック|workbook|プレゼンテーション|presentation)$/,'').trim();
+    const kinds={'.txt':/^(txt|text|テキスト|プレーン ?テキスト|plain text)$/,'.md':/^(md|markdown|マークダウン)$/,
+        '.pdf':/^(pdf|adobe (acrobat )?pdf)$/,'.docx':/^(docx|(microsoft )?word)$/,'.xlsx':/^(xlsx|(microsoft )?excel)$/,
+        '.xlsm':/^(xlsm|(microsoft )?excel)$/,'.pptx':/^(pptx|(microsoft )?powerpoint)$/,'.csv':/^csv$/};
+    return Boolean(ext)&&(kinds[ext]?kinds[ext].test(label):label===ext.slice(1));
+}
+
 function matchesChip(chip,expected,single,reserved) {
     const elements=[chip,...all('*',chip)];
     const texts=elements.filter(el=>!el.children.length&&el.innerText).map(el=>attachmentName(el.innerText));
-    const excelType=/^(excel|microsoft excel (ワークシート|worksheet))$/;
-    const excel=texts.some(s=>excelType.test(s));
-    const csv=texts.includes('csv');
     const base=expected.replace(/\.[^.]+$/,'');
     const ext=expected.slice(base.length);
+    // An extension-less chip is accepted only when the same chip also states the file type.
+    const typeLabels=texts.concat(elements.flatMap(el=>['alt','title','aria-label','data-file-type','data-filetype','data-extension']
+        .map(key=>attachmentName(el.getAttribute(key)||'')).filter(Boolean)));
+    const typeShown=typeLabels.some(value=>chipTypeMatches(value,ext));
     function matches(value,stem=false){
         if(value===(stem?base:expected))return true;
         if(!reserved||!base||!ext||!value.startsWith(base+' '))return false;
@@ -609,8 +618,8 @@ function matchesChip(chip,expected,single,reserved) {
            matches(name.replace(/^(remove|delete|dismiss)(\s+(attachment|file))?\s*:?\s+/,''))))return true;
         if(!name||!matches(name,true))return false;
         // A separate type label alone must not satisfy a filename such as Excel.xlsx.
-        if(texts.length>1&&(excelType.test(name)||name==='csv')&&texts.filter(s=>s===name).length===1)return false;
-        return single||(excel&&expected.endsWith('.xlsx'))||(csv&&expected.endsWith('.csv'));
+        if(chipTypeMatches(name,ext)&&texts.filter(s=>chipTypeMatches(s,ext)).length<2)return false;
+        return typeShown;
     }));
 }
 

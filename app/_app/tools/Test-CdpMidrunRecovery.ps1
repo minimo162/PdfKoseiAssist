@@ -119,7 +119,7 @@ try {
         param($Settings, $Prompt, $AttachPaths, $ChatMode, $OnPhase, $ShouldCancel, $OnWaitProgress, $ExpectedPages, $ExpectedPacketId, $Page, $Marker)
         if (!$Marker -or !$Prompt.Contains($Marker) -or $Marker -eq $script:lastMarker) { throw 'invalid turn marker' }
         $script:lastMarker=$Marker
-        if ($AttachPaths.Count -ne 2 -or $AttachPaths[0] -ne $promptPath -or $AttachPaths[1] -ne $textPath) { throw 'retry lost masked attachments' }
+        if (@($AttachPaths).Count -ne 1 -or @($AttachPaths)[0] -ne $textPath) { throw 'only the masked text may be attached, also on retry' }
         $script:requests++
         $script:pagesSeen += [string]$Page.id
         if ($script:requests -le $script:failFirst) {

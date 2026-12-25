@@ -253,17 +253,6 @@ console.log("March fiscal-year normalization regression: OK");
 
 // 整合性レンズは issue_scope:"consistency" を返すため、取込側で翻訳整合家族へ
 // 正規化されていること(同一保護記号drop等の適用条件)を静的にpinする。
-import { readFileSync as _readFileSync } from "node:fs";
-import { fileURLToPath as _fileURLToPath } from "node:url";
-import { dirname as _dirname, join as _join } from "node:path";
-{
-  const here = _dirname(_fileURLToPath(import.meta.url));
-  const html = _readFileSync(_join(here, "..", "index.html"), "utf8");
-  if (!html.includes('const issueScope = /^consistency$/i.test(issueScopeRaw) ? "translation_consistency" : issueScopeRaw;')) {
-    throw new Error("整合性スコープ(consistency)のtranslation_consistency正規化がありません");
-  }
-}
-
 // 記号が割れても masker.areSymbolsCompatible が量の互換を保証するペアはdropする
 // （実測 2026-08-23: 22,857↝⟦#VLS⟧/⟦#NTP⟧ の単位解釈割れ）。
 const fakeMasker = { areSymbolsCompatible: (a, b) => a.length === b.length }; // テスト用: 同長なら互換とみなす

@@ -61,9 +61,11 @@ function Test-KoseiReleasePath {
     $p = $RelativePath.Replace('\', '/').TrimStart('/')
     if (@('PDF校正アシスト起動.cmd','PDF校正アシスト_初回セットアップ.cmd','はじめにお読みください.txt') -contains $p) { return $true }
     if (@('_app/VERSION','_app/Launch-KoseiAssist.ps1','_app/release-manifest.json','_app/Start-KoseiAssist.ps1','_app/Start-DropReview.ps1','_app/Setup-KoseiAssist.ps1','_app/index.html','_app/README.txt') -contains $p) { return $true }
-    if (@('_app/config/settings.template.json','_app/config/runtime-html-policy.json') -contains $p) { return $true }
-    if ($p -eq '_app/js/cancel-review-ux.js') { return $true }
-    if ($p -match '^_app/js/[^/]+\.mjs$') { return $true }
+    if ($p -eq '_app/config/settings.template.json') { return $true }
+    # HTML 差し込みの廃止（v96.0）で使わなくなったファイル。作業コピーに残っていても配らない。
+    if ($p -match '^_app/(?:js/cancel-review-ux\.js|src/Runtime(?:HtmlPolicy|ReviewFixes)\.ps1)$') { return $false }
+    if ($p -match '^_app/js/[^/]+\.m?js$') { return $true }
+    if ($p -match '^_app/css/[^/]+\.css$') { return $true }
     if ($p -match '^_app/src/[^/]+\.ps1$') { return $true }
     if ($p -match '^_app/copilot-bridge/(?:[^/]+\.(?:ps1|cs|js)|COPILOT_BRIDGE\.SOURCE\.txt)$') { return $true }
     if ($p -match '^_app/(?:pdfjs|pdflib)/.+$') { return $true }
@@ -164,16 +166,20 @@ try {
         '_app\VERSION',
         '_app\index.html',
         '_app\config\settings.template.json',
-        '_app\config\runtime-html-policy.json',
-        '_app\js\cancel-review-ux.js',
+        '_app\css\app.css',
+        '_app\js\doc-loaders.mjs',
+        '_app\js\local-checks.mjs',
+        '_app\js\serial-planner.mjs',
+        '_app\js\answer-checks.mjs',
+        '_app\js\engine-controller.mjs',
+        '_app\js\app-ui.mjs',
+        '_app\js\report-exporter.mjs',
         '_app\js\finding-quality.mjs',
         '_app\js\heading-index.mjs',
         '_app\js\number-mask.mjs',
         '_app\js\pdf-text-reconstruct.mjs',
         '_app\js\review-merge.mjs',
         '_app\src\Paths.ps1',
-        '_app\src\RuntimeHtmlPolicy.ps1',
-        '_app\src\RuntimeReviewFixes.ps1',
         '_app\src\Settings.ps1',
         '_app\src\CopilotClient.ps1',
         '_app\src\ReviewJob.ps1',
@@ -277,7 +283,7 @@ try {
         $verifyHarness = Join-Path $RepoRoot '.agents\skills\verify-pdf-kosei-assist\scripts\Invoke-Verify.ps1'
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $verifyHarness -Tier Fast -ArtifactPath $artifactForGate
         if ($LASTEXITCODE) { throw "Fast evidence run failed (exit $LASTEXITCODE)" }
-        $gate = Join-Path $env:USERPROFILE '.agents\skills\assert-evidence\scripts\Test-VerifyEvidence.ps1'
+        $gate = Join-Path $RepoRoot '.agents\skills\verify-pdf-kosei-assist\scripts\shared\Test-VerifyEvidence.ps1'
         & $gate -RepoRoot $RepoRoot -RequiredTier fast -RequiredFeatureIds 'F-01','F-02'
         if ($LASTEXITCODE) { throw "Fast evidence gate failed (exit $LASTEXITCODE)" }
     }

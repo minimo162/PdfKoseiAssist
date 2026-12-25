@@ -27,17 +27,17 @@ export async function checkReportBrowser(browser,zip) {
   });
   const page=await browser.newPage();const pageErrors=[];page.on('pageerror',e=>pageErrors.push(e.message));
   await page.goto(url);
-  await page.waitForFunction(()=>document.querySelector('#pdfCanvas')?.width>300 && document.querySelector('#pdfCanvas')?.height>300);
+  await page.waitForFunction(()=>document.querySelector('#report-app canvas')?.width>300 && document.querySelector('#report-app canvas')?.height>300);
   assert.equal(await page.locator('#report-direct-message').count(),0);
   assert.deepEqual(pageErrors,[]);
   await page.close();
   const direct=await browser.newPage();
   await direct.goto(pathToFileURL(join(root,'_data','指摘レポート.html')).href,{waitUntil:'commit'});
   await direct.locator('#report-direct-message').waitFor();
-  assert.equal(await direct.locator('.app').isVisible(),false);
+  assert.equal(await direct.locator('#report-app > *').count(),0,'report body is not rendered while blocked');
   await direct.locator('#report-direct-message a').click();
-  await direct.locator('.app').waitFor({state:'visible'});
-  await direct.waitForFunction(()=>document.querySelector('#pdfCanvas')?.width>300);
+  await direct.locator('#report-app > *').first().waitFor();
+  await direct.waitForFunction(()=>document.querySelector('#report-app canvas')?.width>300);
   await direct.close();
   console.log('PASS generated report HTTP rendering and file-open guard');
  } finally {
