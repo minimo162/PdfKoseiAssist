@@ -76,18 +76,16 @@ try {
         $appEntries = @($zip.Entries | Where-Object { $_.FullName.StartsWith($appPrefix, [System.StringComparison]::Ordinal) -and $_.FullName -ne $manifestEntry.FullName })
         if (@($manifest.files).Count -ne $appEntries.Count) { throw "manifest file count mismatch: $(@($manifest.files).Count) / $($appEntries.Count)" }
         $bridgeFiles=@($manifest.files | Where-Object { $_.path -match '^copilot-bridge/[^/]+\.(ps1|cs|js)$' })
-        if ($bridgeFiles.Count -ne 17) { throw 'bridge file count' }
+        if ($bridgeFiles.Count -ne 21) { throw 'bridge file count' }
         $reader=[IO.StreamReader]::new($zip.GetEntry($appPrefix+'copilot-bridge/COPILOT_BRIDGE.SOURCE.txt').Open())
         try { $provenance=$reader.ReadToEnd() } finally { $reader.Dispose() }
-        if (!$provenance.Contains('v0.3.5') -or !$provenance.Contains('0d00bc05c4b8285b89851d287e81909024b21267')) { throw 'bridge source revision' }
-        $patched=@{}
-        foreach ($line in ($provenance -split "`r?`n")) { if ($line -match '^(\S+) upstream ([0-9A-F]{64})$') { $patched[$Matches[1]]=$Matches[2] } }
-        if ((@($patched.Keys) -join ',') -cne 'BridgeDom.js') { throw "unexpected bridge local patch: $(@($patched.Keys) -join ',')" }
+        if (!$provenance.Contains('v0.4.1') -or !$provenance.Contains('006dd2aefbf98d537e844503eb67e179fd2f3f97')) { throw 'bridge source revision' }
+        if ($provenance.Contains('LOCAL PATCH')) { throw 'unexpected bridge local patch' }
         $upstream=Join-Path (Split-Path -Parent $repo) 'copilot-bridge'
-        $revision='0d00bc05c4b8285b89851d287e81909024b21267'
+        $revision='006dd2aefbf98d537e844503eb67e179fd2f3f97'
         if (Test-Path -LiteralPath (Join-Path $upstream '.git')) {
             $sources=@(git -C $upstream ls-tree --name-only "${revision}:src")
-            if ($LASTEXITCODE -or $sources.Count -ne 17) { throw 'cannot read pinned bridge tree' }
+            if ($LASTEXITCODE -or $sources.Count -ne 21) { throw 'cannot read pinned bridge tree' }
             $mismatches=foreach ($name in $sources) {
                 $path="copilot-bridge/$name"
                 $git=[Diagnostics.ProcessStartInfo]::new('git.exe',"cat-file blob ${revision}:src/$name")
@@ -104,20 +102,13 @@ try {
                 $local=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repo "app/_app/$path")).Hash
                 $stream=$zip.GetEntry($appPrefix+$path).Open()
                 try { $packed=(Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash } finally { $stream.Dispose() }
-                # 上流から手を入れたファイルは、上流のハッシュと配布物のハッシュの両方が由来に記録されていることを求める。
-                $shipped=$expected
-                if ($patched.ContainsKey($name)) {
-                    if ($patched[$name] -ne $expected) { $name; continue }
-                    $shipped=$local
-                    if ($shipped -eq $expected) { $name; continue }
-                }
-                if ($local -ne $shipped -or $packed -ne $shipped -or !$provenance.Contains("$shipped  $name")) { $name }
+                if ($local -ne $expected -or $packed -ne $expected -or !$provenance.Contains("$expected  $name")) { $name }
             }
-            if ($mismatches) { throw "pinned bridge blob mismatch ($(@($mismatches).Count)/17): $($mismatches -join ', ')" }
-            Write-Host 'PASS pinned bridge blobs, local files, ZIP and provenance 17/17'
+            if ($mismatches) { throw "pinned bridge blob mismatch ($(@($mismatches).Count)/21): $($mismatches -join ', ')" }
+            Write-Host 'PASS pinned bridge blobs, local files, ZIP and provenance 21/21'
         } else {
             $hashLines=@($provenance -split "`r?`n" | Where-Object { $_ -match '^([0-9A-F]{64})  (.+)$' })
-            if ($hashLines.Count -ne 17) { throw "provenance hash count mismatch: $($hashLines.Count)" }
+            if ($hashLines.Count -ne 21) { throw "provenance hash count mismatch: $($hashLines.Count)" }
             foreach ($line in $hashLines) {
                 $parts=$line -split '  ',2
                 $expected=$parts[0]
@@ -128,7 +119,7 @@ try {
                 try { $packed=(Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash } finally { $stream.Dispose() }
                 if ($local -ne $expected -or $packed -ne $expected) { throw "provenance bridge hash mismatch: $name" }
             }
-            Write-Host 'PASS provenance bridge hashes, local files and ZIP 17/17'
+            Write-Host 'PASS provenance bridge hashes, local files and ZIP 21/21'
         }
         foreach ($file in $bridgeFiles) {
             if (!$provenance.Contains($file.sha256.ToUpperInvariant()+'  '+[IO.Path]::GetFileName($file.path))) { throw "bridge source mismatch: $($file.path)" }

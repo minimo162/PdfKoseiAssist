@@ -3,6 +3,14 @@
     Add-Type -AssemblyName System.Drawing
 }
 
+# 窓の文字は、本文と見出しの2種類だけを全部の窓で共有する（見出しは進み具合の窓だけ）。
+function Get-KoseiUiFont {
+    param([switch]$Heading)
+    $base=[Drawing.SystemFonts]::MessageBoxFont
+    if($Heading){return New-Object Drawing.Font($base.FontFamily,12,[Drawing.FontStyle]::Bold)}
+    return $base
+}
+
 # 完了通知（トレイの吹き出し）の差出人を「Windows PowerShell」ではなく「PDF校正アシスト」にする。
 # 完了のトーストは CreateToastNotifier(AppId) で出し、差出人の表示名は利用者ごとのレジストリ（AppUserModelId）に登録する。
 # 以前はプロセスの AppUserModelID も P/Invoke（Add-Type）で設定していたが、Add-Type は csc.exe を起動するため、
@@ -80,7 +88,7 @@ function Show-KoseiDesktopDialog {
 }
 
 # 中止を押す前に、中止すると何が残らないかを伝える（押したあとに知っても遅い）。
-$script:KoseiCancelConfirm='校正を中止しますか？'+"`n"+'途中までの結果は保存されません。元のPDFは変更されません。'
+$script:KoseiCancelConfirm='校正を中止しますか？'+"`n"+'途中までの結果は保存されません。元のファイルは変更されません。'
 
 # どちらが英文か決められなかったとき、「はい／いいえ」ではなく、組み合わせそのものを選んでもらう。
 # 返す値: 校正するファイルの番号（0 から）。やめるときは -1。
@@ -92,21 +100,21 @@ function Show-KoseiDropRoleChoice {
     $form=New-Object Windows.Forms.Form
     $choice=@{Value=-1}
     try {
-        $form.Text='PDF校正アシスト：どちらが英文ですか';$form.TopMost=$true;$form.StartPosition='CenterScreen'
+        $form.Font=Get-KoseiUiFont;$form.Text='PDF校正アシスト：どちらが英文ですか';$form.TopMost=$true;$form.StartPosition='CenterScreen'
         $count=$Names.Count
         $pdfPair=$count -eq 2 -and @($Names|Where-Object{[IO.Path]::GetExtension([string]$_) -ine '.pdf'}).Count -eq 0
         if(!$pdfPair){$form.Text='PDF校正アシスト：どれを校正しますか'}
-        $form.ClientSize=New-Object Drawing.Size(560,(110+$count*70));$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
-        $label=New-Object Windows.Forms.Label;$label.Text=$(if($pdfPair){'どちらが校正する英文PDFか、自動で判定できませんでした。正しい組み合わせを選んでください。'}else{'校正する文書を自動で判定できませんでした。校正する文書を選んでください。残りは比べる資料として使います。'});$label.SetBounds(20,14,520,36);$form.Controls.Add($label)
+        $form.ClientSize=New-Object Drawing.Size(560,(96+$count*68));$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
+        $label=New-Object Windows.Forms.Label;$label.UseCompatibleTextRendering=$false;$label.Text=$(if($pdfPair){'自動で判定できませんでした。正しい組み合わせを選んでください。'}else{'自動で判定できませんでした。校正する文書を選んでください。'});$label.SetBounds(20,14,520,24);$form.Controls.Add($label)
         for($i=0;$i -lt $count;$i++){
             $button=New-Object Windows.Forms.Button
             $others=@(0..($count-1)|Where-Object{$_ -ne $i}|ForEach-Object{$Names[$_]})
-            $button.Text=if($pdfPair){'校正する英文PDF：'+(& $short $Names[$i])+"`n"+'比較する日本語原稿：'+(& $short $Names[1-$i])}else{'校正する文書：'+(& $short $Names[$i])+"`n"+'比べる資料：'+$(if($others.Count -gt 1){'残りの'+($count-1)+'件'}else{& $short $others[0]})}
-            $button.TextAlign='MiddleLeft';$button.SetBounds(20,(58+$i*70),520,60)
+            $button.Text=if($pdfPair){'校正する英文PDF：'+(& $short $Names[$i])+"`n"+'比べる日本語原文：'+(& $short $Names[1-$i])}else{'校正する文書：'+(& $short $Names[$i])+"`n"+'比べる資料：'+$(if($others.Count -gt 1){'残りの'+($count-1)+'件'}else{& $short $others[0]})}
+            $button.TextAlign='MiddleLeft';$button.SetBounds(20,(44+$i*68),520,60)
             $value=$i
             $button.Add_Click({$choice.Value=$value;$form.Close()}.GetNewClosure());$form.Controls.Add($button)
         }
-        $cancel=New-Object Windows.Forms.Button;$cancel.Text='校正をやめる';$cancel.SetBounds(400,(65+$count*70),140,30)
+        $cancel=New-Object Windows.Forms.Button;$cancel.Text='校正をやめる';$cancel.SetBounds(400,(50+$count*68),140,32)
         $cancel.Add_Click({$choice.Value=-1;$form.Close()}.GetNewClosure());$form.Controls.Add($cancel);$form.CancelButton=$cancel
         $null=$form.ShowDialog();return [int]$choice.Value
     } finally { $form.Dispose() }
@@ -118,24 +126,40 @@ function New-KoseiDropStatusForm {
     param([hashtable]$Shared)
     Initialize-KoseiDesktopUi
     $form=New-Object Windows.Forms.Form
-    $form.Text='PDF校正アシスト';$form.ShowInTaskbar=$true
-    $form.ClientSize=New-Object Drawing.Size(460,200);$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
+    $form.Text='PDF校正アシスト';$form.ShowInTaskbar=$true;$form.Font=Get-KoseiUiFont
+    $form.ClientSize=New-Object Drawing.Size(460,196);$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
     # 画面の中央に出すと、サインイン用に開く Edge に重なる。右下の隅に置く。
     $area=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $form.StartPosition='Manual';$form.Location=New-Object Drawing.Point([Math]::Max([int]$area.Left,[int]($area.Right-$form.Width-16)),[Math]::Max([int]$area.Top,[int]($area.Bottom-$form.Height-16)))
-    $headingText=if($Shared -and $Shared.StatusHeading){[string]$Shared.StatusHeading}else{'PDFを校正しています'}
-    $headingFont=New-Object Drawing.Font($form.Font.FontFamily,11,[Drawing.FontStyle]::Bold)
-    $heading=New-Object Windows.Forms.Label;$heading.Text=$headingText;$heading.Font=$headingFont;$heading.SetBounds(16,12,428,24)
-    $target=New-Object Windows.Forms.Label;$target.Text='対象：確認しています';$target.AutoEllipsis=$true;$target.SetBounds(16,42,428,20)
-    $current=New-Object Windows.Forms.Label;$current.Text='現在：準備中';$current.AutoEllipsis=$true;$current.SetBounds(16,64,428,20)
-    $hint=New-Object Windows.Forms.Label;$hint.Text='この画面を閉じても校正は続きます。終わると結果が開きます。'+"`n"+'もう一度見るときは、画面右下のアイコンを右クリック →「進み具合を表示」。';$hint.ForeColor=[Drawing.SystemColors]::GrayText;$hint.SetBounds(16,92,428,44)
-    $close=New-Object Windows.Forms.Button;$close.Text='画面を閉じて続ける';$close.SetBounds(16,152,200,32)
-    $cancel=New-Object Windows.Forms.Button;$cancel.Text='校正を中止';$cancel.SetBounds(324,152,120,32)
+    # 対象の形式が分かる前や PDF 以外（Word・Excel など）に「PDF」と出さない。
+    $headingText=if($Shared -and $Shared.StatusHeading){[string]$Shared.StatusHeading}elseif([string]$Shared.TargetName -like '*.pdf'){'PDFを校正しています'}else{'文書を校正しています'}
+    $headingFont=Get-KoseiUiFont -Heading
+    $heading=New-Object Windows.Forms.Label;$heading.Text=$headingText;$heading.Font=$headingFont;$heading.SetBounds(16,12,428,28)
+    $target=New-Object Windows.Forms.Label;$target.Text='対象：確認しています';$target.AutoEllipsis=$true;$target.SetBounds(16,44,428,20)
+    $current=New-Object Windows.Forms.Label;$current.Text='現在：準備中';$current.AutoEllipsis=$true;$current.SetBounds(16,66,428,20)
+    $hint=New-Object Windows.Forms.Label;$hint.Text='この画面を閉じても校正は続きます。'+"`n"+'画面右下のアイコンから、もう一度開けます。';$hint.ForeColor=[Drawing.SystemColors]::GrayText;$hint.SetBounds(16,98,428,40)
+    $close=New-Object Windows.Forms.Button;$close.Text='画面を閉じて続ける';$close.SetBounds(16,148,200,32)
+    $cancel=New-Object Windows.Forms.Button;$cancel.Text='校正を中止';$cancel.SetBounds(304,148,140,32)
+    # 中止の確認は、別の窓を重ねず、この窓の下半分（説明とボタンの段）に出す。場所を固定しているので、ほかの行は動かない。
+    # 「校正を中止」と同じ場所には「校正を続ける」を置く（続けて2回押しても中止にならない）。
+    $confirm=New-Object Windows.Forms.Panel;$confirm.Visible=$false;$confirm.SetBounds(0,90,460,106)
+    $question=New-Object Windows.Forms.Label;$question.Text=$script:KoseiCancelConfirm;$question.SetBounds(16,8,428,40)
+    $stop=New-Object Windows.Forms.Button;$stop.Text='校正を中止する';$stop.SetBounds(16,58,200,32)
+    $keep=New-Object Windows.Forms.Button;$keep.Text='校正を続ける';$keep.SetBounds(304,58,140,32)
+    $confirm.Controls.AddRange(@($question,$stop,$keep))
+    foreach($label in @($heading,$target,$current,$hint,$question)){$label.UseCompatibleTextRendering=$false}
+    # 確認を出している間は、下に隠れるボタンへ Tab で移れないように、説明とボタンの段ごと入れ替える。
+    $setConfirm={
+        param([bool]$On)
+        $hint.Visible=!$On;$close.Visible=!$On;$cancel.Visible=!$On;$confirm.Visible=$On
+        if($On){$null=$keep.Focus()}else{$null=$close.Focus()}
+    }.GetNewClosure()
+    $keep.Add_Click({& $setConfirm $false}.GetNewClosure())
     $close.Add_Click({$form.Hide()}.GetNewClosure())
-    $form.Add_FormClosing({param($sender,$event) if(!$Shared.Finished){$event.Cancel=$true;$sender.Hide()}}.GetNewClosure())
+    $form.Add_FormClosing({param($sender,$event) if(!$Shared.Finished){$event.Cancel=$true;& $setConfirm $false;$sender.Hide()}}.GetNewClosure())
     $form.Add_Disposed({try{$headingFont.Dispose()}catch{}}.GetNewClosure())
-    $form.Controls.AddRange(@($heading,$target,$current,$hint,$close,$cancel));$form.AcceptButton=$close
-    return @{Form=$form;Heading=$heading;Target=$target;Current=$current;Cancel=$cancel;Close=$close}
+    $form.Controls.AddRange(@($confirm,$heading,$target,$current,$hint,$close,$cancel));$form.AcceptButton=$close
+    return @{Form=$form;Heading=$heading;Target=$target;Current=$current;Cancel=$cancel;Close=$close;Confirm=$confirm;SetConfirm=$setConfirm;Stop=$stop}
 }
 
 function ConvertTo-KoseiTrayText {
@@ -156,10 +180,13 @@ function New-KoseiTrayContext {
     $cancel=$menu.Items.Add('中止')
     # GetNewClosure の中からは、グローバル以外の関数を名前で呼べない（入口が & で入れ子に呼ばれるため）。参照を取っておく。
     $dialog=${function:Show-KoseiDesktopDialog};$confirm=$script:KoseiCancelConfirm;$asking=@{Active=$false}
+    # 進み具合の窓があるときは、その窓の中で確かめる（Invoke-KoseiDesktopWorker が入れる）。窓が無いときだけ確認の窓を出す。
+    $inline=@{Ask=$null}
     $progressItem.Add_Click({$Shared.ShowStatusWindow=$true}.GetNewClosure())
     $show.Add_Click({$Shared.ShowCopilot=$true}.GetNewClosure())
     $cancel.Add_Click({
         if($asking.Active -or $Shared.CancelRequested -or $Shared.Finished){return}
+        if($inline.Ask){& $inline.Ask;return}
         $asking.Active=$true
         try {
             if((& $dialog $confirm 'YesNo' 'Question') -eq 'Yes' -and !$Shared.Finished){
@@ -173,7 +200,7 @@ function New-KoseiTrayContext {
     $tray.Icon=[Drawing.SystemIcons]::Application
     $tray.ContextMenuStrip=$menu;$tray.Text=ConvertTo-KoseiTrayText '準備中';$tray.Visible=$true
     $tray.Add_DoubleClick({$Shared.ShowStatusWindow=$true}.GetNewClosure())
-    return @{Context=$context;Menu=$menu;StatusItem=$status;ProgressItem=$progressItem;ShowItem=$show;CancelItem=$cancel;Tray=$tray}
+    return @{Context=$context;Menu=$menu;StatusItem=$status;ProgressItem=$progressItem;ShowItem=$show;CancelItem=$cancel;Tray=$tray;InlineConfirm=$inline}
 }
 
 function Invoke-KoseiDesktopWorker {
@@ -184,22 +211,32 @@ function Invoke-KoseiDesktopWorker {
     $statusUi=$null
     if($StatusWindow){
         $statusUi=New-KoseiDropStatusForm $Shared;$ui.StatusForm=$statusUi.Form
-        # 画面の「校正を中止」は、トレイの「中止」と同じ確認・同じ動きにする。
+        # 画面の「校正を中止」とトレイの「中止」は、どちらもこの窓の中の確認を出す。
         $trayCancel=$ui.CancelItem;$statusUi.Cancel.Add_Click({$trayCancel.PerformClick()}.GetNewClosure())
+        $ui.InlineConfirm.Ask={
+            $statusUi.Form.Show();$statusUi.Form.WindowState='Normal';$statusUi.Form.Activate()
+            & $statusUi.SetConfirm $true
+        }.GetNewClosure()
+        $statusUi.Stop.Add_Click({
+            & $statusUi.SetConfirm $false
+            if($Shared.CancelRequested -or $Shared.Finished){return}
+            $Shared.CancelRequested=$true;$trayCancel.Enabled=$false;$statusUi.Cancel.Enabled=$false
+            $Shared.Status='中止しています'
+        }.GetNewClosure())
         if($ShowStatusAtStart){$Shared.ShowStatusWindow=$true}
     }else{$ui.ProgressItem.Visible=$false}
     $progress=$null;$progressLabel=$null
     if($ProgressTitle){
         $ui.Tray.Visible=$false
         $progress=New-Object Windows.Forms.Form
-        $progress.Text=$ProgressTitle;$progress.TopMost=$true
+        $progress.Text=$ProgressTitle;$progress.TopMost=$true;$progress.Font=Get-KoseiUiFont
         $progress.ClientSize=New-Object Drawing.Size(500,155);$progress.FormBorderStyle='FixedDialog';$progress.MaximizeBox=$false;$progress.MinimizeBox=$false
         # 画面の中央に出すと、サインイン用に開く Edge の入力欄に重なる。右下の隅に置く。
         $area=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
         $left=[Math]::Max([int]$area.Left,[int]($area.Right-$progress.Width-16));$top=[Math]::Max([int]$area.Top,[int]($area.Bottom-$progress.Height-16))
         $progress.StartPosition='Manual';$progress.Location=New-Object Drawing.Point($left,$top)
-        $progressLabel=New-Object Windows.Forms.Label;$progressLabel.SetBounds(20,20,460,80)
-        $progressCancel=New-Object Windows.Forms.Button;$progressCancel.Text='キャンセル';$progressCancel.SetBounds(360,110,120,28)
+        $progressLabel=New-Object Windows.Forms.Label;$progressLabel.UseCompatibleTextRendering=$false;$progressLabel.SetBounds(20,20,460,80)
+        $progressCancel=New-Object Windows.Forms.Button;$progressCancel.Text='セットアップを中止';$progressCancel.SetBounds(330,107,150,32)
         $progressCancel.Add_Click({$Shared.CancelRequested=$true;$progressCancel.Enabled=$false}.GetNewClosure())
         $progress.Add_FormClosing({param($sender,$event) if(!$Shared.Finished){$event.Cancel=$true;$Shared.CancelRequested=$true;$progressCancel.Enabled=$false}}.GetNewClosure())
         $progress.Controls.AddRange(@($progressLabel,$progressCancel));$progress.Show()
@@ -240,7 +277,7 @@ function Invoke-KoseiDesktopWorker {
                         $targetLine='対象：'+[string]$Shared.TargetName
                         if($statusUi.Target.Text -ne $targetLine){$statusUi.Target.Text=$targetLine}
                     }
-                    if($Shared.CancelRequested){$statusUi.Cancel.Enabled=$false}
+                    if($Shared.CancelRequested){$statusUi.Cancel.Enabled=$false;if($statusUi.Confirm.Visible){& $statusUi.SetConfirm $false}}
                     if($Shared.ShowStatusWindow){$Shared.ShowStatusWindow=$false;$statusUi.Form.Show();$statusUi.Form.WindowState='Normal';$statusUi.Form.Activate()}
                 }
                 $notifSeq=[int]$Shared.NotificationSeq
@@ -253,7 +290,11 @@ function Invoke-KoseiDesktopWorker {
                 }
                 if($Shared.RoleChoice){
                     $names=@($Shared.RoleChoice);$Shared.RoleChoice=$null
+                    # 選ぶ窓を進み具合の窓に重ねない（選び終わったら戻す）。
+                    $reopen=$statusUi -and $statusUi.Form.Visible
+                    if($reopen){$statusUi.Form.Hide()}
                     $Shared.Answer=& $roleChoice $names
+                    if($reopen){$statusUi.Form.Show()}
                 }
                 if($async.IsCompleted){
                     $state.Ended=$true
@@ -311,12 +352,12 @@ function Show-KoseiSetupChoice {
     $form=New-Object Windows.Forms.Form
     $choice=@{Value='Cancel'}
     try {
-        $form.Text='PDF校正アシスト：「送る」への登録';$form.TopMost=$true;$form.StartPosition='CenterScreen'
-        $form.ClientSize=New-Object Drawing.Size(510,130);$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
-        $label=New-Object Windows.Forms.Label;$label.Text='「送る」には登録済みです。サインインをやり直すときや、共有フォルダの場所が変わったときは「登録し直す」を押してください。';$label.SetBounds(20,14,470,48);$form.Controls.Add($label)
-        $options=@(@('登録し直す','Register'),@('「送る」から削除する','Remove'),@('キャンセル','Cancel'))
+        $form.Font=Get-KoseiUiFont;$form.Text='PDF校正アシスト：「送る」への登録';$form.TopMost=$true;$form.StartPosition='CenterScreen'
+        $form.ClientSize=New-Object Drawing.Size(510,100);$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
+        $label=New-Object Windows.Forms.Label;$label.UseCompatibleTextRendering=$false;$label.Text='「送る」に登録済みです。サインインもやり直すときは、登録し直してください。';$label.SetBounds(20,16,470,24);$form.Controls.Add($label)
+        $options=@(@('登録し直す','Register'),@('「送る」から削除する','Remove'),@('登録をそのままにする','Cancel'))
         for($i=0;$i -lt $options.Count;$i++){
-            $button=New-Object Windows.Forms.Button;$button.Text=$options[$i][0];$button.SetBounds((20+$i*160),80,150,30)
+            $button=New-Object Windows.Forms.Button;$button.Text=$options[$i][0];$button.SetBounds((20+$i*160),52,150,32)
             $value=$options[$i][1]
             $button.Add_Click({$choice.Value=$value;$form.Close()}.GetNewClosure());$form.Controls.Add($button)
         }

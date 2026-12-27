@@ -225,6 +225,25 @@ const typoReply = packet => JSON.stringify({ packet_id: packet.packet_id, checke
   assert.match(engine.getStatus().last_error, /準備ができていません/); assert.ok(engine.getFindings().length); assert.ok(engine.getPackets().every(item => item.status === 'error')); assert.equal(engine.getCoverage().isPartial, true);
   engine.destroy();
 }
+// 検算・原文照合・AI が同じ合計を指摘。AI が取り込み時に棄却されていないことも確認する。
+{
+  const replies = packet => {
+    const line = packet.text.split('\n').find(text => /^Total\b/.test(text.trim()));
+    if (!line) return;
+    return JSON.stringify({ packet_id: packet.packet_id, checked_pages_all: true, findings: [
+      { page: 1, severity: 'high', category: 'logic', issue_summary: '合計が原文と異なります', quote: line.trim(), suggestion: '合計を確認する', suggestion_kind: 'action', reason: '内訳の合計と一致しません。' },
+    ] });
+  };
+  const { engine } = open(fakeServer({ replies }));
+  await engine.loadTargetText('This table shows the estimated training costs.\n\nItem\tAmount\nA\t150,000\nB\t80,000\nC\t20,000\nTotal\t260,000', 'target.txt');
+  await engine.addReferenceText('研修にかかる費用を報告します。\n\n項目\t金額\nA\t150,000\nB\t80,000\nC\t20,000\n合計\t250,000', 'source.txt');
+  await engine.startReview('standard'); await done(engine);
+  assert.equal(engine.getStatus().last_error, '');
+  assert.ok(engine.getPackets().some(packet => packet.findings_count === 1));
+  const findings = engine.getFindings();
+  assert.deepEqual(findings.map(f => [f.source, f.category, f.reference_quote]), [['local', 'sum_mismatch', '合計 | 250,000']]);
+  engine.destroy();
+}
 // ---- 検算と同じ誤りを AI も返す: 1件にまとめ、作り直しを頼む内部向けの文を出さない ----
 {
   const source = '開催日は2026年12月25日（木）です。申込は2026年12月24日（木）までに確認しまた(必須)\n\n品目\t4月\t5月\n資材\t500\t300\n運送\t700\t400\n合計\t1,250\t700\n';
@@ -259,6 +278,12 @@ const typoReply = packet => JSON.stringify({ packet_id: packet.packet_id, checke
   const local = { source: 'local', page: 1, block_id: 'u1-t1', cell_address: '', category: 'sum_mismatch', issue_summary: '「合計」（4月）が内訳の合計と合いません', quote: '合計 | 1,250 | 700', stated_value: '1,250' };
   const ai = { source: 'ai', page: 1, block_id: 'u1-t1', cell_address: '', category: 'logic', issue_summary: '合計が内訳と合いません', quote: '合計 1,250 700', suggestion: '', reason: '1,200 のはずが 1,250 です。' };
   assert.equal(isSameClaim(local, ai), true);
+  const paired = { ...local, reference_quote: 'Total | 1,200 | 700' };
+  const numeric = { ...ai, category: 'number_mismatch', issue_summary: '数値が原文と違います' };
+  assert.equal(isSameClaim(paired, numeric), true);
+  assert.equal(isSameClaim(paired, { ...numeric, reason: '700 が違います' }), false);
+  assert.equal(isSameClaim(paired, { ...numeric, block_id: 'u1-t2' }), false);
+  assert.equal(isSameClaim({ ...paired, cell_address: 'B4' }, { ...numeric, cell_address: 'C4' }), false);
   for (const [why, change] of Object.entries({ 別のページ: { page: 2 }, 別の列: { reason: '内訳は 750 ですが 700 です。' }, 別の主旨: { issue_summary: '用語が不統一です', reason: '「合致」とします。' }, 別の値: { quote: '合計 700', reason: '' }, 訳し漏れ: { category: 'omission' } })) assert.equal(isSameClaim(local, { ...ai, ...change }), false, why);
   const day = { source: 'local', page: 1, category: 'date_weekday_mismatch', issue_summary: '2026年12月25日 は金曜日です', quote: '2026年12月25日（木）' };
   assert.equal(isSameClaim(day, { ...ai, issue_summary: '曜日の誤り', quote: '12月25日（木）に開催', reason: '' }), true);

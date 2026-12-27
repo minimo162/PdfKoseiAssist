@@ -41,10 +41,18 @@ for (const name of ['指摘レポート.html', '指摘.json', '指摘.csv', '確
 assert.deepEqual(JSON.parse(text('_data/確認状況.json')).statuses, { F2: 'resolved' });
 assert.equal(JSON.parse(text('_data/指摘.json')).findings.length, 2);
 
+const appIcon = readFileSync(new URL('../index.html', import.meta.url), 'utf8').match(/<link rel="icon" href="([^"]+)">/)[1];
 for (const html of [text('_data/指摘レポート.html'), await buildStandaloneReportHtml(source, assets)]) {
   assert(!html.includes(hostile), '文書の中身が HTML として動かない');
   assert.match(html, /<meta http-equiv="X-UA-Compatible" content="IE=edge">/);
   assert.doesNotMatch(html, /<script[^>]+src="https?:|<link[^>]+href="https?:/, '外部の部品を読み込まない');
+  // 印は HTML の中に持つ。無いと、ブラウザが /favicon.ico を探して 404 になる。
+  const icons = html.slice(0, html.indexOf('</head>')).match(/<link[^>]+rel="icon"[^>]*>/g) || [];
+  assert.equal(icons.length, 1, 'ファビコンは1つ');
+  const href = icons[0].match(/href="([^"]*)"/)[1];
+  assert.match(href, /^data:image\/svg\+xml,/, 'ファビコンを外から読み込まない');
+  assert.equal(href, appIcon, 'アプリ本体と同じ印');
+  assert.doesNotMatch(decodeURIComponent(href).replace("xmlns='http://www.w3.org/2000/svg'", ''), /https?:|url\(|href/, '印の中にも外部の参照がない');
   const embedded = JSON.parse(html.match(/<script type="application\/json" id="report-data">([\s\S]*?)<\/script>/)[1]);
   assert.equal(embedded.findings[1].issue_summary, hostile);
 }

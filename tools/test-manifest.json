@@ -43,6 +43,11 @@
       "timeout_seconds": 120
     },
     {
+      "path": "app/_app/tools/Test-ReportMarkStatus.mjs",
+      "suite": "headless-integration",
+      "timeout_seconds": 120
+    },
+    {
       "path": "app/_app/tools/Test-CopilotSendBoundary.ps1",
       "suite": "fast"
     },
@@ -579,6 +584,7 @@
     },
     {"path":"app/_app/tools/Test-MultiFormatAndLocalChecks.mjs","suite":"fast","timeout_seconds":90},
     {"path":"app/_app/tools/Test-FailClosedMaskingAllFormats.mjs","suite":"fast","timeout_seconds":120},
+    {"path":"app/_app/tools/Test-FalsePositiveGuards.mjs","suite":"fast","timeout_seconds":60},
     {"path":"app/_app/tools/Test-SerialPlanner.mjs","suite":"fast","timeout_seconds":60},
     {"path":"app/_app/tools/Test-EngineController.mjs","suite":"fast","timeout_seconds":90},
     {"path":"app/_app/tools/Test-AttachmentChipMatch.mjs","suite":"fast"},

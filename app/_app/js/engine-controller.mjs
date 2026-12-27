@@ -38,7 +38,12 @@ export function isSameClaim(local, ai) {
     return extractDates(ai.quote).some(a => dates.some(b => a.month === b.month && a.day === b.day && (!a.year || !b.year || a.year === b.year)));
   }
   const [value] = numbersOf(local.stated_value);
-  if (!CLAIM_TOPICS[local.category]?.test(claim) || value === undefined) return false;
+  // 原文照合も兼ねる合計なら、AI が「合計」と書かず数値の相違として返すこともある。
+  const pairedSum = local.category === 'sum_mismatch' && local.reference_quote;
+  if (pairedSum && local.block_id && ai.block_id && local.block_id !== ai.block_id) return false;
+  if (pairedSum && local.cell_address && ai.cell_address && local.cell_address !== ai.cell_address) return false;
+  const numericClaim = pairedSum && (ai.category === 'number_mismatch' || CLAIM_TOPICS.unit_conversion_mismatch.test(claim));
+  if ((!numericClaim && !CLAIM_TOPICS[local.category]?.test(claim)) || value === undefined) return false;
   if (local.cell_address && local.cell_address === ai.cell_address) return true;
   const a = squeeze(local.quote), b = squeeze(ai.quote), quoted = numbersOf(ai.quote), told = numbersOf(explained);
   if (!b || !(a.includes(b) || b.includes(a) || (local.block_id && local.block_id === ai.block_id))) return false;

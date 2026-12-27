@@ -1,7 +1,7 @@
 // PDF・Word・Excel・CSV・PowerPoint・テキストを、同じ形（NormalizedDocument）へ読み込む。
 // DOM に依存しない。ブラウザーの ES Module と Node（単体テスト）の両方で動く。外部へは何も送らない。
 import {
-  reconstructTextContentDetailed, collectRepeatedMarginaliaSignatures, applyRepeatedMarginaliaSignatures,
+  reconstructTextContentDetailed,
   extractTablesFromTextContent,
 } from './pdf-text-reconstruct.mjs';
 
@@ -249,11 +249,13 @@ function finishUnit(unit) {
       blockId: block.table ? `u${unit.unitNumber}-t${++table}` : `u${unit.unitNumber}-b${++paragraph}`,
       type: block.type || 'paragraph', headingLevel: block.headingLevel || 0, text: clean(block.text ?? '').trim(), table: block.table || null, bbox: block.bbox || null,
     };
+    if (block.running) { out.running = true; if (block.runningKey) out.runningKey = block.runningKey; }
     if (out.table) out.text = tableToText(out.table);
     return out;
   }).filter(block => block.text);
   return {
     unitNumber: unit.unitNumber, unitLabel: unit.unitLabel, sheetName: unit.sheetName || '',
+    ...(unit.checkText == null ? {} : { checkText: unit.checkText, wrappedHyphens: unit.wrappedHyphens }),
     plainText: clean(unit.plainText ?? blocksToText(blocks)).trim(), blocks,
     isImageOnly: Boolean(unit.isImageOnly), hidden: Boolean(unit.hidden), extractionWarnings: unit.extractionWarnings || [],
   };
@@ -261,7 +263,7 @@ function finishUnit(unit) {
 async function finishDocument({ bytes, fileName, format, unitKind, units, uncheckedReasons = [], pdfContext = null }) {
   const finished = units.map(finishUnit);
   const sha256 = await sha256Hex(bytes);
-  const text = finished.map(unit => unit.plainText).join('\n');
+  const text = finished.map(unit => unit.checkText || unit.plainText).join('\n');
   const language = detectLanguage(text.length > 60000 ? text.slice(0, 60000) : text);
   for (const unit of finished) {
     if (unit.isImageOnly) uncheckedReasons.push({ unitNumber: unit.unitNumber, label: unit.unitLabel, reason: '画像だけのため、文字を読み取れませんでした。' });
@@ -337,8 +339,95 @@ function paragraphsFromLines(lines, bodyHeight, footnoteZone) {
   flush();
   return out;
 }
+function runningKeysOf(text, number) {
+  const s = String(text || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+  // 連番候補は数字を1か所だけ置き換え、分母や他の数値、ページ番号との差をキーに残す。
+  const sequence = match => JSON.stringify([s.slice(0, match.index), Number(match[0]) - number, s.slice(match.index + match[0].length)]);
+  if (isPageNumberOnly(s)) return [sequence(s.match(/\d+/))];
+  const first = s.match(/\d+/);
+  const last = s.match(/\b\d{1,4}(?=\s*(?:\/|of)\s*\d+$|$)/);
+  const keys = [JSON.stringify([s])];
+  if (first && /^(?:p(?:age)?\.?\s*)?\d{1,4}\b/.test(s)) keys.push(sequence(first));
+  if (last && last.index !== 0 && !/\d\s*(?:\/|of)\s*$/.test(s.slice(0, last.index))) keys.push(sequence(last));
+  return keys;
+}
+/** 「3」「1 / 3」「- 3 -」「Page 1 of 3」「3ページ」。文言を1つも含まないものだけ。 */
+export const isPageNumberOnly = text => { const s = String(text || '').normalize('NFKC').trim(); return /\d/.test(s) && /^(?:[-–—|/.()\s\d]|pages?|p\.?(?=\s*\d)|of|ページ|頁|全)+$/i.test(s) && (s.match(/\d+/g) || []).every(n => n.length <= 4) && s.match(/\d+/g).length <= 2; };
+/** 3ページ以上で反復する欄外の行だけを running にする。反復しない行は、元のブロックのまま（折り返しを切らない）。 */
+export function markRunningLines(pages) {
+  const marginal = block => /^marginal-(?:header|footer)$/.test(block.role), counts = new Map(), bump = key => counts.set(key, (counts.get(key) || 0) + 1);
+  const candidates = new Map();
+  for (const { layout, number } of pages) {
+    const found = new Set();
+    for (const block of layout.blocks.filter(marginal)) for (const line of block.lines) {
+      const keys = runningKeysOf(line.text, number);
+      candidates.set(line, keys);
+      for (const key of keys) found.add(block.role + '|' + key);
+    }
+    found.forEach(bump);
+  }
+  for (const { layout, content } of pages) {
+    let tabled = null, changed = false;
+    const inTable = line => line.sourceItemIds.filter(id => content.items[id]?.str?.trim()).every(id => (tabled ||= new Set(extractTablesFromTextContent(content).flatMap(table => [...table.itemIndexes]))).has(id));
+    layout.blocks = layout.blocks.flatMap(block => {
+      if (!marginal(block)) return [block];
+      const runningKeyOf = line => candidates.get(line).find(key => counts.get(block.role + '|' + key) >= 3);
+      const isFolio = line => isPageNumberOnly(line.text) && !!runningKeyOf(line);
+      const isRunning = line => {
+        if (isFolio(line)) return true;
+        if (!runningKeyOf(line)) return false;
+        // 同じ高さに2つ以上並んで表に組まれている行は、続き表の見出しや明細。欄外の文言として外さない。
+        const row = block.lines.filter(other => Math.abs(other.bbox.y - line.bbox.y) <= (line.bbox.height || 8) / 2);
+        return row.some(isFolio) || !(row.length + line.sourceItemIds.length > 2 && row.every(inTable));
+      };
+      const flags = block.lines.map(isRunning);
+      if (!flags.some(Boolean)) return [block];
+      changed = true;
+      const runs = [];
+      block.lines.forEach((line, i) => { const last = runs.at(-1); if (last && !flags[i] && !last.running) last.lines.push(line); else runs.push({ running: flags[i], lines: [line] }); });
+      return runs.map(({ running, lines }) => ({ ...block, role: running ? block.role.replace('marginal-', 'running-') : block.role, lines, text: lines.map(line => line.text).join('\n'), sourceItemIds: lines.flatMap(line => line.sourceItemIds), runningKey: running && !isPageNumberOnly(lines[0].text) ? runningKeyOf(lines[0]) : '' }));
+    });
+    layout.promptText = changed ? layout.blocks.filter(block => !block.role?.startsWith('running-')).map(block => block.text).filter(Boolean).join('\n\n').trim() : layout.text;
+  }
+}
+/** 反復する欄外の文言を、確認する範囲の中で最初に出る1か所にだけ戻した写し。2回目以降とページ番号は running のまま。 */
+export function withRunningOnce(document, numbers = null) {
+  if (!document.units.some(unit => unit.blocks.some(block => block.runningKey))) return document;
+  const seen = new Set();
+  return { ...document, units: document.units.map(unit => {
+    if (numbers && !numbers.has(unit.unitNumber)) return unit;
+    const fresh = unit.blocks.filter(block => block.running && block.runningKey && !seen.has(block.runningKey) && seen.add(block.runningKey));
+    if (!fresh.length) return unit;
+    // 末尾に足すので、wrappedHyphens の位置は変わらない。
+    return { ...unit, checkText: [unit.checkText ?? unit.plainText, ...fresh.map(block => block.text)].filter(Boolean).join('\n\n'), blocks: unit.blocks.map(block => (fresh.includes(block) ? { ...block, running: false } : block)) };
+  }) };
+}
+// 行中の実例だけを辞書にする。どちらとも決められない場合は印刷されたハイフンを保つ。
+export function preparePdfCheckText(layouts) {
+  const wrap = /\b([A-Za-z]*[a-z])-[ \t]*\n\s*([a-z][A-Za-z]*)\b/g;
+  const words = new Set();
+  for (const layout of layouts) {
+    layout.checkText = clean(layout.promptText ?? layout.text).trim();
+    for (const word of layout.checkText.replace(wrap, ' ').match(/[A-Za-z]+(?:-[A-Za-z]+)*/g) || []) words.add(word.toLowerCase());
+  }
+  for (const layout of layouts) {
+    let removed = 0;
+    layout.wrappedHyphens = [];
+    layout.checkText = layout.checkText.replace(wrap, (raw, left, right, offset) => {
+      const joined = left + right, dashed = left + '-' + right;
+      const form = words.has(joined.toLowerCase()) && !words.has(dashed.toLowerCase()) ? joined : dashed;
+      const start = offset - removed;
+      layout.wrappedHyphens.push({ start, end: start + form.length, joined, dashed });
+      removed += raw.length - form.length;
+      return form;
+    });
+  }
+}
+
 function pdfUnit({ number, layout, content, warning }) {
-  const tables = extractTablesFromTextContent(content).map(item => ({ ...item, table: { title: item.title, rows: item.rows.map(row => row.map(cell => makeCell(cell.row, cell.col, cell.text, { colSpan: cell.colSpan }))) } }));
+  const runningIds = new Set(layout.blocks.filter(block => block.role?.startsWith('running-')).flatMap(block => block.lines.flatMap(line => line.sourceItemIds)));
+  const body = runningIds.size ? { ...content, items: content.items.map((item, i) => runningIds.has(i) ? { ...item, str: '' } : item) } : content;
+  const tables = extractTablesFromTextContent(body).map(item => ({ ...item, table: { title: item.title, rows: item.rows.map(row => row.map(cell => makeCell(cell.row, cell.col, cell.text, { colSpan: cell.colSpan }))) } }));
   const inTable = new Map();
   tables.forEach((table, index) => table.itemIndexes.forEach(item => inTable.set(item, index)));
   const heights = layout.blocks.flatMap(block => block.lines).map(line => line.bbox?.height || 0).filter(Boolean).sort((a, b) => a - b);
@@ -349,7 +438,10 @@ function pdfUnit({ number, layout, content, warning }) {
     const marginal = /-(header|footer)$/.exec(block.role)?.[1];
     let pending = [];
     const flush = () => {
-      for (const item of paragraphsFromLines(pending, bodyHeight, marginal === 'footer')) blocks.push(marginal && item.type !== 'footnote' ? { ...item, type: marginal, headingLevel: 0 } : item);
+      for (const item of paragraphsFromLines(pending, bodyHeight, marginal === 'footer')) blocks.push({
+        ...item, ...(marginal && item.type !== 'footnote' ? { type: marginal, headingLevel: 0 } : {}),
+        running: block.role?.startsWith('running-'), runningKey: block.runningKey || '',
+      });
       pending = [];
     };
     for (const line of block.lines) {
@@ -362,7 +454,7 @@ function pdfUnit({ number, layout, content, warning }) {
   tables.forEach((_, index) => emit(index));
   const plain = layout.text || '';
   return {
-    unitNumber: number, unitLabel: `${number}ページ`, blocks, plainText: plain,
+    unitNumber: number, unitLabel: `${number}ページ`, blocks, plainText: plain, checkText: layout.checkText, wrappedHyphens: layout.wrappedHyphens,
     isImageOnly: !warning && !tables.length && plain.replace(/[\s\d\-–—./|]/g, '').length < 2,
     extractionWarnings: warning ? [warning] : (layout.warnings || []).some(item => /^degraded/.test(item)) ? ['文字が多すぎるため、このページの一部を読み取れませんでした。'] : [],
   };
@@ -394,8 +486,8 @@ async function loadPdf(bytes, fileName) {
       pages.push({ number, content: { items: [] }, warning: 'このページの文字を読み取れませんでした。', layout: { text: '', blocks: [], warnings: [] } });
     }
   }
-  const layouts = pages.map(page => page.layout);
-  applyRepeatedMarginaliaSignatures(layouts, collectRepeatedMarginaliaSignatures(layouts));
+  markRunningLines(pages);
+  preparePdfCheckText(pages.map(page => page.layout));
   return finishDocument({ bytes, fileName, format: 'pdf', unitKind: 'page', units: pages.map(pdfUnit), pdfContext: pdf });
 }
 

@@ -1,6 +1,6 @@
 // 端末の中だけで行う検算・日付・表記の確認。通信はしない。伏字にする前の NormalizedDocument を読む。
 // 方針: 計算の前提（どの行を足すか、どの列が前期か）を言い切れないときは指摘しない。
-import { normalizeCjkVariants, parseNumericText } from './doc-loaders.mjs';
+import { normalizeCjkVariants, parseNumericText, withRunningOnce } from './doc-loaders.mjs';
 import { yearStarts } from './number-mask.mjs';
 import {
   detectNumberOfAgreementCandidate, findUnbalancedBrackets, findRepeatedWords, findSpellingVariants, findNumberingIssues,
@@ -48,7 +48,7 @@ function makeFinding(type, { unit, block = null, cell = null, severity = 'high',
 }
 
 // ---- 表の読み取り -------------------------------------------------------------
-const RATE_HEADER = /率|割合|比$|比率|平均|単価|構成比|シェア|利回り|順位|倍率|[%％]|\bavg\b|average|\brate\b|ratio|margin|per\s|price|share\b|yoy|\bpct\b/i;
+const RATE_HEADER = /率|割合|比(?:$|[（(])|比率|平均|単価|構成比|シェア|利回り|順位|倍率|[%％]|\bavg\b|average|\brate\b|ratio|margin|per\s|price|share\b|yoy|\bpct\b/i;
 const CODE_HEADER = /コード|番号|^no\.?$|^#$|\bid\b|\bcode\b|年月日|日付|^年$|\bdate\b|電話|郵便/i;
 const QUANTITY_HEADER = /数量|個数|人数|工数|時間数|\bqty\b|quantity|hours/i, UNIT_PRICE_HEADER = /単価|unit\s*price|\bprice\b|\brate\b/i, AMOUNT_HEADER = /金額|小計|合計|amount|subtotal|total/i;
 const PARTIAL_TABLE = /主な|主要|抜粋|一部|上位|ベスト|\btop\s*\d|major|selected|excerpt/i;
@@ -155,20 +155,27 @@ function sumFinding({ unit, table, row, cell, total, result, axis, label, header
     summary: small ? `「${label}」が内訳の合計と最小桁で1だけ違います（端数処理による差の可能性）` : `「${label}」${header ? `（${header}）` : ''}が内訳の合計と合いません`,
     quote: rowQuote(row, cell), suggestion: `正しい合計を確かめる（計算では ${shown(result.best.total)}）`, kind: 'action',
     reason: `${axis}の検算: ${describeSum(result.best, decimals, result.unit)}。記載は ${shown(total.value)} で、差は ${shown(diff)} です。${small ? '四捨五入や切り捨てによる差かもしれません。' : ''}${uncertain ? '表に載っていない内訳がある可能性もあります。' : ''}${formulaNote}`,
-    key: `${axis}|${cell.row}:${cell.col}`,
+    key: `${table.block.blockId}|${axis}|${cell.row}:${cell.col}`,
   });
 }
-function checkSums(unit, table, stats) {
+function checkSums(unit, table, stats, sumsByCell) {
   const findings = [];
   // 百万円単位や小数の表は、端数処理の差が出るのが普通なので最小桁の差を指摘しない。
   const rounded = /百万円|億円|千円|million|billion|thousand|四捨五入|切り?捨て|端数|単位未満/i.test(`${table.text} ${[...table.headerOf.values()].join(' ')} ${table.headers.map(row => row.cells.map(cell => cell.text).join(' ')).join(' ')}`);
-  const usable = col => { const header = table.headerOf.get(col) || ''; return !RATE_HEADER.test(header) && !CODE_HEADER.test(header); };
+  const usable = col => { const header = table.headerOf.get(col) || ''; return !RATE_HEADER.test(header) && !CODE_HEADER.test(header) && !nonAdditiveRow(header); };
   const report = (checked, make) => {
     const failed = checked.filter(item => !item.result.ok), passed = checked.length - failed.length;
     const none = checked.length >= 2 && !passed;
     if (none && (checked.length >= 3 || PARTIAL_TABLE.test(table.text))) return;
-    for (const item of failed) findings.push(make(item, none));
-    for (const item of checked) if (item.result.rounding && !rounded && !item.decimals) findings.push(make(item, false));
+    const add = (item, uncertain) => {
+      const finding = make(item, uncertain);
+      findings.push(finding);
+      // readTable は行を組み直してもセル自体は共有する。住所がなく同じ値が並ぶ表でも列を区別できる。
+      if (!sumsByCell.has(item.cell)) sumsByCell.set(item.cell, []);
+      sumsByCell.get(item.cell).push({ finding, expected: item.result.best.total });
+    };
+    for (const item of failed) add(item, none);
+    for (const item of checked) if (item.result.rounding && !rounded && !item.decimals) add(item, false);
   };
   if (!PARTIAL_TABLE.test(table.text)) {
     table.data.forEach((row, index) => {
@@ -227,6 +234,7 @@ function checkSums(unit, table, stats) {
     if (parts.length < 2) continue;
     const checked = [];
     for (const row of table.data) {
+      if (row.labels.some(nonAdditiveRow)) continue;
       const total = row.numbers.get(col), cell = row.byColumn.get(col);
       if (!total || total.percent) continue;
       const items = parts.map(other => ({ number: row.numbers.get(other), kind: totalKind(table.headerOf.get(other) || ''), source: row.byColumn.get(other) }));
@@ -293,9 +301,11 @@ function checkRates(unit, table, stats) {
         // Excel で % 書式でない 0.052 のような値は、率として読む。
         const candidates = stated.percent || !row.byColumn.get(col).address || Math.abs(stated.value) >= 1 ? [stated] : [{ ...stated, value: stated.value * 100, decimals: Math.max(0, stated.decimals - 2) }, stated];
         const change = (b.value - a.value) / a.value * 100, ratio = b.value / a.value * 100;
-        const ok = candidates.some(item => [change, ratio].some(value => Math.abs(value - item.value) <= rateTolerance(item, a, b)));
+        // 「減少率」は減った量を正で記載する表もある。
+        const decrease = /減少率/.test(table.headerOf.get(col)) && change < 0;
+        const ok = candidates.some(item => (decrease ? [change, -change] : [change, ratio]).some(value => Math.abs(value - item.value) <= rateTolerance(item, a, b)));
         const asRatio = /比$|比率|達成率/.test(compact(table.headerOf.get(col))) && Math.abs(ratio - stated.value) < Math.abs(change - stated.value);
-        return { row, a, b, stated: candidates[0], ok, expected: asRatio ? ratio : change, formula: asRatio ? `${comma(b.value, b.decimals)} ÷ ${comma(a.value, a.decimals)}` : `(${comma(b.value, b.decimals)} − ${comma(a.value, a.decimals)}) ÷ ${comma(a.value, a.decimals)}` };
+        return { row, a, b, stated: candidates[0], ok, expected: asRatio ? ratio : decrease ? -change : change, formula: decrease ? '減少額 ÷ 元の値' : asRatio ? `${comma(b.value, b.decimals)} ÷ ${comma(a.value, a.decimals)}` : `(${comma(b.value, b.decimals)} − ${comma(a.value, a.decimals)}) ÷ ${comma(a.value, a.decimals)}` };
       }
       if (stated.percent) return null;
       return { row, a, b, stated, ok: near(b.value - a.value, stated.value, Math.max(a.unit, b.unit, stated.unit)), expected: b.value - a.value, formula: `${comma(b.value, b.decimals)} − ${comma(a.value, a.decimals)}` };
@@ -317,7 +327,7 @@ function checkRates(unit, table, stats) {
   // 構成比の内訳は 100% になる。
   for (const col of table.columns.filter(other => /構成比|構成割合|内訳比|share\s*of\s*total|%\s*of\s*(?:the\s*)?total|composition/i.test(table.headerOf.get(other) || ''))) {
     const rows = table.data.filter(row => row.numbers.get(col)), leaves = rows.filter(row => !row.kind && !/^(?:うち|内)/.test(row.label)), total = rows.find(row => row.kind === 'total' || row.kind === 'grand');
-    const scale = rows.every(row => Math.abs(row.numbers.get(col).value) <= 1.0001) && rows.some(row => row.byColumn.get(col).address) ? 100 : 1;
+    const scale = rows.every(row => !row.numbers.get(col).percent && Math.abs(row.numbers.get(col).value) <= 1.0001) && rows.some(row => row.byColumn.get(col).address) ? 100 : 1;
     const sum = leaves.reduce((n, row) => n + row.numbers.get(col).value * scale, 0), step = 10 ** -Math.max(0, ...leaves.map(row => row.numbers.get(col).decimals));
     if (leaves.length < 2 || rows.some(row => row.kind === 'sub') || PARTIAL_TABLE.test(table.text) || !(total && near(total.numbers.get(col).value * scale, 100, 0.5)) && !(sum > 90 && sum < 110)) continue;
     stats.numbers += leaves.length;
@@ -577,6 +587,28 @@ const tableUnit = table => captionUnit(`${table.block.table.title} ${table.heade
 // ---- 同じ項目の値の食い違い ---------------------------------------------------------
 const GENERIC_LABEL = /^(?:合計|総計|小計|計|その他|備考|項目|区分|金額|数量|件数|total|subtotal|other|others|item|amount|note)s?$/i;
 const metricKey = text => compact(text).replace(/^(?:当社の|当期の|今期の|連結)/, '').replace(/[（(].*?[)）]/g, '').replace(/^[・■●\-*]+/, '');
+// 値の主体・範囲。項目名に直接かかる修飾（「子会社の」「東京支店における」）だけを読む。文中に出ただけの語は使わない。
+const NEUTRAL_SCOPE = /^(?:当社|弊社|当行|(?:当社)?グループ|当グループ|全社|全体|連結|[当今前]期|前々期|[当今本昨前]年度?|当(?:連結会計|事業)年度|[上下](?:半)?期|第?[1-4一二三四]四半期|[1-4]Q|Q[1-4]|予想|見通し|計画|予算|目標|実績)$/i;
+const PART_SCOPE = /(?:会社|社|支店|店舗|店|営業所|拠点|工場|本部|部門|部|課|事業|セグメント|地域)$|^(?:単体|個別|国内|海外|国外|中間期|\d{1,2}月[度分]?)$/;
+const scopeChain = before => /(?:[一-龠々ァ-ヶーA-Za-z0-9・]+(?:の|における|では、?|は、?))+$/.exec(before)?.[0] || '';
+const scopeTokens = chain => [...new Set(chain.split(/の|における|では、?|は、?/).map(word => word.replace(/^(?:一方|他方)/, '').replace(/^(?:19|20)\d{2}年(?:度|\d{1,2}月期)?/, '')).filter(word => word && !NEUTRAL_SCOPE.test(word)))];
+const factScope = (row, header, key) => [...new Set([...(row.labels || [row.label]), header].flatMap(text => fold(text).split(/[\s()（）\/・、,|「」]+/)).filter(word => !NEUTRAL_SCOPE.test(word) && PART_SCOPE.test(word) && metricKey(word) !== key))];
+/** 別の主体の値だと言い切れるか。両方に違う修飾があるか、片方だけが全体の一部（子会社・支店・月など）を指すとき。 */
+function differentScope(a, b) {
+  const onlyA = a.filter(word => !b.includes(word)), onlyB = b.filter(word => !a.includes(word));
+  return onlyA.length && onlyB.length ? true : [...onlyA, ...onlyB].some(word => PART_SCOPE.test(word));
+}
+/** 期間が両方に書かれていて、違うと言い切れるか。 */
+function differentPeriod(a, b) {
+  const [x, y] = [a, b].map(text => { const s = fold(text), key = periodKey(s).split('/'); return [key[0], key[1], key[3], /前期|前年|前月|前四半期|昨年/.test(s) ? 'prior' : /[当今]期|[当今本]年|当月|実績/.test(s) ? 'current' : '']; });
+  return x.some((value, i) => value && y[i] && value !== y[i]);
+}
+function nonAdditiveRow(label) {
+  const name = fold(label).replace(/\s*\([^()]*\)\s*$/u, '').trim();
+  if (/(?:投資|額|損益|売上高?|費用|件数|数量|収益|利益|支出|原価|金額)$/.test(name)) return false;
+  if (/(?:率|構成比|前年比|前月比|対比|割合|単価|平均|指数|中央値|シェア|利回り|順位|倍率|%)$|^(?:平均|単価)|^(?:最大|最小|最高|最低)(?:値|気温|温度)?$/.test(name)) return true;
+  return /^(?:unit\s+price|average|avg\.?|median|ratio|rate|margin|percentage|pct|(?:market\s+)?share)$|\b(?:ratio|percentage)$/i.test(name);
+}
 const periodKey = text => { const s = fold(text); return [yearOf(s) || '', /第?\s*([1-4一二三四])\s*四半期|\bQ([1-4])\b|\b([1-4])Q\b/i.exec(s)?.slice(1).find(Boolean) || '', PRIOR.test(s) ? 'prior' : '', /上期|上半期|first\s*half/i.test(s) ? 'h1' : /下期|下半期|second\s*half/i.test(s) ? 'h2' : '', /予想|見通し|計画|予算|目標|forecast|plan|budget/i.test(s) ? 'plan' : ''].join('/'); };
 function checkCrossValues(document, tables, stats) {
   const findings = [], facts = [], prose = [];
@@ -586,7 +618,7 @@ function checkCrossValues(document, tables, stats) {
       const header = table.headerOf.get(col) || '', key = metricKey(row.labelFor(col));
       if (key.length < 2 || GENERIC_LABEL.test(key) || row.kind || number.percent || RATE_HEADER.test(header) || CHANGE_AMOUNT.test(header) || CHANGE_RATE.test(header)) continue;
       const own = captionUnit(`${row.label} ${header}`) || caption;
-      facts.push({ unit, block: table.block, table, row, col, key, header: compact(header), period: periodKey(header), scale: own?.scale || 0, family: own?.family || '', value: number.value * (own?.scale || 1), quantum: number.unit * (own?.scale || 1), raw: number.value, cell: row.byColumn.get(col) });
+      facts.push({ unit, block: table.block, table, row, col, key, header: compact(header), scope: factScope(row, header, key), headerText: header, period: periodKey(header), scale: own?.scale || 0, family: own?.family || '', value: number.value * (own?.scale || 1), quantum: number.unit * (own?.scale || 1), raw: number.value, cell: row.byColumn.get(col) });
     }
   }
   const byMetric = Map.groupBy ? Map.groupBy(facts, fact => fact.key) : facts.reduce((map, fact) => map.set(fact.key, [...(map.get(fact.key) || []), fact]), new Map());
@@ -598,7 +630,7 @@ function checkCrossValues(document, tables, stats) {
       for (const m of source.matchAll(language === 'ja' ? JA : EN)) {
         const quantity = quantities.find(item => item.index >= m.index + m[0].length - 1 && item.index <= m.index + m[0].length + 1);
         if (!quantity || ['percent', 'point', 'bps'].includes(quantity.family) || !quantity.explicit) continue;
-        prose.push({ unit, block, cell: passage.cell, sentence: sentence.text.trim(), quantity, key: metricKey(m[1]).replace(/^the/, ''), period: periodKey(source.slice(0, m.index + m[0].length)), after: source.slice(quantity.end, quantity.end + 24) });
+        prose.push({ unit, block, cell: passage.cell, sentence: sentence.text.trim(), quantity, key: metricKey(m[1]).replace(/^the/, ''), scope: scopeTokens(scopeChain(source.slice(0, m.index))), chain: scopeChain(source.slice(0, m.index)), period: periodKey(source.slice(0, m.index + m[0].length)), after: source.slice(quantity.end, quantity.end + 24) });
       }
     }
   }
@@ -609,7 +641,8 @@ function checkCrossValues(document, tables, stats) {
     if (!scaled.length) continue;
     stats.numbers++;
     if (scaled.some(fact => compatible(item.quantity, fact))) continue;
-    const suspect = scaled.find(fact => looksLikeTypo(item.quantity.value, fact.value) && fact.quantum === item.quantity.quantum) || scaled.find(fact => isScaleSlip(item.quantity.value, fact.value));
+    const comparable = scaled.filter(fact => !differentScope(fact.scope, item.scope) && !differentPeriod(fact.headerText, item.chain));
+    const suspect = comparable.find(fact => looksLikeTypo(item.quantity.value, fact.value) && fact.quantum === item.quantity.quantum) || comparable.find(fact => isScaleSlip(item.quantity.value, fact.value));
     if (!suspect) continue;
     findings.push(makeFinding('cross_value_mismatch', {
       unit: item.unit, block: item.block, cell: item.cell, stated: item.quantity.raw, summary: `「${item.key}」の値が、本文と${locationOf(suspect.unit, suspect.block)}で違います`, quote: item.sentence, suggestion: '本文と表のどちらが正しいか確かめて、そろえる', kind: 'action',
@@ -617,7 +650,7 @@ function checkCrossValues(document, tables, stats) {
     }));
   }
   prose.forEach((item, i) => {
-    const other = prose.slice(0, i).find(prior => prior.key === item.key && prior.period === item.period && prior.quantity.family === item.quantity.family && (prior.unit !== item.unit || prior.block !== item.block) && !compatible(prior.quantity, item.quantity)
+    const other = prose.slice(0, i).find(prior => prior.key === item.key && !differentScope(prior.scope, item.scope) && prior.period === item.period && prior.quantity.family === item.quantity.family && (prior.unit !== item.unit || prior.block !== item.block) && !compatible(prior.quantity, item.quantity)
       && ((prior.quantity.quantum === item.quantity.quantum && looksLikeTypo(prior.quantity.value, item.quantity.value)) || isScaleSlip(prior.quantity.value, item.quantity.value)));
     if (!other || item.key.length < 2) return;
     findings.push(makeFinding('cross_value_mismatch', {
@@ -629,7 +662,7 @@ function checkCrossValues(document, tables, stats) {
     group.forEach((fact, i) => {
       if (!/[1-9]/.test(fact.period) && !CURRENT.test(fact.header) && !PRIOR.test(fact.header)) return;
       stats.numbers++;
-      const other = group.slice(0, i).find(prior => prior.table !== fact.table && prior.header === fact.header && prior.period === fact.period && prior.scale === fact.scale && prior.quantum === fact.quantum && looksLikeTypo(prior.raw, fact.raw));
+      const other = group.slice(0, i).find(prior => prior.table !== fact.table && !differentScope(prior.scope, fact.scope) && prior.header === fact.header && prior.period === fact.period && prior.scale === fact.scale && prior.quantum === fact.quantum && looksLikeTypo(prior.raw, fact.raw));
       // どちらかの表で同じ列のほかの項目が一致していれば、同じ範囲の表だと言える。
       if (!other || !group.length) return;
       const sharedRows = fact.table.data.filter(row => row !== fact.row && other.table.data.some(prior => metricKey(prior.label) === metricKey(row.label) && prior.numbers.get(other.col) && row.numbers.get(fact.col) && near(prior.numbers.get(other.col).value, row.numbers.get(fact.col).value, 0)));
@@ -687,6 +720,8 @@ function checkDates(document, stats) {
       // 年を省いた日付は、同じ段落か同じページの直前の日付、または文書に1つだけある年を基準にする。
       const earlier = dated.slice(0, i).reverse().find(prior => prior.year && prior.unit === unit && i - dated.indexOf(prior) <= 12);
       year = earlier?.block === block ? earlier.year : years.length === 1 ? years[0] : 0;
+      if (earlier?.block === block && earlier.cell === cell && earlier.month > item.month &&
+          /^\s*(?:から|[〜～~]|-|to|through|until)\s*$/i.test(fold(item.text).slice(earlier.end, item.index))) year++;
       assumed = true;
     }
     stats.numbers++;
@@ -757,7 +792,7 @@ function quantityPool(document, language) {
   return pool;
 }
 const familyFits = (a, b) => !a.family || !b.family || a.family === b.family || [a.family, b.family].includes('count') && !['percent', 'point', 'bps'].includes(a.family) && !['percent', 'point', 'bps'].includes(b.family);
-function checkAgainstSource(target, references, stats) {
+function checkAgainstSource(target, references, stats, sumsByCell) {
   const findings = [], targetPool = quantityPool(target, 'en'), sourcePool = references.flatMap(document => quantityPool(document, 'ja').map(item => ({ ...item, document })));
   const fits = (a, b) => familyFits(a, b) && (compatible(a, b) || (!a.explicit && !b.explicit && Math.abs(a.bare) === Math.abs(b.bare)));
   const describe = item => ({ document: item.document, unit: item.unit, block: item.block, cell: item.cell, quote: item.sentence });
@@ -767,7 +802,7 @@ function checkAgainstSource(target, references, stats) {
   const tablesOf = document => document.units.flatMap(unit => unit.blocks.filter(block => block.table).map(block => ({ document, unit, block, table: readTable(block, tableContext(unit, block)) }))).filter(item => item.table);
   const sourceTables = references.flatMap(tablesOf);
   for (const own of tablesOf(target)) {
-    let best = null;
+    let best = null, ties = [];
     const flat = item => item.table.data.map(row => [...row.numbers.entries()].sort((a, b) => a[0] - b[0]).map(([col, number]) => ({ row, col, number, cell: row.byColumn.get(col) })));
     const mine = flat(own), unitA = tableUnit(own.table);
     for (const other of sourceTables) {
@@ -780,24 +815,45 @@ function checkAgainstSource(target, references, stats) {
       const ratio = sameScale ? 1 : unitA.scale / unitB.scale;
       const scaledMatch = pairs.filter(pair => equal(pair, pair[0].number.percent ? 1 : ratio)).length, rawMatch = pairs.filter(pair => equal(pair, 1)).length;
       const matched = Math.max(scaledMatch, rawMatch);
-      if (matched >= pairs.length * 0.7 && (!best || matched / pairs.length > best.score)) best = { other, pairs, score: matched / pairs.length, unitB, wrongCaption: !sameScale && rawMatch > scaledMatch, ratio: rawMatch > scaledMatch ? 1 : ratio, equal };
+      if (matched < pairs.length * 0.7) continue;
+      const score = matched / pairs.length;
+      if (score === best?.score) ties.push({ other, pairs, wrongCaption: !sameScale && rawMatch > scaledMatch, ratio: rawMatch > scaledMatch ? 1 : ratio, equal });
+      if (!best || score > best.score) {
+        ties = [];
+        best = { other, pairs, score, unitB, wrongCaption: !sameScale && rawMatch > scaledMatch, ratio: rawMatch > scaledMatch ? 1 : ratio, equal };
+      }
     }
     if (!best) continue;
     stats.numbers += best.pairs.length;
     for (const item of targetPool) if (item.block === own.block) usedTargets.add(item);
     for (const item of sourcePool) if (item.block === best.other.block) usedSources.add(item);
+    if (best.wrongCaption && ties.some(tie => !tie.wrongCaption)) continue;
     if (best.wrongCaption) {
       findings.push(makeFinding('unit_conversion_mismatch', { unit: own.unit, block: own.block, summary: '表の単位が原文と違います', quote: own.block.table.title || own.table.headers.map(row => row.cells.map(cell => cell.text).join(' | ')).join(' ') || own.block.text.split('\n')[0], suggestion: '表の単位（thousand / million / billion など）を確かめる', kind: 'action',
         reason: '表の数値は原文と同じですが、単位の表示が違うため、金額の桁が変わっています。', reference: { ...best.other, quote: best.other.block.table.title || best.other.block.text.split('\n')[0] } }));
       continue;
     }
-    for (const [a, b] of best.pairs) {
-      if (best.equal([a, b], a.number.percent ? 1 : best.ratio)) {
-        if (Math.sign(a.number.value) * Math.sign(b.number.value) < 0) findings.push(makeFinding('unit_conversion_mismatch', { unit: own.unit, block: own.block, cell: a.cell, summary: `「${a.row.label}」の正負が原文と逆です`, quote: rowQuote(a.row, a.cell), suggestion: '符号を確かめる', kind: 'action', reason: `原文は ${b.cell.text}、対象は ${a.cell.text} です。`, reference: { ...best.other, cell: b.cell, quote: rowQuote(b.row, b.cell) } }));
-        continue;
+    for (const [index, [a, b]] of best.pairs.entries()) {
+      const equalMagnitude = best.equal([a, b], a.number.percent ? 1 : best.ratio);
+      if (equalMagnitude && Math.sign(a.number.value) * Math.sign(b.number.value) >= 0) continue;
+      // 同率の表が複数あるときは、どの表とも合わないセルだけを指摘する。
+      if (ties.some(tie => { const [x, y] = tie.pairs[index]; return tie.equal([x, y], x.number.percent ? 1 : tie.ratio) && Math.sign(x.number.value) * Math.sign(y.number.value) >= 0; })) continue;
+      const key = a.cell.address ? '' : `${own.block.blockId}|${a.cell.row}:${a.cell.col}`;
+      const mismatch = makeFinding('unit_conversion_mismatch', equalMagnitude ? {
+        unit: own.unit, block: own.block, cell: a.cell, key, summary: `「${a.row.label}」の正負が原文と逆です`, quote: rowQuote(a.row, a.cell), suggestion: '符号を確かめる', kind: 'action', reason: `原文は ${b.cell.text}、対象は ${a.cell.text} です。`, reference: { ...best.other, cell: b.cell, quote: rowQuote(b.row, b.cell) }
+      } : {
+        unit: own.unit, block: own.block, cell: a.cell, key, summary: `「${a.row.label || a.cell.text}」の数値が原文の表と違います`, quote: rowQuote(a.row, a.cell), suggestion: best.ratio === 1 ? b.cell.text : '原文の数値と単位を確かめる', kind: best.ratio === 1 ? 'replacement' : 'action',
+        reason: `原文の表では ${b.cell.text}（${b.row.label}）、対象では ${a.cell.text} です。`, reference: { ...best.other, cell: b.cell, quote: rowQuote(b.row, b.cell) } });
+      // 符号を含め原文と検算結果が一致した場合だけまとめる。表示上の丸めは使わない。
+      const same = sumsByCell.get(a.cell)?.find(({ expected }) => {
+        const scaled = expected * (a.number.percent ? 1 : best.ratio);
+        return Math.abs(scaled - b.number.value) <= Number.EPSILON * 8 * Math.max(Math.abs(scaled), Math.abs(b.number.value));
+      });
+      if (!same) findings.push(mismatch);
+      else {
+        for (const key of ['reference_file', 'reference_page', 'reference_location_label', 'reference_quote']) same.finding[key] = mismatch[key];
+        same.finding.reason += mismatch.reason;
       }
-      findings.push(makeFinding('unit_conversion_mismatch', { unit: own.unit, block: own.block, cell: a.cell, summary: `「${a.row.label || a.cell.text}」の数値が原文の表と違います`, quote: rowQuote(a.row, a.cell), suggestion: best.ratio === 1 ? b.cell.text : '原文の数値と単位を確かめる', kind: best.ratio === 1 ? 'replacement' : 'action',
-        reason: `原文の表では ${b.cell.text}（${b.row.label}）、対象では ${a.cell.text} です。`, reference: { ...best.other, cell: b.cell, quote: rowQuote(b.row, b.cell) } }));
     }
   }
 
@@ -854,6 +910,10 @@ const isOneDigit = (a, b) => a.length === b.length && [...a].filter((ch, i) => c
 /** 桁区切りの無い番号と、日付（月日）の食い違い。対応する相手が1つに決まるときだけ指摘する。 */
 function checkLinesAgainstSource(target, references, stats) {
   const findings = [], own = linesOf(target), sources = references.map(document => ({ document, lines: linesOf(document).map(line => ({ ...line, document })) })), theirs = sources.flatMap(item => item.lines);
+  // 番号の種類（内線・型番など、先頭の9組）は行全体、日付の種類は「見出し：値」の見出しどうしだけで、別物と判断する。
+  const clash = (pairs, en, ja) => pairs.some(([, pattern]) => pattern.test(en)) && pairs.some(([pattern]) => pattern.test(ja)) && !pairs.some(([x, y]) => x.test(ja) && y.test(en));
+  const heading = text => /^\s*([^:：]{1,30})[:：]/.exec(text)?.[1] || '';
+  const conflictingLabels = (a, b) => clash(LABEL_PAIRS.slice(0, 9), a.text, b.text) || clash(LABEL_PAIRS.slice(9), heading(a.text), heading(b.text));
   const labelled = (a, b) => LABEL_PAIRS.some(([ja, en]) => ja.test(b.text) && en.test(a.text));
   // 行の数がそろっている文書どうしは、同じ順番の行を対応する行とみなす。
   const place = new Map();
@@ -862,7 +922,7 @@ function checkLinesAgainstSource(target, references, stats) {
   const facing = (a, b) => place.get(a.line) === place.get(b.line);
   const report = (type, a, b, extra) => findings.push(makeFinding(type, { unit: a.unit, block: a.block, cell: a.cell, stated: a.raw, quote: a.text.trim(), kind: 'action', reference: { document: b.document, unit: b.unit, block: b.block, cell: b.cell, quote: b.text.trim() }, scope: 'translation_consistency', key: `${a.raw}|${b.raw}`, ...extra }));
   /** 互いに相手が1つしか無い組だけを返す。 */
-  const pairs = (left, right, fits) => left.flatMap(a => { const found = right.filter(b => fits(a, b)); return found.length === 1 && left.filter(other => fits(other, found[0])).length === 1 ? [[a, found[0]]] : []; });
+  const pairs = (left, right, fits) => left.flatMap(a => { const found = right.filter(b => !conflictingLabels(a, b) && fits(a, b)); return found.length === 1 && left.filter(other => !conflictingLabels(other, found[0]) && fits(other, found[0])).length === 1 ? [[a, found[0]]] : []; });
   const uniqueBy = (list, key) => [...new Map(list.map(item => [key(item), item])).values()];
 
   // 相手の文書のどこかに同じ数があれば、食い違いではない。
@@ -905,11 +965,17 @@ function suggestConversion(item, source) {
 /** 部首用の文字などが残った文書は、検算のあいだだけふつうの漢字へ直した写しを使う（PDF 以外と、直す前に読み込んだ文書のため）。 */
 function normalizeDocument(document) {
   const same = text => normalizeCjkVariants(text) === String(text ?? '');
+  // 以下の全検査（原文側も含む）には欄外を含まないビューだけを渡す。
+  document = { ...document, units: document.units.map(unit => {
+    if (unit.checkText == null && !unit.blocks.some(block => block.running)) return unit;
+    const blocks = unit.blocks.filter(block => !block.running);
+    return { ...unit, blocks, plainText: unit.checkText ?? blocks.map(block => block.text).join('\n') };
+  }) };
   const clean = unit => same(unit.plainText) && same(unit.sheetName) && unit.blocks.every(block => same(block.text) && (!block.table || (same(block.table.title) && block.table.rows.every(row => row.every(cell => same(cell.text))))));
   if (document.units.every(clean)) return document;
   const fixTable = table => ({ ...table, title: normalizeCjkVariants(table.title), rows: table.rows.map(row => row.map(cell => ({ ...cell, text: normalizeCjkVariants(cell.text) }))) });
   return { ...document, units: document.units.map(unit => (clean(unit) ? unit : {
-    ...unit, plainText: normalizeCjkVariants(unit.plainText), sheetName: normalizeCjkVariants(unit.sheetName),
+    ...unit, ...(unit.checkText == null ? {} : { checkText: normalizeCjkVariants(unit.checkText) }), plainText: normalizeCjkVariants(unit.plainText), sheetName: normalizeCjkVariants(unit.sheetName),
     blocks: unit.blocks.map(block => ({ ...block, text: normalizeCjkVariants(block.text), table: block.table ? fixTable(block.table) : block.table })),
   })) };
 }
@@ -919,11 +985,13 @@ function normalizeDocument(document) {
  */
 export function runLocalChecks({ target, references = [], units = null, referenceUnits = {}, options = {} } = {}) {
   if (!target) return { findings: [], coverage: { totalUnits: 0, checkedUnitsLocal: 0, checkedUnitsAi: 0, tablesChecked: 0, numbersVerified: 0, isPartial: false, uncheckedItems: [] } };
+  const written = normalizeDocument(withRunningOnce(target, units));
   target = normalizeDocument(target); references = references.map(normalizeDocument);
   const { checkWriting = true, checkNumbers = true, checkTranslation = true } = options;
   const limit = (document, allowed) => (allowed ? { ...document, units: document.units.filter(unit => allowed.has(unit.unitNumber)) } : document);
-  const scoped = limit(target, units), sources = references.map(document => limit(document, referenceUnits[document.id] || null));
-  const stats = { numbers: 0, tables: 0 }, findings = [];
+  // scoped は表・数値の検算用（反復する欄外なし）。prose は日付・表記用（反復する欄外を1回だけ含む）。
+  const scoped = limit(target, units), prose = limit(written, units), sources = references.map(document => limit(document, referenceUnits[document.id] || null));
+  const stats = { numbers: 0, tables: 0 }, findings = [], sumsByCell = new Map();
   if (checkNumbers) {
     const tables = [];
     for (const unit of scoped.units) for (const block of unit.blocks) {
@@ -932,7 +1000,7 @@ export function runLocalChecks({ target, references = [], units = null, referenc
         if (!table) continue;
         stats.tables++;
         tables.push({ unit, table });
-        findings.push(...checkSums(unit, table, stats), ...checkRates(unit, table, stats));
+        findings.push(...checkSums(unit, table, stats, sumsByCell), ...checkRates(unit, table, stats));
       }
     }
     for (const unit of scoped.units) for (const block of unit.blocks) for (const { text, cell } of passagesOf(block)) for (const sentence of sentencesOf(text)) {
@@ -940,15 +1008,15 @@ export function runLocalChecks({ target, references = [], units = null, referenc
       findings.push(...rates, ...(rates.length ? [] : checkProseTriple(unit, block, cell, sentence.text, scoped.language, stats)), ...checkProseBreakdown(unit, block, cell, sentence.text, stats));
     }
     for (const { unit, table } of tables) findings.push(...checkTotalAfterTable(unit, table, stats));
-    findings.push(...checkCrossValues(scoped, tables, stats), ...checkDates(scoped, stats));
+    findings.push(...checkCrossValues(scoped, tables, stats), ...checkDates(prose, stats));
   }
   if (checkTranslation && sources.length && ['en', 'mixed'].includes(target.language)) {
     const japanese = sources.filter(document => ['ja', 'mixed', 'unknown'].includes(document.language));
-    if (japanese.length) findings.push(...checkAgainstSource(scoped, japanese, stats), ...checkLinesAgainstSource(scoped, japanese, stats));
+    if (japanese.length) findings.push(...checkAgainstSource(scoped, japanese, stats, sumsByCell), ...checkLinesAgainstSource(scoped, japanese, stats));
   }
   if (checkWriting) {
     const note = (type, unit, block, item, cell = null) => makeFinding(type, { unit, block, cell, severity: item.severity || 'low', confidence: item.confidence ?? 0.85, summary: item.summary, quote: item.quote, suggestion: item.suggestion || '', kind: item.kind, reason: item.reason });
-    for (const unit of scoped.units) {
+    for (const unit of prose.units) {
       for (const block of unit.blocks) {
         for (const { text, cell } of passagesOf(block)) {
           for (const item of findUnbalancedBrackets(text, { context: target.format === 'pdf' ? unit.plainText : '' })) findings.push(note('notation', unit, block, item, cell));
@@ -958,7 +1026,7 @@ export function runLocalChecks({ target, references = [], units = null, referenc
         if (agreement) findings.push(note('grammar', unit, block, { summary: '主語「the number of ...」と動詞が合っていない可能性があります', quote: agreement.quote, suggestion: agreement.suggestion, severity: 'medium', confidence: 0.8, reason: '「the number of ...」は単数として扱うため、動詞は is / was になります。' }));
       }
     }
-    for (const item of findSpellingVariants(scoped.units)) findings.push(note('notation', item.unit, item.block, item));
+    for (const item of findSpellingVariants(prose.units)) findings.push(note('notation', item.unit, item.block, item));
     for (const item of findNumberingIssues(scoped.units, target.units)) findings.push(note('numbering', item.unit, item.block, item));
   }
   const unique = [...new Map(findings.map(finding => [finding.id, finding])).values()].sort((a, b) => a.page - b.page);

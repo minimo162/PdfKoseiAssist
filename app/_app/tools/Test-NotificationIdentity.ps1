@@ -24,11 +24,18 @@ try {
     }
     if($files.Count -lt 5){throw ('Too few app scripts were scanned: '+$files.Count)}
     # 同梱した原本のホストだけが HTTP・Job Object・成果物処理の C# を読み込む。
-    $bridgeStart='copilot-bridge\Start-CopilotBridge.ps1'
-    if ((Get-FileHash -LiteralPath (Join-Path $appRoot $bridgeStart)).Hash -ne '60984CFDD3CE68BE3CBC41B90B0CCBB26FC6614F19EA0DB01BF7A4CA93C0B6C4') {
-        throw 'Unexpected bridge bootstrap source'
+    # BridgeMessages.ps1 の Add-Type は、ホストが BridgeJson を読み込んでいない場合だけの予備。
+    # どちらも原本と一字一句同じときに限って除外する。
+    $bridgeSources=@{
+        'copilot-bridge\Start-CopilotBridge.ps1'='204388B71A55D6963AE9E75D3ADB8744848C5BA7BA6D7DC5D478A622F57B80BF'
+        'copilot-bridge\BridgeMessages.ps1'='68EEF77DB7A0B06164E3D0AA188B6BC50C23FA2E869956D64D89C75315977ED5'
     }
-    $compiled=@($compiled | Where-Object { $_ -ne $bridgeStart })
+    foreach($name in $bridgeSources.Keys){
+        if ((Get-FileHash -LiteralPath (Join-Path $appRoot $name)).Hash -ne $bridgeSources[$name]) {
+            throw ('Unexpected bridge source: '+$name)
+        }
+    }
+    $compiled=@($compiled | Where-Object { !$bridgeSources.ContainsKey($_) })
     if($compiled.Count){throw ('C# compilation (csc.exe) must not be used in app scripts: '+($compiled -join ', '))}
     Write-Host 'PASS NotificationIdentity'
 } finally {

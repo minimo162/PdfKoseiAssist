@@ -3,15 +3,23 @@ using System.Net;
 using System.Net.Sockets;
 using System.IO;
 using System.Text;
+using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Threading;
 
 namespace CopilotBridge {
     public sealed class BridgeHttp : IDisposable {
+        public const int MaxStreams = 16;
+        const int KeepAliveMs = 15000;
+        const int StalledWriteMs = 60000;
+        const long MaxQueuedBytes = 16777216;
+        const int MaxQueuedBlocks = 4096;
         readonly TcpListener listener;
         readonly string secret;
         readonly ConcurrentQueue<Request> pending = new ConcurrentQueue<Request>();
+        readonly List<Request> streams = new List<Request>();
+        readonly Timer pulse;
         int active;
         volatile bool stopped;
         public int Port { get { return ((IPEndPoint)listener.LocalEndpoint).Port; } }
@@ -21,22 +29,71 @@ namespace CopilotBridge {
             listener = new TcpListener(IPAddress.Loopback, port);
             listener.ExclusiveAddressUse = true;
             listener.Start();
+            pulse = new Timer(Pulse,null,1000,1000);
+        }
+
+        public int StreamCount { get { lock(streams) return streams.Count; } }
+        public bool CanStartStream { get { return !stopped && StreamCount < MaxStreams; } }
+
+        // Runs outside the server loop, so an idle or stalled reader never costs the loop any time.
+        void Pulse(object state) {
+            Request[] open;
+            lock(streams) open = streams.ToArray();
+            foreach (var r in open) r.Pulse(KeepAliveMs,StalledWriteMs);
+        }
+
+        bool Register(Request r) {
+            lock(streams) {
+                if (stopped || streams.Count >= MaxStreams) return false;
+                streams.Add(r);
+                return true;
+            }
+        }
+
+        void Unregister(Request r) {
+            lock(streams) {
+                streams.Remove(r);
+                Monitor.PulseAll(streams);
+            }
         }
 
         public sealed class Request {
             internal readonly TcpClient Client;
+            readonly BridgeHttp owner;
             public string Method, Path, Body;
-            internal Request(TcpClient client) { Client = client; }
+            internal Dictionary<string,string> Headers;
 
-            public void Respond(int status, string json) {
+            // Stream state. Every field below is guarded by gate.
+            readonly object gate = new object();
+            readonly Queue<byte[]> queue = new Queue<byte[]>();
+            NetworkStream output;
+            byte[] current;
+            int offset, writeSize;
+            long queuedBytes;
+            bool started, writing, closing, finished, disconnected;
+            DateTime lastQueued, writeStarted;
+
+            internal Request(BridgeHttp owner,TcpClient client) { this.owner = owner; Client = client; }
+
+            // Header values reach the application only after authorization has passed.
+            public string Header(string name) {
+                string value;
+                return Headers != null && Headers.TryGetValue(name,out value) ? value : null;
+            }
+
+            public void Respond(int status, string json) { RespondWithHeaders(status,json,null); }
+
+            public void RespondWithHeaders(int status, string json, IDictionary extra) {
+                // A second status line would corrupt an open event stream.
+                if (IsStreamStarted) { CloseStream(); return; }
                 using (Client) {
                     try {
                         var stream = Client.GetStream();
                         byte[] body = Encoding.UTF8.GetBytes(json);
                         byte[] header = Encoding.ASCII.GetBytes("HTTP/1.1 " + status +
                             (status < 400 ? " OK" : " Error") +
-                            "\r\nCache-Control: no-store\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
-                            body.Length + "\r\n\r\n");
+                            "\r\nCache-Control: no-store\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n" +
+                            FormatHeaders(extra) + "Content-Length: " + body.Length + "\r\n\r\n");
                         stream.Write(header, 0, header.Length);
                         stream.Write(body, 0, body.Length);
                         Client.Client.Shutdown(SocketShutdown.Send);
@@ -49,6 +106,148 @@ namespace CopilotBridge {
             public void Reject(int status, string code) {
                 const string message = "Request rejected.";
                 Respond(status, "{\"ok\":false,\"error\":{\"code\":\"" + code + "\",\"message\":\"" + message + "\"}}");
+            }
+
+            static string FormatHeaders(IDictionary extra) {
+                if (extra == null) return "";
+                var text = new StringBuilder();
+                foreach (DictionaryEntry pair in extra) {
+                    string name = Convert.ToString(pair.Key), value = Convert.ToString(pair.Value);
+                    if (value.Length == 0) continue;
+                    foreach (char c in name) if (!(char.IsLetterOrDigit(c) && c < 128) && c != '-') throw new ArgumentException("header");
+                    foreach (char c in value) if (c < 32 || c > 126) throw new ArgumentException("header");
+                    text.Append(name).Append(": ").Append(value).Append("\r\n");
+                }
+                return text.ToString();
+            }
+
+            public bool IsStreamStarted { get { lock(gate) return started; } }
+            public long QueuedBytes { get { lock(gate) return queuedBytes; } }
+
+            public bool IsClientDisconnected {
+                get {
+                    lock(gate) {
+                        if (disconnected || finished) return true;
+                        try {
+                            var socket = Client.Client;
+                            if (socket == null) return true;
+                            // The request is fully read, so readable with nothing available means the peer closed.
+                            return socket.Poll(0,SelectMode.SelectRead) && socket.Available == 0;
+                        } catch (SocketException) { return true; }
+                        catch (ObjectDisposedException) { return true; }
+                    }
+                }
+            }
+
+            // False means nothing was written and the caller can still send an ordinary response.
+            public bool StartSseStream(int statusCode, IDictionary extraHeaders) {
+                byte[] header = Encoding.ASCII.GetBytes("HTTP/1.1 " + statusCode +
+                    " OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n" +
+                    FormatHeaders(extraHeaders) + "\r\n");
+                lock(gate) {
+                    if (started || finished || !owner.Register(this)) return false;
+                    started = true;
+                    try { output = Client.GetStream(); }
+                    catch (InvalidOperationException) { Finish(true); return true; }
+                    Append(header);
+                    Pump();
+                    return true;
+                }
+            }
+
+            // Only queues. The socket is written by the asynchronous flush chain.
+            public bool TryEnqueueSse(string rawEventBlock) {
+                byte[] block = Encoding.UTF8.GetBytes(rawEventBlock ?? "");
+                lock(gate) {
+                    if (!started || closing || finished) return false;
+                    if (block.Length == 0) return true;
+                    // One oversized block may pass alone; a backlog may not grow without limit.
+                    if (queue.Count >= MaxQueuedBlocks || (queuedBytes > 0 && queuedBytes + block.Length > MaxQueuedBytes)) return false;
+                    Append(block);
+                    Pump();
+                    return !finished;
+                }
+            }
+
+            public void CloseStream() {
+                lock(gate) {
+                    if (!started || finished) return;
+                    closing = true;
+                    Pump();
+                }
+            }
+
+            internal void Abort() { lock(gate) if (started && !finished) Finish(true); }
+
+            internal void Pulse(int keepAliveMs,int stalledMs) {
+                lock(gate) {
+                    if (finished) return;
+                    var now = DateTime.UtcNow;
+                    if (writing && (now-writeStarted).TotalMilliseconds >= stalledMs) { Finish(true); return; }
+                    if (closing || writing || queue.Count > 0 || (now-lastQueued).TotalMilliseconds < keepAliveMs) return;
+                    Append(Encoding.ASCII.GetBytes(": keepalive\n\n"));
+                    Pump();
+                }
+            }
+
+            void Append(byte[] block) {
+                queue.Enqueue(block);
+                queuedBytes += block.Length;
+                lastQueued = DateTime.UtcNow;
+            }
+
+            void Pump() {
+                while (!writing && !finished) {
+                    if (current == null) {
+                        if (queue.Count == 0) {
+                            if (closing) Finish(false);
+                            return;
+                        }
+                        current = queue.Dequeue();
+                        offset = 0;
+                    }
+                    writeSize = Math.Min(65536,current.Length-offset);
+                    writing = true;
+                    writeStarted = DateTime.UtcNow;
+                    IAsyncResult result;
+                    try { result = output.BeginWrite(current,offset,writeSize,Written,null); }
+                    catch (Exception) { Finish(true); return; } // Any transport failure ends only this stream.
+                    if (!result.CompletedSynchronously) return;
+                    Complete(result);
+                }
+            }
+
+            void Written(IAsyncResult result) {
+                if (result.CompletedSynchronously) return; // Pump completes it without growing the stack.
+                lock(gate) {
+                    Complete(result);
+                    Pump();
+                }
+            }
+
+            void Complete(IAsyncResult result) {
+                try { output.EndWrite(result); }
+                catch (Exception) { Finish(true); return; }
+                writing = false;
+                if (finished) return;
+                offset += writeSize;
+                queuedBytes -= writeSize;
+                if (offset >= current.Length) current = null;
+            }
+
+            void Finish(bool broken) {
+                if (finished) return;
+                finished = true;
+                disconnected = disconnected || broken;
+                writing = false;
+                queue.Clear();
+                queuedBytes = 0;
+                try { if (!broken) Client.Client.Shutdown(SocketShutdown.Send); }
+                catch (Exception) { disconnected = true; } // The peer left while the last block was in flight.
+                finally {
+                    Client.Close();
+                    owner.Unregister(this);
+                }
             }
         }
 
@@ -94,6 +293,7 @@ namespace CopilotBridge {
                 if (key.Trim()!=key || headers.ContainsKey(key)) throw new InvalidDataException();
                 headers.Add(key,lines[i].Substring(colon+1).Trim());
             }
+            r.Headers = headers;
             string value;
             long length = 0;
             if (headers.ContainsKey("Transfer-Encoding") ||
@@ -142,7 +342,7 @@ namespace CopilotBridge {
                 client.ReceiveTimeout = client.SendTimeout = 5000;
                 Interlocked.Increment(ref active);
                 ThreadPool.QueueUserWorkItem(delegate {
-                    var r = new Request(client);
+                    var r = new Request(this,client);
                     try { Parse(r); }
                     catch (Exception) { r.Reject(400,"invalid_request"); }
                     finally { Interlocked.Decrement(ref active); }
@@ -153,6 +353,22 @@ namespace CopilotBridge {
             return request;
         }
 
+        // Streams get a short, bounded time to flush; a slow reader cannot hold the exit.
+        void DrainStreams(int timeoutMs) {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            Request[] open;
+            lock(streams) open = streams.ToArray();
+            foreach (var r in open) r.CloseStream();
+            lock(streams) {
+                while (streams.Count > 0) {
+                    int left = timeoutMs-(int)clock.ElapsedMilliseconds;
+                    if (left <= 0 || !Monitor.Wait(streams,left)) break;
+                }
+                open = streams.ToArray();
+            }
+            foreach (var r in open) r.Abort();
+        }
+
         public void Dispose() {
             lock(pending) {
                 stopped = true;
@@ -160,6 +376,8 @@ namespace CopilotBridge {
                 Request r;
                 while (pending.TryDequeue(out r)) r.Client.Close();
             }
+            pulse.Dispose();
+            DrainStreams(2000);
         }
     }
 }

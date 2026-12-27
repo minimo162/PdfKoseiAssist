@@ -1,13 +1,13 @@
 ﻿. "$PSScriptRoot\BridgeCommon.ps1"
 
-function Invoke-BridgeHttp($Connection,$Method,$Route,$Body) {
+function Invoke-BridgeHttp($Connection,$Method,$Route,$Body,[int]$TimeoutMs=0) {
     if (!(Test-BridgeProcess $Connection.pid $Connection.startTimeUtc)) { throw 'host_unavailable' }
     $port=[int]$Connection.port
     $req=[Net.HttpWebRequest]::Create("http://127.0.0.1:$port/v2/$Route")
     $req.Method=$Method
     $req.AllowAutoRedirect=$false
     $req.Proxy=$null
-    $req.Timeout=if ($Route -eq 'signin') { ($Body.timeoutSec+30)*1000 }
+    $req.Timeout=if ($TimeoutMs) { $TimeoutMs } elseif ($Route -eq 'signin') { ($Body.timeoutSec+30)*1000 }
         elseif ($Route -eq 'models') { 50000 } else { 10000 }
     $req.ReadWriteTimeout=$req.Timeout
     $req.KeepAlive=$false
@@ -17,7 +17,7 @@ function Invoke-BridgeHttp($Connection,$Method,$Route,$Body) {
         if ($token -notmatch '^[a-f0-9]{64}$') { throw 'invalid_token' }
         $req.Headers['Authorization']='Bearer '+$token
         if ($Method -eq 'POST') {
-            $data=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Body -Depth 16 -Compress))
+            $data=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Body -Depth 64 -Compress))
             $req.ContentType='application/json; charset=utf-8'
             $req.ContentLength=$data.Length
             $stream=$req.GetRequestStream()
@@ -64,7 +64,8 @@ function Connect-CopilotBridge {
         [string]$StateDir,[string]$EdgeProfileDir,[switch]$Resident,
         [ValidateRange(1,16)][int]$PoolSize=4,
         [ValidateSet('cdp','mock')][string]$Transport='cdp',
-        [ValidateRange(1,300)][int]$TimeoutSec=30,[scriptblock]$CancelCheck)
+        [ValidateRange(1,300)][int]$TimeoutSec=60,[scriptblock]$CancelCheck,
+        [ValidateRange(0,65535)][int]$Port=0)
     $ErrorActionPreference='Stop'
     if ($Transport -eq 'mock' -and $env:COPILOT_BRIDGE_ALLOW_MOCK -cne '1') { throw 'mock_disabled' }
     $paths=Resolve-BridgeClientPaths $ClientName $StateDir $EdgeProfileDir
@@ -84,6 +85,8 @@ function Connect-CopilotBridge {
                     $info.port -lt 1 -or $info.port -gt 65535 -or $info.tokenFile -cne 'bridge.token') { throw 'invalid_discovery' }
                 $started=[datetime]::Parse($info.startTimeUtc).ToUniversalTime()
                 if (Test-BridgeProcess $info.pid $started) {
+                    # 動いているホストのポートは変えられない。指定と違うまま、つながったことにしない。
+                    if ($Port -and $info.port -ne $Port) { throw 'port_mismatch' }
                     $connection=[pscustomobject]@{pid=$info.pid;startTimeUtc=$started;port=$info.port
                         clientName=$ClientName;clientKey=$paths.ClientKey;transport=$Transport;EdgeProfileDir=$EdgeProfileDir
                         StateDir=$StateDir;owned=($null -ne $child -and $child.Id -eq $info.pid);leaseId=$null}
@@ -101,6 +104,7 @@ function Connect-CopilotBridge {
             if (!$child) {
                 $cmd='-NoLogo -NoProfile -STA -NonInteractive -ExecutionPolicy Bypass -File "{0}" -StateDir "{1}" -EdgeProfileDir "{2}" -Transport {3} -PoolSize {4} -ClientName {5}' -f
                     "$PSScriptRoot\Start-CopilotBridge.ps1",$StateDir,$EdgeProfileDir,$Transport,$PoolSize,$ClientName
+                if ($Port) { $cmd+=" -Port $Port" }
                 if ($Resident) { $cmd+=' -Resident' }
                 $child=Start-Process -FilePath "$PSHOME\powershell.exe" -ArgumentList $cmd -WindowStyle Hidden -PassThru
                 $null=$child.Handle
@@ -141,24 +145,64 @@ function Start-CopilotBridgeJob($Connection,[hashtable]$Request) {
     Invoke-BridgeHttp $Connection POST jobs $body
 }
 
-function Get-CopilotBridgeJob($Connection,[ValidatePattern('^[a-f0-9]{32}$')][string]$JobId,[ValidateRange(0,5000)][int]$WaitMs=0) {
-    Invoke-BridgeHttp $Connection GET "jobs/$($JobId)?waitMs=$WaitMs"
+# AfterSeq を渡すと、その番号より進んだ時点で待たずに返る。
+function Get-CopilotBridgeJob($Connection,[ValidatePattern('^[a-f0-9]{32}$')][string]$JobId,[ValidateRange(0,5000)][int]$WaitMs=0,
+    [ValidateRange(-1,2147483647)][int]$AfterSeq=-1) {
+    $route="jobs/$($JobId)?waitMs=$WaitMs"
+    if ($AfterSeq -ge 0) { $route+="&afterSeq=$AfterSeq" }
+    Invoke-BridgeHttp $Connection GET $route
 }
 
 function Stop-CopilotBridgeJob($Connection,[ValidatePattern('^[a-f0-9]{32}$')][string]$JobId) {
     Invoke-BridgeHttp $Connection POST "jobs/$JobId/cancel" @{}
 }
 
-function Invoke-CopilotBridge($Connection,[hashtable]$Request) {
+# TimeoutSec を過ぎた依頼は取り消し、'timeout' を投げる。OnProgress には変化のたびに記録を渡す。
+function Invoke-CopilotBridge {
+    param($Connection,[hashtable]$Request,[ValidateRange(0,86400)][int]$TimeoutSec=0,[scriptblock]$OnProgress)
+    $timer=[Diagnostics.Stopwatch]::StartNew()
     $accepted=Start-CopilotBridgeJob $Connection $Request
+    $seq=-1
     do {
-        $record=Get-CopilotBridgeJob $Connection $accepted.jobId -WaitMs 1000
+        $wait=1000
+        if ($TimeoutSec) {
+            $left=$TimeoutSec*1000-$timer.ElapsedMilliseconds
+            if ($left -le 0) {
+                $record=Stop-CopilotBridgeJob $Connection $accepted.jobId
+                # 取り消しより先に終わっていたら、その結果を捨てない。
+                if ($record.status -notin 'queued','running','cancelled') { return $record }
+                throw 'timeout'
+            }
+            $wait=[int][Math]::Min($wait,$left)
+        }
+        $record=if ($OnProgress) { Get-CopilotBridgeJob $Connection $accepted.jobId -WaitMs $wait -AfterSeq ([Math]::Max(0,$seq)) }
+            else { Get-CopilotBridgeJob $Connection $accepted.jobId -WaitMs $wait }
+        if ($OnProgress -and $record.progressSeq -ne $seq) {
+            $seq=$record.progressSeq
+            $null=& $OnProgress $record
+        }
     } while ($record.status -in 'queued','running')
     $record
 }
 
-function New-CopilotBridgeSession($Connection) {
-    Invoke-BridgeTargetHttp $Connection POST sessions
+# 終わるまで待って最後の記録を返す。続きを頼むときは、返った sessionId を Request に入れる。
+function Invoke-CopilotBridgeChat {
+    param($Connection,[hashtable]$Request,[switch]$CreateSession,[ValidateRange(0,86400)][int]$TimeoutSec=0)
+    if ($Connection -is [hashtable] -and $Connection.ContainsKey('ConnectLock')) { $Connection=Connect-CopilotBridgeAnchor $Connection }
+    $body=$Request.Clone()
+    $body['leaseId']=$Connection.leaseId
+    $body['stream']=$false
+    if ($CreateSession) { $body['createSession']=$true }
+    if ($TimeoutSec -and !$body.ContainsKey('completion')) { $body['completion']=@{timeouts=@{totalSec=$TimeoutSec}} }
+    # 待ち時間はサーバー側の期限で決まる。ここでは先に切らない。
+    Invoke-BridgeHttp $Connection POST chat $body ([Threading.Timeout]::Infinite)
+}
+
+function New-CopilotBridgeSession($Connection,[string]$ResumeUrl,[ValidateRange(0,3600)][int]$IdleSec=0) {
+    $extra=@{}
+    if ($ResumeUrl) { $extra.resumeUrl=$ResumeUrl }
+    if ($IdleSec) { $extra.idleSec=$IdleSec }
+    Invoke-BridgeTargetHttp $Connection POST sessions $extra
 }
 
 function Get-CopilotBridgeSession($Connection,[ValidatePattern('^[a-f0-9]{32}$')][string]$SessionId) {
@@ -175,7 +219,8 @@ function Invoke-CopilotBridgeSignin($Connection,[ValidateRange(10,3600)][int]$Ti
     Invoke-BridgeHttp $Connection POST signin @{timeoutSec=$TimeoutSec}
 }
 
-function Initialize-CopilotBridge($Connection,[int]$TargetReadyTabs=1) {
+function Initialize-CopilotBridge($Connection,[int]$TargetReadyTabs=1,[ValidateRange(0,65535)][int]$Port=0) {
+    if ($Port -and $Connection.port -ne $Port) { throw 'port_mismatch' }
     Invoke-BridgeHttp $Connection POST warmup @{targetReadyTabs=$TargetReadyTabs}
 }
 
@@ -214,7 +259,7 @@ function Wait-BridgeHostExit($Connection,$TimeoutMs,[switch]$ForceOwned) {
 
 function Disconnect-CopilotBridge {
     [CmdletBinding()]
-    param($Connection,[switch]$WaitForExit,[ValidateRange(100,60000)][int]$TimeoutMs=10000)
+    param($Connection,[switch]$WaitForExit,[ValidateRange(100,60000)][int]$TimeoutMs=30000)
     $release=Release-BridgeConnection $Connection
     if ($WaitForExit -and $release -and !$release.resident -and !$release.leases) {
         Wait-BridgeHostExit $Connection $TimeoutMs
@@ -240,12 +285,12 @@ function New-CopilotBridgeAnchor {
     [CmdletBinding()]
     param([Parameter(Mandatory)][AllowEmptyString()][string]$ClientName,[string]$StateDir,[string]$EdgeProfileDir,
         [ValidateRange(1,16)][int]$PoolSize=4,[ValidateRange(1,16)][int]$WarmTabs=1,
-        [switch]$Resident,[ValidateSet('cdp','mock')][string]$Transport='cdp')
+        [switch]$Resident,[ValidateSet('cdp','mock')][string]$Transport='cdp',[ValidateRange(0,65535)][int]$Port=0)
     if ($WarmTabs -gt $PoolSize) { throw 'invalid_target' }
     $paths=Resolve-BridgeClientPaths $ClientName $StateDir $EdgeProfileDir
     [hashtable]::Synchronized(@{
         ClientName=$ClientName;ClientKey=$paths.ClientKey;StateDir=$paths.StateDir;EdgeProfileDir=$paths.EdgeProfileDir
-        PoolSize=$PoolSize;WarmTabs=$WarmTabs;Resident=[bool]$Resident;Transport=$Transport
+        PoolSize=$PoolSize;WarmTabs=$WarmTabs;Resident=[bool]$Resident;Transport=$Transport;Port=$Port
         StateLock=[object]::new();ConnectLock=[Threading.SemaphoreSlim]::new(1,1)
         Phase='idle';Code=$null;Connection=$null;Closing=$false;Snapshot=$null;WarmupTask=$null
     })
@@ -312,7 +357,7 @@ function Assert-BridgeAnchorOpen($Anchor,$CancelCheck) {
 
 function Connect-CopilotBridgeAnchor {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Anchor,[ValidateRange(1,300)][int]$TimeoutSec=30,[scriptblock]$CancelCheck)
+    param([Parameter(Mandatory)][hashtable]$Anchor,[ValidateRange(1,300)][int]$TimeoutSec=60,[scriptblock]$CancelCheck)
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do {
         Assert-BridgeAnchorOpen $Anchor $CancelCheck
@@ -326,7 +371,7 @@ function Connect-CopilotBridgeAnchor {
         Set-BridgeAnchorPhase $Anchor $null connecting
         $cancel=$CancelCheck
         $options=@{ClientName=$Anchor.ClientName;StateDir=$Anchor.StateDir;EdgeProfileDir=$Anchor.EdgeProfileDir
-            PoolSize=$Anchor.PoolSize;Transport=$Anchor.Transport;Resident=$Anchor.Resident;TimeoutSec=$TimeoutSec
+            PoolSize=$Anchor.PoolSize;Transport=$Anchor.Transport;Resident=$Anchor.Resident;TimeoutSec=$TimeoutSec;Port=$Anchor.Port
             CancelCheck={ $Anchor.Closing -or ($cancel -and (& $cancel)) }}
         try {
             $c=Connect-CopilotBridge @options
@@ -361,10 +406,10 @@ function Invoke-BridgeWithConnection($Target,[scriptblock]$Action,[scriptblock]$
     }
 }
 
-function Invoke-BridgeTargetHttp($Connection,$Method,$Route) {
+function Invoke-BridgeTargetHttp($Connection,$Method,$Route,[hashtable]$Extra=@{}) {
     Invoke-BridgeWithConnection $Connection {
         param($current)
-        $body=if ($Method -eq 'POST') { @{leaseId=$current.leaseId} }
+        $body=if ($Method -eq 'POST') { @{leaseId=$current.leaseId}+$Extra }
         Invoke-BridgeHttp $current $Method $Route $body
     }
 }
@@ -503,7 +548,7 @@ function Invoke-CopilotBridgeAnchorSignin {
 
 function Close-CopilotBridgeAnchor {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Anchor,[switch]$StopHost,[ValidateRange(100,60000)][int]$TimeoutMs=10000)
+    param([Parameter(Mandatory)][hashtable]$Anchor,[switch]$StopHost,[ValidateRange(100,60000)][int]$TimeoutMs=30000)
     [Threading.Monitor]::Enter($Anchor.StateLock)
     try {
         if ($Anchor.Closing) { return }

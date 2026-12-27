@@ -154,8 +154,8 @@ function modelMenus() {
 
 function modelItemName(item) {
     const primary=item.querySelector('.fai-CapabilityPickerMenuItem__primaryContentWrapper,.fui-MenuItem__content > span:first-child');
-    if(primary&&visible(primary))return primary.innerText.trim();
-    return item.innerText.trim().split('\n')[0]||item.getAttribute('aria-label')?.trim();
+    const text=primary&&visible(primary)?primary.innerText.trim():item.innerText.trim().split('\n')[0]||item.getAttribute('aria-label')?.trim()||'';
+    return modelLimit(text)?text.replace(/^((?:Claude )?Sonnet(?: \d+(?:\.\d+)*)?)[\s:：,、-]+.+$/i,'$1'):text;
 }
 
 const noSwitcher=()=>!models.length&&!!editor;
@@ -247,7 +247,9 @@ function chooseModel(items,name,result,confirmNow=false) {
     const choices=items.filter(n=>modelValue(n)===name&&(name!=='Auto'||!skipModelRx.test(modelItemName(n))));
     if(choices.length!==1)return false;
     const item=choices[0];
-    if(modelLimit(item.innerText))result.state='limited';
+    const reason=[item.innerText,item.title,item.getAttribute('aria-label'),item.getAttribute('aria-description'),
+        ...(item.getAttribute('aria-describedby')||'').split(/\s+/).filter(Boolean).map(id=>document.getElementById(id)?.textContent)].join(' ');
+    if(modelLimit(reason)){result.state='limited';result.limitScope=limitScope(reason);}
     else if(item.closest(disabledModelSel)){
         result.state='unavailable';
         result.reason='model_disabled';
@@ -257,7 +259,7 @@ function chooseModel(items,name,result,confirmNow=false) {
         item.click();
         if(confirmNow&&selectedModel(name))result.state='ready';
     }
-    if(result.state!=='waiting'&&model.getAttribute('aria-expanded')==='true')model.click();
+    if(result.state!=='waiting'&&model?.getAttribute('aria-expanded')==='true')model.click();
     return true;
 }
 
@@ -503,15 +505,19 @@ function lexicalState(){
     if(v==='true')return 'ready';
     return v!==null||editor.id==='m365-chat-editor-target-element'?'pending':'none';
 }
+function hasLimitBanner(banners=visibleBanners()){
+    const active=banners.filter(n=>n.dataset.copilotBridgeStale!==n.innerText&&modelLimit(n.innerText));
+    return active.length?limitScope(active.map(n=>n.innerText).join(' ')):false;
+}
+
 async function recoverModel(data){
-    if(data.selected&&data.selected!=='Auto'&&visibleBanners().some(n=>
-        n.dataset.copilotBridgeStale!==n.innerText&&modelLimit(n.innerText))){
-        return {state:'model',modelError:'limited',...inputDiag(data.selected,false,'limited')};
+    if(data.selected&&data.selected!=='Auto'&&hasLimitBanner()){
+        return {state:'model',modelError:'limited',limitScope:hasLimitBanner(),...inputDiag(data.selected,false,'limited')};
     }
     const r=await selectModel(data.selected||'Auto',false,data.modelPoll,data.modelElapsedMs,false,
         data.modelPrevMs,data.implicit,data.agent,data.attachCount);
     const step=r.step||(r.state==='ready'?'waiting':r.state);
-    return {state:'model',modelError:r.state,modelReason:r.reason,...inputDiag(data.selected,data.implicit,step)};
+    return {state:'model',modelError:r.state,limitScope:r.limitScope,modelReason:r.reason,...inputDiag(data.selected,data.implicit,step)};
 }
 
 function modelKind(value){
@@ -812,21 +818,54 @@ function trayReport(names,remote,confirmed,individual,urls,legacy){
 function tray(names,remote,confirmed,individual,urls=[]){
     return trayReport(names,remote,confirmed,individual,urls,arguments.length===4).status;
 }
+function limitScope(text) {
+    return /今週の[^。]{0,100}(?:利用上限|アクセスを(?:使用|使い切))|週次の(?:利用)?上限|月曜(?:日)?にに?\s*再び|weekly\b|again on Monday|access for this week/i.test(text.replace(/\s+/g,' '))?'weekly':'transient';
+}
+
 function modelLimit(text) {
     const message=text.replace(/\s+/g,' ').replace(/usage limits?\s+apply|利用上限が適用されます/gi,'');
-    return /利用上限|上限に達し|usage limit|limit reached|out of messages|(?:今週|今日|本日)の[^。]*アクセスを使用しました|アクセスを使い切りました|現在[、,]?\s*(?:Auto|オート|自動)\s*を使用しています|used your\b[^\n]*?\baccess|switched to Auto/i.test(message);
+    return limitScope(message)==='weekly'||/利用上限|上限に達し|usage limit|limit reached|out of messages|(?:今週|今日|本日)の[^。]*アクセスを使用しました|アクセスを使い切りました|現在(?:は|[、,])?\s*(?:Auto|オート|自動)\s*を使用しています|used your\b[^\n]*?\baccess|switched to Auto/i.test(message);
 }
 
 // 日次の上限は、返答の代わりに短い知らせの吹き出しだけが届く。
-// 上限の話題を扱う本物の返答と混ざらないよう、決まった二文だけの短い吹き出しに限る。
+// 上限の話題を扱う本物の返答と混ざらないよう、決まった文型の短い吹き出しに限る。
 // 吹き出しの文字には、前に「Copilot said:」、後ろに「フィードバックの共有」などの部品名が付く。
 function limitReply(n) {
+    if(n.closest('pre,code,blockquote'))return false;
     const text=n.innerText.replace(/\s+/g,' ').trim();
-    return text.length<240&&/^(?:Copilot[^。]{0,20}? )?(?:今週|今日|本日)の[^。]*モデルへの[^。]*アクセスを使用しました。\s*別の[^。]*モデルを選択するか[^。]*。[^。]{0,40}$/.test(text);
+    if(text.length>=280||n.querySelector('pre,code,table,ul,ol,h1,h2,h3,h4,blockquote'))return false;
+    const message=text.replace(/^Copilot (?:said:|の発言[:：])\s*/i,'').replace(/\s*(?:フィードバックの共有|Share feedback)$/i,'');
+    if(limitScope(message)==='weekly'&&/^(?:今週の[^。]{1,80}(?:利用上限に達しました|アクセスを(?:使用しました|使い切りました))|現在(?:は|[、,])?\s*(?:Auto|オート|自動)\s*を使用しています|(?:Claude )?(?:Sonnet|Opus|GPT)[\w. -]*は月曜(?:日)?にに?再び使用できます)(?:。(?:現在(?:は|[、,])?\s*(?:Auto|オート|自動)\s*を使用しています|(?:Claude )?(?:Sonnet|Opus|GPT)[\w. -]*は月曜(?:日)?にに?再び使用できます))*。?$/i.test(message))return true;
+    if(limitScope(message)==='weekly'&&/^(?:You(?:['’]ve| have) (?:reached|used) (?:the|your) weekly (?:usage )?limit|(?:You can use )?(?:Claude )?(?:Sonnet|Opus|GPT)[\w. -]* again on Monday)[^.]*\.?$/i.test(message))return true;
+    const [first,...rest]=message.split('。');
+    if(rest.length){
+        const access=/^(?:今週|今日|本日)の\s*(?:[^。]{0,50}モデル|(?:Claude )?(?:Sonnet|Opus|Haiku|GPT|Claude)[\w. -]{0,30})\s*(?:への|の)?(?:利用可能な)?(?:優先)?アクセスを(?:使用しました|使い切りました)$/i;
+        const reached=/^(?:(?:この)?モデル|(?:Claude )?(?:Sonnet|Opus|Haiku|GPT|Claude)[\w. -]{0,30}(?:モデル)?)\s*の(?:利用)?上限に達しました$/i;
+        return (access.test(first)||reached.test(first))&&/^(?:(?:別の(?:利用可能な)?モデルを選択(?:してください|するか、明日まで待ってから[^。]{1,50}を再度使用することができます)?|現在(?:は|[、,])?\s*(?:Auto|オート|自動)\s*を使用しています)。?)?$/i.test(rest.join('。').trim());
+    }
+    const model=/(?:Claude(?: (?:Sonnet|Opus|Haiku))?|Sonnet|Haiku|Opus|GPT|Copilot)(?:[ -]?\d+(?:\.\d+)*)?(?: model)?|this model/i;
+    const used=new RegExp("^You(?:['’]ve| have) used (?:all (?:of )?)?your (?:weekly |daily )?(?:(?:"+model.source+") )?access(?: for (?:today|this week|"+model.source+"))?$",'i');
+    const reached=new RegExp("^You(?:['’]ve| have) reached (?:the|your) usage limit for (?:"+model.source+")$",'i');
+    const main=message.replace(/\.?\s+(?:Select another model|Switched to Auto)[.!]?$/i,'').replace(/\.$/,'');
+    return used.test(main)||reached.test(main);
 }
 
 function visibleBanners() {
-    return all('[role=alert],[role=status],[data-testid*="banner" i]').filter(n=>visible(n)&&!n.closest(bubble)&&!n.querySelector(bubble));
+    const candidates=all('[role=alert],[role=status],[data-testid*="banner" i],.fui-MessageBar,[class*="MessageBar"],[class*="ChatInput__banner"],[data-testid="above-input"]')
+        .filter(n=>visible(n)&&!n.closest(bubble)&&!n.querySelector(bubble)&&
+            (!editor||!n.contains(editor))&&!n.querySelector(chipSel)&&!n.closest(chipSel));
+    return candidates.filter(n=>!candidates.some(m=>m!==n&&m.contains(n)));
+}
+
+// Messages that belong to the previous turn. A tab that still shows one is not ready for the next chat.
+function residualError() {
+    return visibleBanners().some(n=>
+        /アクセス(?:が|は)?(?:ブロック|拒否)|access (?:is |has been )?(?:blocked|denied)|セキュリティ確認|security check|混雑|high demand|policy violation|cannot assist|cannot help|ポリシー違反|対応できません|応答が中断|interrupted|エラー|error|問題が発生|something went wrong|失敗しました|failed/i.test(n.innerText));
+}
+
+function clearStaleBanners() {
+    for(const n of all('[data-copilot-bridge-stale]'))delete n.dataset.copilotBridgeStale;
+    return true;
 }
 
 function markStaleBanners() {
@@ -836,19 +875,392 @@ function markStaleBanners() {
     return true;
 }
 
+const plainHeader=/^\s*Plain Text(?=\s|コピー|Copy|1|$)\s*(?:(?:コピー|Copy)\s*)?(?:1(?!\d)\s*)?/i;
+const toolbar=/^(?:Plain Text|テキスト|Text|JSON|Python|PowerShell|Bash|Shell|Copy|コピー)(?:\s*(?:Copy|コピー))?(?:\s*1)?$/i;
+
+// The language and copy-button bar just above a code block, or undefined when the neighbour is content.
+function codeHeader(pre,root) {
+    for(let block=pre;block!==root;block=block.parentElement){
+        let header=block.previousSibling;
+        while(header && header.nodeType===3 && !header.textContent.trim())header=header.previousSibling;
+        if(!header)continue;
+        if(header.nodeType===1 && !header.matches('pre,code,p,li') && !header.querySelector('pre,p,li') &&
+            (header.matches('button,[role=button]') || header.querySelector('button,[role=button]') ||
+             toolbar.test(header.textContent.trim())))return header;
+        return;
+    }
+}
+
+const uiActionRx=/^(?:(?:コードを)?コピー(?:する)?|copy(?: code| link)?|共有(?:する)?|share|編集(?:する)?|edit(?: in .*)?|再生成|regenerate|フィードバック.*|feedback.*|(?:good|bad) response|いいね|よくないね|展開(?:する)?|expand|折りたたむ|collapse|もっと見る|show more|show less|ダウンロード|download|閉じる|close)$/i;
+const blockTags=new Set('ADDRESS,ARTICLE,ASIDE,BLOCKQUOTE,DD,DETAILS,DIV,DL,DT,FIGCAPTION,FIGURE,FOOTER,FORM,H1,H2,H3,H4,H5,H6,HEADER,HR,LI,MAIN,NAV,OL,P,PRE,SECTION,SUMMARY,TABLE,UL'.split(','));
+const languageNames={'plain text':'text','plaintext':'text','テキスト':'text','c#':'csharp','c++':'cpp','f#':'fsharp','shell script':'shell','objective-c':'objectivec'};
+
+function languageName(value) {
+    const name=(value||'').trim().toLowerCase();
+    if(languageNames[name])return languageNames[name];
+    return /^[a-z][a-z0-9+#._-]{0,30}$/.test(name)?name:'';
+}
+
+function codeLanguage(pre,header) {
+    const near=[...all('code',pre),pre,...all('[data-language],[data-lang]',pre)];
+    if(pre.parentElement&&all('pre',pre.parentElement).length===1)near.push(pre.parentElement);
+    for(const n of near){
+        const found=/(?:^|\s)lang(?:uage)?-([^\s]+)/.exec(n.getAttribute('class')||'');
+        const name=languageName(found?found[1]:n.dataset.language||n.dataset.lang);
+        if(name)return name;
+    }
+    const inner=Array.from(pre.children).find(n=>!n.matches('code')&&!n.querySelector('code')&&n.querySelector('button,[role=button]'));
+    if(!header&&!inner)return '';
+    const bar=(header||inner).cloneNode(true);
+    all('button,[role=button]',bar).forEach(n=>n.remove());
+    const own=bar.matches('button,[role=button]')?'':bar.textContent.trim();
+    return languageName(own.replace(/\s*(?:copy|コピー)?\s*1?$/i,''));
+}
+
+// Code blocks are not always drawn as <pre><code>. The helpers below serve richReply only; latest().text never uses them.
+const namedCodeSel='[data-testid*="codeBlock" i],[data-testid*="code-block" i],[class*="codeBlock" i],[class*="code-block" i],[role="code"],.monaco-editor,.cm-editor';
+const looseCodeRx=/(?:^|[^a-z])code|[a-z]Code/;
+const codePartRx=/code[\w-]*?(?:header|toolbar|title|language|label|actions?|footer|button)(?:bar|row|container|text|name|group)?(?![a-z])/i;
+const proseSel='h1,h2,h3,h4,h5,h6,ul,blockquote,th,pre';
+const knownLanguageRx=/^(?:plain ?text|テキスト|text|txt|json[5lc]?|python|py|powershell|pwsh|bash|shell(?: script)?|sh|zsh|cmd|bat(?:ch)?|javascript|js|jsx|typescript|ts|tsx|html?|xml|css|scss|less|(?:t-?|pl\/)?sql|kql|kusto|dax|vba|vb(?:\.net)?|c|c\+\+|cpp|c#|csharp|f#|fsharp|java|kotlin|swift|objective-c|go|rust|ruby|php|perl|r|scala|dart|lua|matlab|julia|haskell|groovy|ya?ml|toml|ini|csv|markdown|md|latex|mermaid|diff|dockerfile|makefile|graphql|http|terraform|bicep|cobol|fortran|assembly)$/i;
+const virtualCodeSel='.scriptor-codeblock-virtualized,[data-virtualized-code-find-root],[data-line-index]';
+const partNames=n=>(n.getAttribute('class')||'')+' '+(n.dataset.testid||'');
+const hasCode=n=>n.matches('code')||!!n.querySelector('code');
+// A button that wraps the code itself is content, not a control.
+const isControl=n=>n.matches('button,[role=button]')&&!n.querySelector('pre,code,table');
+const holdsControl=n=>isControl(n)||all('button,[role=button]',n).some(isControl);
+const isCopy=n=>/コピー|copy/i.test(label(n)||n.textContent);
+const solid=node=>Array.from(node.childNodes).filter(n=>n.nodeType===1||(n.nodeType===3&&!!n.data.trim()));
+const bareText=n=>n.nodeType===3?n.data:n.nodeType!==1||isControl(n)?'':Array.from(n.childNodes,bareText).join('');
+const barText=n=>bareText(n).replace(/\s+/g,' ').trim().replace(/\s+1$/,'');
+
+// Read the code inside one block. twins maps the detached copy to the page, where the layout is known.
+// bar tells whether a language or copy-button bar was found, extra whether text outside <code> was left out.
+function readCode(host,twins) {
+    const style=n=>getComputedStyle(twins.get(n)||n);
+    const isPre=host.tagName==='PRE',select=style(host).userSelect;
+    const collapses=n=>!/^(?:pre|break)/.test(style(n).whiteSpace);
+    const ownLine=(n,own=style(n))=>{
+        const outer=style(n.parentElement);
+        // Every child of a row-shaped flex box reports a block display.
+        if(/flex/.test(outer.display)&&!/^column/.test(outer.flexDirection))return false;
+        return blockTags.has(n.tagName)||/^(?:block|flex|grid|list-item|table|table-row|flow-root)$/.test(own.display)||
+            n.matches('[data-line]')||/(?:^|\s)(?:code-?|cm-|view-)?line(?:\s|$)/i.test(n.getAttribute('class')||'');
+    };
+    const gutter=(n,own)=>/^\s*\d[\s\d]*$/.test(n.textContent)&&(/line-?num|lineno|gutter/i.test(n.getAttribute('class')||'')||
+        n.getAttribute('aria-hidden')==='true'||(own.userSelect==='none'&&select!=='none'));
+
+    // Copilot draws a block as one element per line. The line numbers and the language live outside those elements,
+    // and the lines can arrive after the bar above them.
+    if(host.matches(virtualCodeSel)||host.querySelector(virtualCodeSel)){
+        const rows=new Map(all('[data-line-index]',host).map(n=>[Number(n.dataset.lineIndex),n.textContent.replace(/\r?\n$/,'')]));
+        const name=host.querySelector('[data-testid*="code-identity" i]');
+        const code=[...rows].sort((a,b)=>a[0]-b[0]).map(row=>row[1]).join('\n').replace(/\u00A0/g,' ');
+        return {language:name?languageName(barText(name)):'',code:code.trim()?code.replace(/\s+$/,''):'',bar:true,extra:false};
+    }
+
+    const skip=new Set();
+    let language='',bar=false;
+    const drop=n=>{language=language||languageName(barText(n));skip.add(n);bar=true;};
+    for(const n of all('*',host)){
+        if(!n.closest('code')&&!hasCode(n)&&!skip.has(n.parentElement)&&(codePartRx.test(partNames(n))||
+            (/header|toolbar/i.test(partNames(n))&&(holdsControl(n)||knownLanguageRx.test(barText(n))))))drop(n);
+    }
+    let inner=host,kids;
+    while((kids=solid(inner).filter(n=>!skip.has(n))).length===1&&kids[0].nodeType===1&&!kids[0].matches('code,br'))inner=kids[0];
+    while(kids.length>1&&kids[0].nodeType===1&&!hasCode(kids[0])){
+        const first=kids[0],text=barText(first),known=knownLanguageRx.test(text);
+        const beside=kids[1].nodeType===1&&holdsControl(kids[1]);
+        if(!(holdsControl(first)?!text||known||languageName(text)||/^[\w.-]+\.\w{1,8}$/.test(text):known&&(beside||!isPre)))break;
+        drop(first);
+        kids.shift();
+    }
+    bar=bar||all('button,[role=button]',host).some(n=>isControl(n)&&isCopy(n));
+
+    let extra='';
+    const read=(node,inside)=>{
+        let out='';
+        for(const child of node.childNodes){
+            if(child.nodeType===3){
+                if(!inside){extra+=child.data;continue;}
+                const near=[child.previousElementSibling,child.nextElementSibling];
+                if(!child.data.trim()&&collapses(node)&&near.some(n=>n&&ownLine(n)))continue;
+                out+=child.data;
+                continue;
+            }
+            if(child.nodeType!==1||skip.has(child)||isControl(child)||child.matches('[role=status],[role=tooltip]'))continue;
+            if(child.tagName==='BR'){if(inside)out+='\n';continue;}
+            const own=style(child),code=hasCode(child);
+            if(gutter(child,own)||(own.display==='none'&&!code))continue;
+            const text=read(child,inside||child.tagName==='CODE');
+            if(!inside&&!code)continue;
+            if(!ownLine(child,own)){out+=text;continue;}
+            if(out&&!out.endsWith('\n'))out+='\n';
+            out+=text;
+            const next=child.nextSibling;
+            if(next&&!text.endsWith('\n')&&!(next.nodeType===3&&/^\r?\n/.test(next.data)&&!collapses(node)))out+='\n';
+        }
+        return out;
+    };
+    const monaco=host.querySelector('.view-lines');
+    let code;
+    if(monaco){
+        // Monaco places its lines by position, not in document order.
+        code=all('.view-line',monaco).map(n=>[parseFloat(n.style.top)||0,n.textContent]).sort((a,b)=>a[0]-b[0]).map(n=>n[1]).join('\n');
+    }else{
+        const body=host.querySelector('.cm-content')||host;
+        code=read(body,body.tagName==='CODE'||!all('code',body).some(n=>n.textContent.trim()));
+    }
+    code=code.replace(/\r\n?/g,'\n').replace(plainHeader,'');
+    code=isPre?code.replace(/^\n/,'').replace(/\n+$/,''):code.replace(/ /g,' ').replace(/^(?:[^\S\n]*\n)+/,'').replace(/\s+$/,'');
+    return {language,code,bar,extra:!/^[\s\d]*$/.test(extra)};
+}
+
+// Turn code blocks drawn without <pre> into <pre>, and return the language and code of every block.
+function findCode(root,twins) {
+    const found=new Map();
+    // Blocks whose bar is on the page while the code is not.
+    found.pending=0;
+    const replace=(host,read,language)=>{
+        const pre=document.createElement('pre');
+        pre.textContent=read.code;
+        found.set(pre,{language:codeLanguage(host)||language||read.language,code:read.code});
+        host.replaceWith(pre);
+    };
+    const free=n=>root.contains(n)&&!n.closest('pre,button,[role=button]');
+    for(const n of all(namedCodeSel+',[data-testid*="code" i]',root)){
+        const named=n.matches(namedCodeSel);
+        if(!free(n)||(!named&&!looseCodeRx.test(n.dataset.testid))||n.querySelector(proseSel))continue;
+        if(!hasCode(n)&&codePartRx.test(partNames(n)))continue;
+        // A wrapper around prose or several blocks is not a block; its parts are looked at on their own.
+        const parts=all(namedCodeSel,n).filter(p=>hasCode(p)||!codePartRx.test(partNames(p)));
+        const paragraphs=all('p',n);
+        if(paragraphs.length&&(!named||(parts.length&&paragraphs.some(p=>!parts.some(o=>o.contains(p))))))continue;
+        if(all('button,[role=button]',n).filter(b=>isControl(b)&&isCopy(b)).length>1)continue;
+        const read=readCode(n,twins);
+        if(!read.code){if(named&&read.bar){n.remove();found.pending++;}continue;}
+        if((read.extra||(paragraphs.length&&!parts.length))&&!read.bar)continue;
+        const lines=read.code.includes('\n'),live=getComputedStyle(twins.get(n)||n);
+        const boxed=blockTags.has(n.tagName)||n.tagName.includes('-')||/^(?:block|flex|grid)$/.test(live.display);
+        if(lines||read.bar||(boxed&&(named||hasCode(n)||/mono|consolas|courier/i.test(live.fontFamily))))replace(n,read);
+    }
+    // A language and copy-button bar followed by a body, without any telling name.
+    for(const button of all('button,[role=button]',root)){
+        if(!root.contains(button)||button.closest('pre')||!isControl(button)||((label(button)||button.textContent.trim())&&!isCopy(button)))continue;
+        let bar=button;
+        for(let up=bar.parentElement;up!==root&&!up.querySelector('pre,code');up=up.parentElement){
+            const text=barText(up);
+            if(text&&!knownLanguageRx.test(text))break;
+            bar=up;
+        }
+        const around=solid(bar.parentElement),at=around.indexOf(bar),body=around[at+1];
+        if(!body||body.nodeType!==1||body.matches('p,'+proseSel)||body.querySelector('p,'+proseSel)||holdsControl(body))continue;
+        let language=barText(bar),lead;
+        if(!language&&at&&around[at-1].nodeType===1&&!hasCode(around[at-1])){lead=around[at-1];language=barText(lead);}
+        if(!knownLanguageRx.test(language)){language='';lead=null;}
+        const read=readCode(body,twins);
+        if(!read.code||read.extra||(!language&&!hasCode(body)))continue;
+        // Lines may sit beside the bar without a box of their own.
+        const rest=around.slice(at+2);
+        if(!hasCode(body)&&bar.parentElement!==root&&(lead?at===1:at===0)&&rest.length&&
+            rest.every(n=>n.nodeType===1&&n.tagName===body.tagName&&n.className===body.className&&!holdsControl(n)&&!n.querySelector('p,'+proseSel))){
+            read.code=[body,...rest].map(n=>readCode(n,twins).code).join('\n');
+            rest.forEach(n=>n.remove());
+        }
+        replace(body,read,languageName(language));
+        bar.remove();
+        if(lead)lead.remove();
+    }
+    // <code> standing alone as a block. Code inside a sentence, a table cell or a heading stays inline.
+    for(const n of all('code',root)){
+        if(!free(n)||n.closest('td,th,a,h1,h2,h3,h4,h5,h6')||n.querySelector('pre'))continue;
+        let edge=n;
+        while(edge.parentElement!==root&&edge.parentElement.tagName==='SPAN'&&solid(edge.parentElement).length===1)edge=edge.parentElement;
+        const around=solid(edge.parentElement),at=around.indexOf(edge);
+        if([around[at-1],around[at+1]].some(o=>o&&(o.nodeType===3||!(blockTags.has(o.tagName)||o.tagName==='BR'))))continue;
+        const read=readCode(n,twins);
+        const boxed=!edge.parentElement.matches('p,li')&&/^(?:block|grid)$/.test(getComputedStyle(twins.get(n)||n).display);
+        if(read.code&&(read.code.includes('\n')||boxed))replace(n,read);
+    }
+    for(const pre of all('pre',root)){
+        if(pre.parentElement.closest('pre'))continue;
+        const header=codeHeader(pre,root);
+        const bar=header&&!header.querySelector('code,table,h1,h2,h3,h4,h5,h6,blockquote')&&!header.matches('table,h1,h2,h3,h4,h5,h6,blockquote')&&
+            barText(header).length<=60?header:undefined;
+        const own=found.get(pre)||readCode(pre,twins);
+        found.set(pre,{language:codeLanguage(pre,bar)||own.language,code:own.code});
+        if(bar)bar.remove();
+    }
+    return found;
+}
+
+const fenceFor=(text,least)=>'`'.repeat(Math.max(least,...(text.match(/`+/g)||[]).map(run=>run.length+1)));
+
+// Rebuild Markdown, code blocks and citations from a copy of the answer without its reasoning and tool panels.
+function richReply(reply) {
+    const root=reply.cloneNode(true),shown=all('*',reply);
+    const twins=new WeakMap(all('*',root).map((n,i)=>[n,shown[i]]));
+    // Whether the page shows line breaks inside text as they are.
+    const keepLines=/pre/.test(getComputedStyle(reply).whiteSpace);
+    all(panelSel,root).forEach(n=>n.remove());
+    all('style,script,svg,template',root).forEach(n=>n.remove());
+    const codeBlocks=[],citations=[],codes=findCode(root,twins),seen=new Set();
+    all('button,[role=button]',root).forEach(n=>{
+        const name=label(n)||n.textContent.trim();
+        if(isControl(n)&&(!name||uiActionRx.test(name)))n.remove();
+    });
+    all('h5,h6',root).forEach(n=>{if(/^Copilot(?: said)?\s*[:：]?$/i.test(n.textContent.trim()))n.remove();});
+    const webUrl=a=>/^https?:$/.test(a.protocol)?a.href:'';
+    for(const a of all('a[href]',root)){
+        const url=webUrl(a),shown=a.textContent.replace(/\s+/g,' ').trim();
+        const named=(a.getAttribute('aria-label')||a.title||'').trim();
+        if(!url||seen.has(url)||uiActionRx.test(shown||named)||/^https:\/\/asyncgw\.teams\.microsoft\.com\//i.test(url))continue;
+        seen.add(url);
+        citations.push({title:(/^[\[(]?\d{0,3}[\])]?$/.test(shown)?named||shown:shown)||a.hostname,url});
+    }
+    const wrap=(text,mark)=>{
+        const [,before,body,after]=/^(\s*)([\s\S]*?)(\s*)$/.exec(text);
+        return body?before+mark+body+mark+after:text;
+    };
+    // Whitespace on both sides of a tag boundary shows as one space.
+    const glue=(a,b)=>!keepLines&&/ $/.test(a)&&b.startsWith(' ')?a+b.slice(1):a+b;
+    function inline(node,cell) {
+        if(node.nodeType===3)return keepLines?node.data:node.data.replace(/[ \t\r\n\f]+/g,' ');
+        if(node.nodeType!==1)return '';
+        const tag=node.tagName;
+        if(tag==='BR')return '\n';
+        if(tag==='PRE')return codeSpan(block(node),cell);
+        if(tag==='CODE')return codeSpan(node.textContent,cell);
+        if(tag==='IMG'){
+            const alt=(node.alt||'').trim();
+            return /^https?:/i.test(node.src)?`![${alt}](${node.src})`:alt;
+        }
+        if(tag==='INPUT')return node.type==='checkbox'?(node.checked?'[x] ':'[ ] '):'';
+        const text=Array.from(node.childNodes,n=>inline(n,cell)).reduce(glue,'');
+        if(tag==='STRONG'||tag==='B')return node.parentElement.closest('strong,b')?text:wrap(text,'**');
+        if(tag==='EM'||tag==='I')return node.parentElement.closest('em,i')?text:wrap(text,'*');
+        if(tag==='DEL'||tag==='S')return wrap(text,'~~');
+        if(tag==='A'&&node.hasAttribute('href')){
+            const url=webUrl(node),shown=text.replace(/\s+/g,' ').trim();
+            if(!url||!shown||uiActionRx.test(shown))return text;
+            return `[${shown.replace(/([\[\]])/g,'\\$1')}](${url.replace(/\(/g,'%28').replace(/\)/g,'%29')})`;
+        }
+        return blockTags.has(tag)?'\n'+text+'\n':text;
+    }
+    function codeSpan(text,cell) {
+        if(!text)return '';
+        const mark=fenceFor(text,1),pad=/^`|`$/.test(text)?' ':'';
+        return cell?text.split('\n').filter(Boolean).map(line=>mark+pad+line+pad+mark).join('\n'):mark+pad+text+pad+mark;
+    }
+    const tidy=text=>text.split('\n').map(line=>line.trim()).join('\n').replace(/\n{3,}/g,'\n\n').trim();
+    const block=pre=>{
+        const found=codes.get(pre);
+        codeBlocks.push(found);
+        return found.code;
+    };
+    const indent=(text,pad)=>text.split('\n').map((line,i)=>i&&line?pad+line:line).join('\n');
+    function list(node) {
+        let number=node.tagName==='OL'?(parseInt(node.getAttribute('start'),10)||1):0;
+        const items=[];
+        for(const child of node.children){
+            if(child.tagName!=='LI'){
+                // Some editors place a nested list beside its item instead of inside it.
+                if(/^[OU]L$/.test(child.tagName)&&items.length)items.push('  '+indent(list(child),'  '));
+                continue;
+            }
+            if(number&&child.hasAttribute('value'))number=parseInt(child.getAttribute('value'),10)||number;
+            const mark=number?`${number++}. `:'- ';
+            items.push(mark+indent(children(child,true),' '.repeat(mark.length)));
+        }
+        return items.join('\n');
+    }
+    function table(node) {
+        const rows=all('tr',node).filter(r=>r.closest('table')===node).map(r=>
+            all('th,td',r).filter(c=>c.closest('tr')===r).flatMap(c=>{
+                const text=tidy(inline(c,true)).replace(/\|/g,'\\|').replace(/\n+/g,'<br>');
+                return [text,...Array(Math.min(50,Math.max(1,c.colSpan||1))-1).fill('')];
+            })).filter(r=>r.length);
+        if(!rows.length)return '';
+        const width=Math.max(...rows.map(r=>r.length));
+        const line=cells=>'| '+Array.from({length:width},(_,i)=>cells[i]||'').join(' | ')+' |';
+        return [line(rows[0]),line(Array(width).fill('---')),...rows.slice(1).map(line)].join('\n');
+    }
+    const hasBlock=node=>node.nodeType===1&&(blockTags.has(node.tagName)||Array.from(node.childNodes).some(hasBlock));
+    function children(node,tight) {
+        const parts=[];
+        let run='';
+        const flush=()=>{
+            const text=tidy(run);
+            if(text)parts.push({text,list:false});
+            run='';
+        };
+        for(const child of node.childNodes){
+            if(!hasBlock(child)){run=glue(run,inline(child));continue;}
+            flush();
+            const text=single(child);
+            if(text)parts.push({text,list:/^[OU]L$/.test(child.tagName)});
+        }
+        flush();
+        return parts.map((part,i)=>(i?(tight&&part.list?'\n':'\n\n'):'')+part.text).join('');
+    }
+    function single(node) {
+        const tag=node.tagName;
+        if(/^H[1-6]$/.test(tag)){
+            const text=tidy(inline({nodeType:1,tagName:'SPAN',childNodes:node.childNodes})).replace(/\n+/g,' ');
+            return text&&'#'.repeat(Number(tag[1]))+' '+text;
+        }
+        if(tag==='PRE'){
+            const code=block(node),fence=fenceFor(code,3);
+            return fence+codes.get(node).language+'\n'+code+(code?'\n':'')+fence;
+        }
+        if(tag==='TABLE')return table(node);
+        if(tag==='UL'||tag==='OL')return list(node);
+        if(tag==='BLOCKQUOTE')return children(node).split('\n').map(line=>line?'> '+line:'>').join('\n');
+        if(tag==='HR')return '---';
+        return children(node);
+    }
+    return {markdown:children(root).trim(),codeBlocks,citations,pendingCode:codes.pending};
+}
+
+// Lines of a long page may be drawn only near the visible area.
+function revealCode() {
+    const waiting=all('.scriptor-codeblock-virtualized').filter(n=>!n.querySelector('[data-line-index]'));
+    if(waiting.length)waiting.at(-1).scrollIntoView({block:'center'});
+    return waiting.length;
+}
+
 function latest() {
     const user=all(userSel).at(-1);
     const after=n=>user&&!!(user.compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING);
     const banners=visibleBanners();
-    const limit=banners.some(n=>n.dataset.copilotBridgeStale!==n.innerText&&modelLimit(n.innerText))||
-        all('[role=article]').some(n=>after(n)&&visible(n)&&limitReply(n));
+    const bannerScope=hasLimitBanner(banners),bannerLimit=!!bannerScope;
+    const outer=nodes=>nodes.filter(n=>!nodes.some(o=>o!==n&&o.contains(n)));
+    const current=n=>after(n)&&visible(n)&&!n.closest(panelSel+','+userSel);
+    const articles=outer(all('[role=article]').filter(current));
+    const answers=outer(all(answerSel).filter(current));
+    const shell=articles.filter(n=>!answers.some(a=>n.contains(a)||a.contains(n))).at(-1);
+    const shellText=shell?shell.innerText.replace(/\s+/g,' ').trim():'';
+    const refusedText=/policy violation|cannot assist|cannot help|ポリシー違反|対応できません/i;
+    const temporary=text=>!refusedText.test(text)&&/エラーが発生|問題が発生|一時的に利用できません|応答できませんでした|something went wrong|temporarily unavailable|couldn['’]t\s+respond/i.test(text);
+    const body=shellText.replace(/^Copilot(?:\s+(?:said|の発言))?[:：]?\s*/i,'')
+        .replace(/(?:\s*(?:再試行|再生成|Retry|Try again|フィードバック(?:の共有)?|(?:Share )?feedback))+$/i,'').trim();
+    let shellKind=!shell?'none':!body?'empty':'other';
+    if(shellKind==='other'&&shellText.length<280&&!shell.querySelector('pre,code,table,ul,ol,h1,h2,h3,h4,blockquote')){
+        if(modelLimit(shellText))shellKind='limit';
+        else if(temporary(shellText))shellKind='error';
+    }
+    const counts={shellKind,shellLen:shellText.length,bannerError:banners.some(n=>temporary(n.innerText)),
+        bannerTextCount:banners.filter(n=>n.innerText.trim()).length,bannerLimit,answerCount:answers.length,articleCount:articles.length,bannerCount:banners.length};
+    const notices=outer([...new Set([...articles,...answers])]).filter(limitReply);
+    const limit=bannerLimit||notices.length>0;
+    counts.limitScope=bannerScope==='weekly'||notices.some(n=>limitScope(n.innerText)==='weekly')||
+        (shellKind==='limit'&&limitScope(shellText)==='weekly')?'weekly':'transient';
     const security=banners.some(n=>/セキュリティ確認|security check/i.test(n.innerText));
     const blocked=banners.some(n=>/混雑|high demand/i.test(n.innerText));
-    const refused=banners.some(n=>after(n)&&/policy violation|cannot assist|cannot help|ポリシー違反|対応できません/i.test(label(n)));
+    const refused=refusedText.test(shellText)||banners.some(n=>after(n)&&refusedText.test(label(n)));
     const truncated=banners.some(n=>after(n)&&/応答が中断|response was interrupted/i.test(label(n)))||
         buttons.some(n=>after(n)&&!n.closest(bubble)&&/^(生成を続ける|続けて生成|continue generating)$/i.test(label(n)));
-    const nodes=all(answerSel).filter(n=>after(n)&&!n.closest(panelSel)&&visible(n));
-    const reply=nodes.filter(n=>!nodes.some(o=>o!==n&&o.contains(n))).at(-1);
+    const reply=answers.at(-1);
     const panels=all(panelSel).filter(n=>(after(n)||(reply&&reply.contains(n)))&&!n.parentElement.closest(panelSel));
     const toolText=panels
         .flatMap(panel=>all('pre,code',panel).filter(n=>!n.parentElement.closest('pre,code')))
@@ -866,22 +1278,14 @@ function latest() {
     for(let i=0;i<activityLen;i++) activityHash=Math.imul(activityHash^activity.charCodeAt(i),16777619)>>>0;
     const busy=all(busySel+',button').some(n=>after(n)&&visible(n)&&(n.matches(busySel)||/^(停止|生成を停止|応答を停止|Stop|Stop generating|Stop responding)$/i.test(label(n))));
     const links=reply?all('a[href]',reply).filter(n=>!n.closest(panelSel)&&(/^(sandbox:\/mnt\/data\/|https:\/\/asyncgw\.teams\.microsoft\.com\/v1\/objects\/)/i.test(n.href)||n.href.startsWith('blob:'+location.origin+'/')||(/^https:\/\/(?:[a-z0-9-]+\.sharepoint\.com|1drv\.ms|onedrive\.live\.com)\//i.test(n.href)&&!/:f:|%3af%3a/i.test(n.pathname)))):[];
-    if(!reply)return {text:'',toolText,activityHash,activityLen,links,limit,security,blocked,refused,truncated,busy,progress:progress.length};
+    if(!reply)return {text:'',toolText,activityHash,activityLen,links,...counts,limit,security,blocked,refused,truncated,busy,progress:progress.length,markdown:'',codeBlocks:[],citations:[],pendingCode:0};
     const copy=reply.cloneNode(true);
     all(panelSel,copy).forEach(n=>n.remove());
-    const plainHeader=/^\s*Plain Text(?=\s|コピー|Copy|1|$)\s*(?:(?:コピー|Copy)\s*)?(?:1(?!\d)\s*)?/i;
-    const toolbar=/^(?:Plain Text|テキスト|Text|JSON|Python|PowerShell|Bash|Shell|Copy|コピー)(?:\s*(?:Copy|コピー))?(?:\s*1)?$/i;
+    const rich=richReply(reply);
     // Keep preceding code blocks identifiable while checking adjacent headers.
     all('pre',copy).reverse().forEach(n=>{
-        for(let block=n;block!==copy;block=block.parentElement){
-            let header=block.previousSibling;
-            while(header && header.nodeType===3 && !header.textContent.trim())header=header.previousSibling;
-            if(!header)continue;
-            if(header.nodeType===1 && !header.matches('pre,code,p,li') && !header.querySelector('pre,p,li') &&
-                (header.matches('button,[role=button]') || header.querySelector('button,[role=button]') ||
-                 toolbar.test(header.textContent.trim())))header.remove();
-            break;
-        }
+        const header=codeHeader(n,copy);
+        if(header)header.remove();
         all('button,[role=button]',n).forEach(b=>b.remove());
         const code=all('code',n).filter(c=>!n.contains(c.parentElement.closest('code')));
         const body=code.length?code.map(c=>c.textContent).join(''):n.textContent;
@@ -897,7 +1301,7 @@ function latest() {
             if(prev && prev.textContent && !prev.textContent.endsWith('\n'))list.before('\n');
         }
     });
-    return {text:copy.textContent.replace(plainHeader,'').trim(),toolText,activityHash,activityLen,links,limit,security,blocked,refused,truncated,busy,progress:progress.length};
+    return {text:copy.textContent.replace(plainHeader,'').trim(),toolText,activityHash,activityLen,links,...counts,limit,security,blocked,refused,truncated,busy,progress:progress.length,...rich};
 }
 
 const promptText=s=>s.replace(/[\s\u200B-\u200D\u2060\uFEFF\u00A0]/g,'');

@@ -129,7 +129,7 @@ function Get-BridgePageOrigin([switch]$InitialWait) {
     Get-BridgeOrigin $result.result.value
 }
 
-$bridgeDomNames='all,visible,label,buttons,editor,composer,composerReady,lexicalState,inputDiag,chipSel,fresh,model,selectedModel,selectModel,recoverModel,clearImplicitModel,markStaleBanners,uploadInput,ensureAuto,plusButton,chooserProbe,plusPoint,fallbackInput,uploadSel,uploadItem,markInputs,newFileInput,resetInlineAttachments,markInlineAttachments,trayScope,tray,trayReport,latest,promptBody,promptText,lexicalText,inputLength,sendButton,sendState'
+$bridgeDomNames='all,visible,label,buttons,editor,composer,composerReady,lexicalState,inputDiag,chipSel,fresh,model,selectedModel,selectModel,recoverModel,clearImplicitModel,hasLimitBanner,markStaleBanners,clearStaleBanners,uploadInput,ensureAuto,plusButton,chooserProbe,plusPoint,fallbackInput,uploadSel,uploadItem,markInputs,newFileInput,resetInlineAttachments,markInlineAttachments,trayScope,tray,trayReport,residualError,latest,revealCode,promptBody,promptText,lexicalText,inputLength,sendButton,sendState'
 
 function Get-BridgeDomScript {
     'globalThis.__copilotBridgeDom=()=>{'+$session.Dom+";return {$bridgeDomNames};};"
@@ -255,11 +255,13 @@ function Start-Warmup {
     }
 }
 
-function Stop-BridgeBrowser($Browser,[int]$TimeoutMs=3000) {
+# Group を渡すと、本体の後に残る補助プロセスも含めて、いなくなるまで待つ。
+function Stop-BridgeBrowser($Browser,[int]$TimeoutMs=15000,$Group=$null) {
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $killed=$false
     try {
         if ($Browser.Child -and !$Browser.Child.HasExited) {
             if ($Browser.Socket) {
-                $timer=[Diagnostics.Stopwatch]::StartNew()
                 $Browser.Deadline=[datetime]::UtcNow.AddMilliseconds($TimeoutMs)
                 try {
                     if ($Browser.Socket.State -ne 'Open') {
@@ -273,9 +275,14 @@ function Stop-BridgeBrowser($Browser,[int]$TimeoutMs=3000) {
                 $null=$Browser.Child.WaitForExit([int]$left)
             }
             if (!$Browser.Child.HasExited) {
+                $killed=$true
                 try { $Browser.Child.Kill() } catch { if (!$Browser.Child.HasExited) { throw } }
                 $null=$Browser.Child.WaitForExit(2000)
             }
+        }
+        if ($Group -and $Group.PSObject.Methods['WaitForExit']) {
+            $left=if ($killed) { 0 } else { [Math]::Max(3000,$TimeoutMs-$timer.ElapsedMilliseconds) }
+            if (!$Group.WaitForExit([int]$left) -and !$Group.Terminate(5000)) { Write-Warning 'Edge processes remain' }
         }
     } finally {
         try { if ($Browser.Socket) { $Browser.Socket.Dispose() } }
@@ -288,7 +295,7 @@ function Stop-BridgeBrowser($Browser,[int]$TimeoutMs=3000) {
 }
 
 function Dispose {
-    try { Stop-BridgeBrowser $session.Browser }
+    try { Stop-BridgeBrowser $session.Browser -Group $Options['Group'] }
     finally {
         Exit-BridgeEdgeProfile $Options.Profile
         $Shared.ProfileLock='free'
@@ -443,6 +450,74 @@ function Open-AgentChat($Url,[switch]$SkipAuto) {
     if (!$SkipAuto) { Select-BridgeModel Auto }
 }
 
+$bridgeNewChatScript='const b=buttons.find(n=>n.dataset.testid==="new-chat-button"||/^(New chat|新しいチャット)/i.test(label(n)));if(b)b.click();return !!b;'
+$bridgeTabMaxTurns=50
+
+# 発言も回答も下書きも添付もなく、前の回答のエラーも残っていない、入力できる新しいチャットか。
+function Test-BridgeChatReset {
+    try { Invoke-BridgePage 'return fresh()&&composerReady()&&!residualError()&&!/^\/chat\/conversation\/[^/]/.test(location.pathname)&&clearStaleBanners();' }
+    catch {
+        # 画面の切り替わりの途中では、評価の場所が消えることがある。
+        if ($_.Exception.Message -cne 'cdp_error') { throw }
+        $false
+    }
+}
+
+function Wait-BridgeChatReset([datetime]$Until) {
+    $clear=0
+    for ($poll=0;[datetime]::UtcNow -lt $Until;$poll++) {
+        Assert-BridgeActive $context
+        # 描き直しの一瞬だけ空に見えた画面を、戻ったと数えない。
+        if (Test-BridgeChatReset) { $clear++ } else { $clear=0 }
+        if ($clear -ge 2) { return $true }
+        Start-Sleep -Milliseconds (Get-BridgeBackoffMs $poll)
+    }
+    $false
+}
+
+# 終わった会話のタブを、閉じずに新しいチャットへ戻す。同じタブを使い続けられるときは $true。
+# 時間切れ、切断、想定外の場所では、そのタブを残さずに閉じて作り直し、$false を返す。
+function Reset-BridgeChatTab {
+    $kept=$false
+    if ($session['Target'] -and $session['Socket'] -and $session.Socket.State -eq 'Open' -and !$session['Agent'] -and
+        [int]$session['TabTurns'] -lt $bridgeTabMaxTurns) {
+        $clock=$context.Clock
+        $now=[datetime]::UtcNow
+        $limit=$now.AddSeconds(6)
+        $context.Clock=@{Last=$now;End=$limit}
+        $session.Deadline=$limit
+        # つなぎ直しの処理に、気づかないうちに別のタブを作らせない。
+        $bridgeReadingResponse=$true
+        try {
+            $session.Origin=Get-BridgePageOrigin
+            $kept=Test-BridgeChatReset
+            if (!$kept) {
+                if (Invoke-BridgePage $bridgeNewChatScript) { $kept=Wait-BridgeChatReset $now.AddSeconds(2) }
+                if (!$kept) {
+                    $null=Invoke-BridgeCdp Page.navigate @{url=$BridgeChatUrl}
+                    $kept=Wait-BridgeChatReset $limit
+                }
+                if ($kept) { $session.Origin=Get-BridgePageOrigin }
+            }
+        } catch {
+            $kept=$false
+            if ($context.Shared.Exit) { throw 'cancelled' }
+        } finally {
+            $session.Remove('Deadline')
+            $context.Clock=$clock
+            $bridgeReadingResponse=$false
+        }
+    }
+    foreach ($key in 'ResumePending','FailedLinks','PartialArtifacts') { $session.Remove($key) }
+    if (!$kept) {
+        $null=Open-NewChat
+        return $false
+    }
+    $session.ConversationUrl=$null
+    $session.Selected='Auto'
+    $true
+}
+
 function Open-NewChat {
     Close-BridgeTab
     New-BridgeTab
@@ -450,13 +525,16 @@ function Open-NewChat {
     Open-BridgePage $BridgeChatUrl
     Wait-BridgePage
     if (!(Invoke-BridgePage 'return fresh();')) {
-        $null=Invoke-BridgePage 'const b=buttons.find(n=>n.dataset.testid==="new-chat-button"||/^(New chat|新しいチャット)/i.test(label(n)));if(b)b.click();return !!b;'
+        $null=Invoke-BridgePage $bridgeNewChatScript
         while (!(Invoke-BridgePage 'return fresh();')) { Assert-BridgeActive $context; Start-Sleep -Milliseconds 150 }
     }
     $model=Get-BridgePreferredModel
     if ($model -cne 'Auto') {
         try { Select-BridgeModel $model; return }
-        catch { if ($_.Exception.Message -notin 'model_unavailable','model_limit') { throw } }
+        catch {
+            if ($_.Exception.Message -eq 'model_limit') { Set-BridgeModelLimited $model -LimitScope $_.Exception.Data['limitScope'] }
+            elseif ($_.Exception.Message -ne 'model_unavailable') { throw }
+        }
     }
     Select-BridgeModel Auto -Discover:(!$Shared.ModelsScanned)
 }
@@ -500,7 +578,7 @@ function Select-BridgeModel($Name,[switch]$Discover,[switch]$ForceScan) {
             $scanned=$true
         }
         if ($step.state -eq 'ready' -and ($scanned -or $reason -ceq 'menu_incomplete_timeout')) { return }
-        if ($step.state -eq 'limited') { throw 'model_limit' }
+        if ($step.state -eq 'limited') { throw (New-BridgeLimitFailure $step) }
         if ($step.state -eq 'unavailable') { throw (New-BridgeFailure model_unavailable $reason) }
         $poll++
         Start-Sleep -Milliseconds 50

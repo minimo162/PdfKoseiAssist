@@ -28,7 +28,7 @@ function Resolve-KoseiDropInputs {
         if (![IO.File]::Exists($full)) { throw ('「' + [IO.Path]::GetFileName($path) + '」が見つかりません。ZIPの中のファイルは、先に「すべて展開」してから選んでください。') }
         if (-not ($result -contains $full)) { $result.Add($full) }
     }
-    if ($result.Count -eq 0) { throw '校正するファイルを選んで、右クリックの「送る」→「PDF校正アシストで校正」から実行してください。' }
+    if ($result.Count -eq 0) { throw '校正するファイルを選んで右クリックし、「送る」の「PDF校正アシストで校正」から実行してください。' }
     if ($result.Count -gt $script:KoseiDropMaxInputs) { throw ('1回に選べるのは' + $script:KoseiDropMaxInputs + 'ファイル（校正する文書1つと、比べる資料5つ）までです。ファイルを減らして、もう一度「送る」を実行してください。') }
     return $result.ToArray()
 }

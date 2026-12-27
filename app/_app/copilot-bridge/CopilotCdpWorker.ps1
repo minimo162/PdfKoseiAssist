@@ -28,7 +28,7 @@ function Invoke-BridgeModelPage($Script,$Data=@{},$Stage='focus',$Info=@{}) {
         if (!$modelStart) { $modelStart=[Diagnostics.Stopwatch]::StartNew() }
         # ここはまだ送信前。次の候補で続けるときに、入れかけの本文を残さない。
         if ($page.modelError -cin 'limited','unavailable') { $session.ResetInput=$true }
-        if ($page.modelError -ceq 'limited') { throw 'model_limit' }
+        if ($page.modelError -ceq 'limited') { throw (New-BridgeLimitFailure $page) }
         if ($page.modelError -ceq 'unavailable') { throw (New-BridgeFailure model_unavailable $page.modelReason) }
         if ($modelStart.ElapsedMilliseconds -ge $BridgeInputTiming.ModelMs) {
             $Info.elapsedMs=$modelStart.ElapsedMilliseconds
@@ -82,7 +82,7 @@ return {state:'ok',...d,before:inputLength(),expected:lexicalText(data.part).len
                 throw (New-BridgeInputFailure focus_not_editor focus $focus $info)
             }
         } else { throw 'input_failed' }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds (Get-BridgeBackoffMs ($info.attempts-1))
     }
     Assert-BridgeActive $context
     $null=Invoke-BridgeCdp Input.insertText @{text=$Part}
@@ -92,6 +92,7 @@ return {state:'ok',...d,before:inputLength(),expected:lexicalText(data.part).len
     $info.fallbackUsed=$false
     $info.attempts=0
     $growthStart=0
+    $growthPolls=0
     $focusStart=$null
     $stage='insert'
     $page=$focus
@@ -113,7 +114,8 @@ return {state:'ok',...d,before:inputLength(),expected:lexicalText(data.part).len
             throw (New-BridgeInputFailure growth_partial insert $page $info)
         }
         if ($info.elapsedMs-$growthStart -lt $BridgeInputTiming.GrowthMs) {
-            Start-Sleep -Milliseconds 100
+            Start-Sleep -Milliseconds (Get-BridgeBackoffMs $growthPolls)
+            $growthPolls++
             continue
         }
         if ($info.fallbackUsed) { throw (New-BridgeInputFailure growth_after_fallback fallback $page $info) }
@@ -145,6 +147,7 @@ return {state:ok?'ok':'exec',execOk:ok,...inputDiag(data.selected,data.implicit)
             $info.fallbackUsed=$true
             $stage='fallback'
             $growthStart=$info.elapsedMs
+            $growthPolls=0
             continue
         }
         if ($state -ceq 'hydrating') {
@@ -160,7 +163,7 @@ return {state:ok?'ok':'exec',execOk:ok,...inputDiag(data.selected,data.implicit)
             $info.fallbackUsed=$state -ceq 'exec'
             throw (New-BridgeInputFailure fallback_rejected fallback $page $info)
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds (Get-BridgeBackoffMs ($info.attempts-1))
     }
 }
 
@@ -176,18 +179,20 @@ function Set-BridgeInlineAttachments($Action) {
             throw (New-BridgeInputFailure "inline_${Action}_failed" inline $null @{
                 editorFound=$false;attempts=$attempts;elapsedMs=$timer.ElapsedMilliseconds})
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds (Get-BridgeBackoffMs ($attempts-1))
     }
 }
 
 function Wait-BridgeSent($Before,$Timer) {
+    $polls=0
     while ($Timer.ElapsedMilliseconds -lt 5000) {
         Assert-BridgeActive $context
         $now=Invoke-BridgePage 'return sendState();'
         if ($Timer.ElapsedMilliseconds -gt 5000) { break }
         if (!$now.PSObject.Properties['users'] -or !$now.PSObject.Properties['busy'] -or !$now.PSObject.Properties['len']) { throw 'send_failed' }
         if ($now.users -gt $Before.users -or (!$Before.busy -and $now.busy) -or $now.len -eq 0) { return $true }
-        Start-Sleep -Milliseconds ([Math]::Max(0,[Math]::Min(100,5000-[int]$Timer.ElapsedMilliseconds)))
+        Start-Sleep -Milliseconds ([Math]::Max(0,[Math]::Min((Get-BridgeBackoffMs $polls),5000-[int]$Timer.ElapsedMilliseconds)))
+        $polls++
     }
     return $false
 }
@@ -220,10 +225,12 @@ return true;
 '@
     if (!$clean) { throw 'chat_not_ready' }
     $cleanup=[Diagnostics.Stopwatch]::StartNew()
+    $polls=0
     while (!(Invoke-BridgePage 'return !!composer&&!all(chipSel,composer).some(visible);')) {
         Assert-BridgeActive $context
         if ($cleanup.ElapsedMilliseconds -ge 4000) { throw (New-BridgeFailure upload_failed cleanup_timeout) }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds (Get-BridgeBackoffMs $polls)
+        $polls++
     }
     $remote=$false
     $names=@()
@@ -253,7 +260,7 @@ return true;
     $text=$Request.text
     Assert-BridgeActive $context
     Set-BridgeInlineAttachments mark
-    $parts=@(Split-BridgePrompt $text 3000)
+    $parts=@(Split-BridgePrompt $text)
     $forced=$false
     for ($i=0;$i -lt $parts.Count;$i++) {
         if (Add-BridgePromptPart $parts[$i] ($i+1) $parts.Count $names.Count) { $forced=$true }
@@ -261,6 +268,7 @@ return true;
     if ($names.Count) { Wait-BridgeTray $names $remote $names -Urls $urls -LimitSec (Get-BridgeUploadLimitSec $totalBytes $timeouts.totalSec $timeouts['attachSec']) }
     $data=@{text=$text;verify=$Request.completion.verifyInput;names=$names;urls=$urls;remote=$remote;confirmed=$names}
     $prepare=@'
+if(data.selected&&data.selected!=='Auto'&&hasLimitBanner())return {state:'model',modelError:'limited',limitScope:hasLimitBanner()};
 const trayState=tray(data.names,data.remote,data.confirmed,false,data.urls);
 if(trayState==='failed')return 'upload_failed';
 if(!editor||trayState!=='done')return 'send_failed';
@@ -305,6 +313,7 @@ return {...state,clicked:!!send};
 '@
     Assert-BridgeActive $context
     $timer=[Diagnostics.Stopwatch]::StartNew()
+    $polls=0
     do {
         Assert-BridgeActive $context
         $before=Invoke-BridgeModelPage -Script $prepare -Data $data -Stage verify -Info @{attachCount=$names.Count}
@@ -315,7 +324,8 @@ return {...state,clicked:!!send};
             if ($before -cne 'send_pending') { break }
             if ($timer.ElapsedMilliseconds -ge 4000) { throw 'send_failed' }
         } elseif (!$before.PSObject.Properties['clicked'] -or $before.clicked -or $timer.ElapsedMilliseconds -ge 4000) { break }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds (Get-BridgeBackoffMs $polls)
+        $polls++
     } while ($true)
     $timer.Restart()
     if ($before -ceq 'upload_failed') { throw (New-BridgeFailure upload_failed final_failed) }
@@ -352,9 +362,11 @@ function Get-BridgeSnapshot {
 const r=latest();
 const links=r.links.map(a=>({href:a.href,name:a.download||label(a)||a.pathname.split('/').pop(),
     kind:/^(blob:|https:\/\/asyncgw\.)/i.test(a.href)?'fetch':a.protocol==='sandbox:'?'download':'share'}));
-return {users:sendState().users,text:r.text,toolText:r.toolText,activityHash:String(r.activityHash),activityLen:r.activityLen,security:r.security,limit:r.limit,blocked:r.blocked,busy:r.busy,progress:r.progress,links,
+return {users:sendState().users,text:r.text,toolText:r.toolText,activityHash:String(r.activityHash),activityLen:r.activityLen,security:r.security,limit:r.limit,limitScope:r.limitScope,blocked:r.blocked,busy:r.busy,progress:r.progress,links,
+    shellKind:r.shellKind,shellLen:r.shellLen,bannerError:r.bannerError,bannerTextCount:r.bannerTextCount,
+    answerCount:r.answerCount,articleCount:r.articleCount,bannerCount:r.bannerCount,bannerLimit:r.bannerLimit,
     url:location.origin+location.pathname,conversation:/\/chat\/conversation\/[^/]+/.test(location.pathname),
-    refused:r.refused,truncated:r.truncated};
+    refused:r.refused,truncated:r.truncated,markdown:r.markdown,codeBlocks:r.codeBlocks,citations:r.citations,pendingCode:r.pendingCode};
 '@
     if ($snapshot.conversation) { Save-BridgeConversation $snapshot.url }
     $snapshot
@@ -367,9 +379,19 @@ function Restart-BridgeConversation {
 }
 
 function Invoke-Job($Request,$Model) {
-    $null=Invoke-BridgePage 'return markStaleBanners();'
-    Select-BridgeModel $Model
-    $before=Get-BridgeSnapshot
-    Send-BridgePrompt $Request
-    Wait-BridgeResponse $Request $before $Model
+    $null=Invoke-BridgePage 'return (data.auto||!fresh())&&markStaleBanners();' @{auto=($Model -ceq 'Auto')}
+    try {
+        Select-BridgeModel $Model
+        $before=Get-BridgeSnapshot
+        if ($Model -cne 'Auto' -and (Get-BridgeField $before bannerLimit $false)) { throw (New-BridgeLimitFailure $before) }
+        Send-BridgePrompt $Request
+        $session.AttemptSent=$true
+        Set-BridgeMark $context.Job Sent
+        Wait-BridgeResponse $Request $before $Model
+    } catch {
+        if ($_.Exception.Message -ceq 'model_limit' -and $Model -cne 'Auto' -and $Request['fallbackOnLimit']) {
+            $null=Invoke-BridgePage 'return markStaleBanners();'
+        }
+        throw
+    }
 }

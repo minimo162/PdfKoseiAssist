@@ -50,6 +50,14 @@ export function createReviewKit() {
     return svg;
   }
   const num = value => Number(value || 0).toLocaleString('ja-JP');
+  // 読み込みを待つ形。どこでもこれだけを使う。widths は各行の長さ（%）。
+  const skeleton = (...widths) => h('div', { class: 'skeleton', 'aria-hidden': 'true' }, (widths.length ? widths : [100]).map(w => h('i', { style: '--w:' + w + '%' })));
+  const pageSkeleton = () => skeleton(56, 0, 100, 96, 100, 72, 0, 100, 92, 98, 64, 0, 100, 88, 96, 40);
+  // 選択肢の並び。name は data 属性の名前（data-mode など）。
+  function segment(name, label, items, onPick) {
+    const buttons = items.map(([key, text]) => h('button', { type: 'button', data: { [name]: key }, 'aria-pressed': 'false', text, onclick: () => onPick(key) }));
+    return { element: h('div', { class: 'segment', role: 'group', 'aria-label': label }, buttons), buttons, set: key => buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset[name] === key))) };
+  }
   const isDone = f => f.review_status === 'resolved' || f.review_status === 'ignored';
   const isHigh = f => f.severity === 'high';
   const sevClass = f => (isDone(f) ? 'is-done' : isHigh(f) ? 'is-high' : 'is-check');
@@ -59,7 +67,7 @@ export function createReviewKit() {
     const text = String(value === undefined || value === null ? '' : value);
     if (!/[\u3040-\u30ff\u3400-\u9fff]/.test(text)) return text;
     return text
-      .replace(/(?<![A-Za-z0-9_])REF(?:ERENCE)?(?:\d+)?(?:_CANDIDATE)?(?![A-Za-z0-9_])/g, '日本語の原文')
+      .replace(/(?<![A-Za-z0-9_])REF(?:ERENCE)?(?:\d+)?(?:_CANDIDATE)?(?![A-Za-z0-9_])/g, '日本語原文')
       .replace(/(?<![A-Za-z0-9_])TARGET(?:_CONTEXT)?(?![A-Za-z0-9_])/g, 'チェック対象');
   }
   function unitWord(doc) {
@@ -278,7 +286,7 @@ export function createReviewKit() {
     const nav = h('span', { class: 'pill-group' },
       h('button', { type: 'button', class: 'pill-btn', 'aria-label': '前へ', onclick: () => step(-1) }, icon('prev')), place,
       h('button', { type: 'button', class: 'pill-btn', 'aria-label': '次へ', onclick: () => step(1) }, icon('next')));
-    const zoomText = h('span', { class: 'pill-zoom', text: '幅' });
+    const zoomText = h('span', { class: 'pill-zoom' });
     // 紙面の上には何も重ねない。知らせと操作は、紙面の下の専用の帯に置く。
     const bar = h('div', { class: 'viewer-bar', data: { ready: '0' } }, nav, h('span', { class: 'pill-group' },
       h('button', { type: 'button', class: 'pill-btn', 'aria-label': '縮小', onclick: () => setZoom(-1) }, icon('minus')), zoomText,
@@ -310,8 +318,9 @@ export function createReviewKit() {
         zoom = direction > 0 ? (STEPS.find(s => s > now + 0.01) || 3) : ([...STEPS].reverse().find(s => s < now - 0.01) || 0.5);
       }
       view.relayout();
-      zoomText.textContent = zoom ? Math.round(view.scale() * 100) + '%' : '幅';
+      showZoom();
     }
+    function showZoom() { zoomText.textContent = view ? Math.round(view.scale() * 100) + '%' : ''; }
     // 短い文書では、送った先が紙面の上端まで来ない。手で動かすまでは、選んだ番号をそのまま示す。
     function step(delta) {
       if (!view || view.count < 2) return;
@@ -345,7 +354,7 @@ export function createReviewKit() {
       const imageOnly = new Set((doc.units || []).filter(u => u.isImageOnly).map(u => Number(u.unitNumber)));
       const stack = h('div', { class: 'pdf-stack' });
       pages.forEach((rec, i) => {
-        rec.sheet = h('div', { class: 'pdf-canvas' });
+        rec.sheet = h('div', { class: 'pdf-canvas' }, i < 2 ? pageSkeleton() : null);
         rec.marks = h('div', { class: 'pdf-marks' });
         rec.el = h('div', { class: 'pdf-page', data: { unit: i + 1 }, 'aria-label': (i + 1) + 'ページ' }, rec.sheet, rec.marks,
           imageOnly.has(i + 1) ? h('p', { class: 'page-flag', text: '画像のページです。文字を読み取れないため、このページは検査していません。' }) : null);
@@ -353,7 +362,7 @@ export function createReviewKit() {
       });
       scroll.replaceChildren(stack);
       const widest = Math.max(...pages.map(p => p.w));
-      const fitScale = () => Math.min(2.2, Math.max(0.3, (scroll.clientWidth - 40) / widest));
+      const fitScale = () => Math.min(2.2, Math.max(0.3, Math.floor(scroll.clientWidth - 44) / widest));
       const scale = () => zoom || fitScale();
       function size() {
         const s = scale();
@@ -372,6 +381,7 @@ export function createReviewKit() {
       }, { root: scroll, rootMargin: '500px 0px' });
       async function draw(i) {
         const rec = pages[i], s = scale();
+        if (!rec.sheet.firstChild) rec.sheet.append(pageSkeleton());
         drawMarks(i);
         if (rec.drawn === s || rec.wants === s) return;
         rec.wants = s;
@@ -416,8 +426,6 @@ export function createReviewKit() {
           const pct = v => (v * 100).toFixed(3) + '%';
           for (const [x1, y1, x2, y2] of found[n]) nodes.push(h('button', { type: 'button', tabindex: '-1', class: 'pdf-mark ' + markAttrs(m), data: { mark: m.id }, 'aria-label': m.title, title: m.title,
             style: `left:${pct(x1)};top:${pct(y1)};width:${pct(x2 - x1)};height:${pct(y2 - y1)}`, onclick: () => options.onPick(m.id) }));
-          const top = Math.min(...found[n].map(b => b[1])), bottom = Math.max(...found[n].map(b => b[3]));
-          nodes.push(h('i', { class: 'pdf-rule ' + markAttrs(m), style: `top:${pct(top)};height:${pct(bottom - top)}` }));
         });
         rec.marks.replaceChildren(...nodes);
       }
@@ -620,9 +628,9 @@ export function createReviewKit() {
 
       function describe(name, cell) {
         cellName.textContent = name || '';
-        cellText.textContent = cell ? String(cell.text || '（空のセル）') : 'セルを選ぶと、値と数式を表示します';
+        cellText.textContent = cell ? String(cell.text || '（空のセル）') : '';
         const formula = cell && String(cell.formula || '');
-        cellFormula.textContent = cell ? (formula ? (formula.startsWith('=') ? formula : '=' + formula) : '数式なし（直接入力）') : '';
+        cellFormula.textContent = cell ? (formula ? (formula.startsWith('=') ? formula : '=' + formula) : '') : '';
       }
       function rowEl(sheet, r, covered) {
         const tr = h('tr', null, h('th', { class: 'grid-row', scope: 'row', text: String(r) }));
@@ -654,6 +662,7 @@ export function createReviewKit() {
         grid.replaceChildren(...[
           sheet.maxRow ? h('table', { class: 'grid' }, h('thead', null, head), body) : h('p', { class: 'page-flag', text: 'このシートに表はありません。' }), more,
           sheet.texts.length ? h('div', { class: 'grid-texts' }, sheet.texts.map(b => h('p', { text: b.text }))) : null].filter(Boolean));
+        if (!selected) selected = [...cells.keys()][0] || '';
         describe(selected, selected && (cells.get(selected) || {}).cell);
         paintCells();
         updatePlace();
@@ -681,7 +690,7 @@ export function createReviewKit() {
           hit.td.classList.add('has-mark', ...markAttrs(m).trim().split(' '));
           hit.td.dataset.mark = m.id;
         }
-        sheets.forEach((s, i) => { const n = count.get(s.unit.unitNumber) || 0; badge[i].textContent = n ? String(n) : ''; });
+        sheets.forEach((s, i) => { const n = count.get(s.unit.unitNumber) || 0; badge[i].textContent = n ? `(${num(n)})` : ''; });
         if (selected && cells.has(selected)) cells.get(selected).td.classList.add('is-active');
       }
       grid.addEventListener('click', event => {
@@ -719,7 +728,7 @@ export function createReviewKit() {
       const width = scroll.clientWidth;
       if (!width || Math.abs(width - lastWidth) < 2) return;
       lastWidth = width;
-      if (view) { view.relayout(); updatePlace(); }
+      if (view) { view.relayout(); updatePlace(); showZoom(); }
     });
     resize.observe(scroll);
 
@@ -727,11 +736,12 @@ export function createReviewKit() {
       if (current === doc) return;
       const mine = ++token;
       if (view) view.destroy();
-      view = null; current = doc; zoom = 0; zoomText.textContent = '幅';
+      view = null; current = doc; zoom = 0; showZoom();
       say(''); bar.dataset.ready = '0'; chosen = 0; scroll.scrollTop = 0; scroll.scrollLeft = 0;
       if (!doc) { scroll.replaceChildren(); return; }
       const format = String(doc.format || '').toLowerCase();
-      scroll.replaceChildren(h('p', { class: 'viewer-wait', text: '紙面を開いています…' }));
+      // 待っている間も、PDF のページと同じ場所・同じ形で見せる（ほかの形式は待たずに組み上がる）。
+      scroll.replaceChildren(h('div', { class: 'pdf-stack', role: 'status', 'aria-label': '紙面を開いています' }, h('div', { class: 'page-wait' }, pageSkeleton())));
       try {
         if (format === 'pdf') {
           try { view = await pdfView(doc, mine); }
@@ -750,7 +760,7 @@ export function createReviewKit() {
       }
       if (mine !== token || !view) return;
       bar.dataset.ready = '1';
-      view.decorate(); updatePlace();
+      view.decorate(); updatePlace(); showZoom();
       if (queued) { const id = queued; queued = null; focus(id); }
     }
     function setMarks(next) { marks = next; if (view) view.decorate(); }
@@ -773,11 +783,11 @@ export function createReviewKit() {
     if (!cov) return '';
     const total = Number(cov.totalUnits || (doc && doc.unitCount) || 0), word = unitWord(doc);
     const parts = [];
-    if (word === 'セクション' && total <= 1 && Number(cov.checkedUnitsAi) > 0 && !cov.isPartial) parts.push('全文を検査済');
-    else if (Number(cov.checkedUnitsAi) > 0) parts.push(`${num(cov.checkedUnitsAi)} / ${num(total)} ${word}検査済`);
-    else if (word === 'セクション' && total <= 1 && Number(cov.checkedUnitsLocal) > 0) parts.push('数値・表記は全文を検査済');
-    else if (Number(cov.checkedUnitsLocal) > 0) parts.push(`数値・表記は ${num(cov.checkedUnitsLocal)} / ${num(total)} ${word}検査済`);
-    if (Number(cov.tablesChecked) > 0) parts.push(`表 ${num(cov.tablesChecked)} 件検算済`);
+    if (word === 'セクション' && total <= 1 && Number(cov.checkedUnitsAi) > 0 && !cov.isPartial) parts.push('全文を検査済み');
+    else if (Number(cov.checkedUnitsAi) > 0) parts.push(`${num(cov.checkedUnitsAi)} / ${num(total)} ${word}を検査済み`);
+    else if (word === 'セクション' && total <= 1 && Number(cov.checkedUnitsLocal) > 0) parts.push('数値・表記は全文を検査済み');
+    else if (Number(cov.checkedUnitsLocal) > 0) parts.push(`数値・表記は ${num(cov.checkedUnitsLocal)} / ${num(total)} ${word}を検査済み`);
+    if (Number(cov.tablesChecked) > 0) parts.push(`表 ${num(cov.tablesChecked)} 件を検算済み`);
     return parts.join(' ・ ');
   }
   const uncheckedText = item => {
@@ -785,45 +795,33 @@ export function createReviewKit() {
     return item.reason && !String(label).includes(item.reason) ? `${label}（${item.reason}）` : String(label);
   };
   function createRibbon(options) {
-    const steps = h('ol', { class: 'steps' });
-    const text = h('p', { class: 'ribbon-text' });
-    const detail = h('p', { class: 'ribbon-detail' });
+    const text = h('p', { class: 'ribbon-text', role: 'status' });
     const time = h('span', { class: 'ribbon-time' });
-    const more = h('button', { type: 'button', class: 'btn btn-plain', 'aria-expanded': 'false', text: '未検査の範囲を見る' });
-    const stop = h('button', { type: 'button', class: 'btn btn-line', text: '中断', onclick: () => options.onCancel && options.onCancel() });
+    const more = h('button', { type: 'button', class: 'btn btn-line', 'aria-expanded': 'false', text: '未検査の範囲を見る' });
+    const stop = h('button', { type: 'button', class: 'btn btn-line ribbon-stop', onclick: () => options.onCancel && options.onCancel() });
     const list = h('div', { class: 'popover ribbon-popover', hidden: true });
     let action = null;
     const act = h('button', { type: 'button', class: 'btn btn-line', hidden: true, onclick: () => action && action.run() });
-    const element = h('div', { class: 'ribbon' }, steps, h('div', { class: 'ribbon-main' }, text, detail), time, more, act, stop, list);
+    const element = h('div', { class: 'ribbon' }, text, time, more, act, stop, list);
     popover(more, list);
     return {
       element,
       update(state) {
-        const cov = state.coverage, items = (cov && cov.uncheckedItems) || [];
+        const cov = state.coverage, items = (cov && cov.uncheckedItems) || [], checked = coverageText(cov, state.doc);
         const partial = !state.running && (items.length > 0 || (cov && cov.isPartial));
         element.dataset.tone = state.error ? 'error' : state.running ? 'running' : partial ? 'partial' : 'complete';
-        const list2 = state.steps || [];
-        steps.hidden = !list2.length;
-        const key = JSON.stringify(list2);
-        if (steps.dataset.key !== key) {
-          steps.dataset.key = key;
-          steps.replaceChildren(...list2.map(s => h('li', { class: 'step is-' + s.state, title: s.label }, h('span', { class: 'step-mark' }, s.state === 'done' ? icon('check') : null), h('span', { class: 'step-label', text: s.short }))));
-        }
-        if (state.error) { text.textContent = state.error; detail.textContent = coverageText(cov, state.doc); }
-        else if (state.running) { text.textContent = state.text || 'チェックしています'; detail.textContent = state.detail || ''; }
-        else if (partial) {
-          text.textContent = items.length ? `未検査の範囲があります：${uncheckedText(items[0])}${items.length > 1 ? ` ほか ${num(items.length - 1)} か所` : ''}` : state.text || '一部の範囲は検査していません';
-          detail.textContent = coverageText(cov, state.doc);
-        } else { text.textContent = state.text || 'すべての範囲を検査しました'; detail.textContent = coverageText(cov, state.doc); }
-        text.title = text.textContent;
+        const line = state.error ? state.error : state.running ? state.text || 'チェックしています'
+          : partial ? (items.length ? `未検査の範囲があります：${uncheckedText(items[0])}${items.length > 1 ? ` ほか ${num(items.length - 1)} か所` : ''}` : '一部の範囲は検査していません')
+          : checked || 'すべての範囲を検査しました';
+        if (text.textContent !== line) { text.textContent = line; text.title = line; }
         time.textContent = state.elapsed || '';
         time.hidden = !state.elapsed;
-        stop.hidden = !state.running; stop.disabled = !!state.stopping; stop.textContent = state.stopping ? '中断しています' : '中断';
+        stop.hidden = !state.running; stop.disabled = !!state.stopping; stop.textContent = state.stopping ? '中断しています' : 'チェックを中断';
         action = state.action || null;
         act.hidden = !action; act.textContent = action ? action.label : '';
         more.hidden = !(partial && items.length);
         if (more.hidden && !list.hidden) more.click();
-        list.replaceChildren(h('strong', { text: '検査していない範囲' }), h('ul', null, items.map(item => h('li', null, h('b', { text: item.label || 'P.' + item.unitNumber }), ' ', item.reason || ''))));
+        list.replaceChildren(...[checked ? h('p', { class: 'quiet', text: checked }) : null, h('ul', null, items.map(item => h('li', null, h('b', { text: item.label || 'P.' + item.unitNumber }), ' ', item.reason || '')))].filter(Boolean));
       },
     };
   }
@@ -871,33 +869,35 @@ export function createReviewKit() {
     const pick = id => select(id, { from: 'paper' });
     const paperA = createViewer({ label: 'チェック対象の紙面', getPdf: options.getPdf, onPick: pick });
     const paperB = createViewer({ label: '日本語原文の紙面', getPdf: options.getPdf, onPick: pick });
-    const refSelect = h('select', { class: 'field field-small', 'aria-label': '表示する原文', onchange: () => { refDoc = references[Number(refSelect.value)] || references[0]; showReference(); } });
-    const modeButtons = [['target', 'チェック対象'], ['reference', '日本語原文'], ['compare', '並べて比較']].map(([key, label]) => h('button', { type: 'button', data: { mode: key }, 'aria-pressed': 'false', text: label, onclick: () => setMode(key) }));
-    const switcher = h('div', { class: 'desk-switch', hidden: true }, h('div', { class: 'segment', role: 'group', 'aria-label': '紙面の表示' }, modeButtons), refSelect);
+    const refSelect = h('select', { class: 'field', 'aria-label': '表示する日本語原文', onchange: () => { refDoc = references[Number(refSelect.value)] || references[0]; showReference(); } });
+    const modes = segment('mode', '紙面の表示', [['target', 'チェック対象'], ['reference', '日本語原文'], ['compare', '並べて比較']], key => setMode(key));
+    const switcher = h('div', { class: 'desk-switch', hidden: true }, modes.element, refSelect);
     const papers = h('div', { class: 'desk-papers' }, paperA.element, paperB.element);
 
     const count = h('b', { class: 'verdict-count' }), verdictText = h('span', { class: 'verdict-text' }), verdictUnit = h('span', { class: 'verdict-unit' });
-    const tally = h('div', { class: 'tally' }), gauge = h('div', { class: 'gauge', 'aria-hidden': 'true' }, h('i', { class: 'is-high' }), h('i', { class: 'is-check' }), h('i', { class: 'is-done' }));
-    const verdict = h('header', { class: 'verdict', 'aria-live': 'polite' }, h('p', { class: 'verdict-line' }, verdictText, count, verdictUnit), tally, gauge);
-    const STATUS = [['all', 'すべて'], ['open', '未対応のみ'], ['high', '要修正のみ'], ['done', '対応済み・対象外']];
-    const statusChips = STATUS.map(([key, label]) => h('button', { type: 'button', class: 'chip', 'aria-pressed': 'false', data: { key }, onclick: () => { statusFilter = key; renderList(); } }, h('span', { text: label }), h('b')));
-    const groupChips = GROUPS.map(([key, label]) => h('button', { type: 'button', class: 'chip chip-quiet', 'aria-pressed': 'false', data: { key }, onclick: () => { groupFilter = groupFilter === key ? '' : key; renderList(); } }, h('span', { text: label }), h('b')));
-    const search = h('input', { type: 'search', class: 'field field-small', placeholder: '指摘を検索', 'aria-label': '指摘を検索', oninput: () => { term = search.value.trim().toLowerCase(); renderList(); } });
-    const sort = h('select', { class: 'field field-small', 'aria-label': '並び順', onchange: () => { order = sort.value; renderList(); } }, h('option', { value: 'severity', text: '重要度順' }), h('option', { value: 'place', text: '場所順' }));
-    const filters = h('div', { class: 'filters' }, h('div', { class: 'chips', role: 'group', 'aria-label': '状態で絞り込む' }, statusChips), h('div', { class: 'chips', role: 'group', 'aria-label': '観点で絞り込む' }, groupChips), h('div', { class: 'filter-tools' }, search, sort));
+    const verdict = h('header', { class: 'verdict', 'aria-live': 'polite' }, h('p', { class: 'verdict-line' }, verdictText, count, verdictUnit));
+    const STATUS = [['all', 'すべて'], ['open', '未対応'], ['high', '要修正'], ['done', '済み']];
+    const statuses = segment('key', '状態で絞り込む', STATUS, key => { statusFilter = key; renderList(); });
+    const group = h('select', { class: 'field', 'aria-label': '観点で絞り込む', onchange: () => { groupFilter = group.value; renderList(); } }, h('option', { value: '', text: 'すべての観点' }), GROUPS.map(([key, label]) => h('option', { value: key, text: label })));
+    const search = h('input', { type: 'search', class: 'field', placeholder: '指摘を検索', 'aria-label': '指摘を検索', oninput: () => { term = search.value.trim().toLowerCase(); renderList(); } });
+    const sort = h('select', { class: 'field', 'aria-label': '並び順', onchange: () => { order = sort.value; renderList(); } }, h('option', { value: 'severity', text: '重要度順' }), h('option', { value: 'place', text: '場所順' }));
+    const filters = h('div', { class: 'filters' }, statuses.element, h('div', { class: 'filter-tools' }, search, group, sort));
     const list = h('div', { class: 'finding-list', tabindex: '-1' });
     const empty = h('div', { class: 'list-empty', hidden: true });
-    const listPane = h('section', { class: 'desk-list', 'aria-label': '指摘の一覧' }, verdict, filters, h('div', { class: 'finding-scroll' }, empty, list));
+    // チェック中は、まだ届いていない指摘の場所をカードと同じ形で取っておく（「指摘なし」には見せない）。
+    const waiting = h('div', { class: 'finding-wait', hidden: true }, skeleton(44, 88, 72, 60));
+    const listPane = h('section', { class: 'desk-list', 'aria-label': '指摘の一覧' }, verdict, filters, h('div', { class: 'finding-scroll' }, empty, list, waiting));
     const scroller = listPane.lastChild;
-    const narrowButtons = [['list', '指摘'], ['paper', '紙面']].map(([key, label]) => h('button', { type: 'button', data: { pane: key }, 'aria-pressed': String(key === 'list'), text: label, onclick: () => setPane(key) }));
-    const element = h('div', { class: 'desk', data: { mode: 'target', pane: 'list' } }, h('div', { class: 'desk-narrow segment', role: 'group', 'aria-label': '表示する面' }, narrowButtons), h('section', { class: 'desk-paper' }, switcher, papers), listPane);
+    const panes = segment('pane', '表示する面', [['list', '指摘'], ['paper', '紙面']], key => setPane(key));
+    panes.set('list'); panes.element.classList.add('desk-narrow');
+    const element = h('div', { class: 'desk', data: { mode: 'target', pane: 'list' } }, panes.element, h('section', { class: 'desk-paper' }, switcher, papers), listPane);
 
-    function setPane(key) { element.dataset.pane = key; narrowButtons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.pane === key))); if (key === 'paper' && selectedId) focusPapers(); }
+    function setPane(key) { element.dataset.pane = key; panes.set(key); if (key === 'paper' && selectedId) focusPapers(); }
     function setMode(key) {
       if (!references.length) key = 'target';
       mode = key;
       element.dataset.mode = key;
-      modeButtons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === key)));
+      modes.set(key);
       refSelect.hidden = references.length < 2 || key === 'target';
       if (key !== 'target') showReference();
       if (selectedId) focusPapers();
@@ -920,7 +920,7 @@ export function createReviewKit() {
       paperB.setDocument(refDoc);
     }
     function focusPapers() {
-      const f = findings.find(x => String(x.id) === selectedId);
+      const f = findingOf(selectedId);
       if (mode !== 'reference') paperA.focus(selectedId);
       if (mode !== 'target' && f) {
         const doc = refOf(f);
@@ -945,7 +945,11 @@ export function createReviewKit() {
       }
       focusPapers();
     }
-    function changeStatus(f, status) {
+    // カードは作り直さずに使い回すので、押されたときに、いまの一覧から指摘を引き直す（作ったときの f は古いことがある）。
+    const findingOf = id => findings.find(x => String(x.id) === String(id)) || null;
+    function changeStatus(id, status) {
+      const f = findingOf(id);
+      if (!f) return;
       const next = f.review_status === status ? openStatus : status;
       const wasSelected = String(f.id) === selectedId;
       const visible = shown();
@@ -959,13 +963,14 @@ export function createReviewKit() {
         if (follow) select(follow.id, { from: 'list' });
       }
     }
+    // ボタンの幅は CSS で決めてあるので、文字が変わっても並びは動かない。
     async function copyInto(button, text) {
-      const label = button.lastChild, before = label.textContent;
+      const before = button.textContent;
       if (button.dataset.busy) return;
       button.dataset.busy = '1';
-      try { await options.copy(text); label.textContent = 'コピーしました'; button.classList.add('is-ok'); }
-      catch { label.textContent = 'コピーできませんでした'; }
-      setTimeout(() => { label.textContent = before; button.classList.remove('is-ok'); delete button.dataset.busy; }, 1500);
+      try { await options.copy(text); button.textContent = 'コピーしました'; }
+      catch { button.textContent = 'コピーできません'; }
+      setTimeout(() => { button.textContent = before; delete button.dataset.busy; }, 1500);
     }
     function buildCard(f) {
       const id = String(f.id), done = isDone(f), folded = done && !expanded.has(id);
@@ -973,29 +978,30 @@ export function createReviewKit() {
       const change = quote && suggestion && !action && quote !== suggestion ? diffTokens(quote, suggestion) : null;
       const status = f.review_status === 'resolved' ? '対応済み' : f.review_status === 'ignored' ? '対象外' : isHigh(f) ? '要修正' : '確認推奨';
       const local = !/ai|copilot|model/i.test(String(f.source || ''));
-      const head = h('div', { class: 'finding-head' }, h('span', { class: 'place', text: placeOf(f) }), h('span', { class: 'category', text: f.category_label || f.category || '確認' }),
-        h('span', { class: 'origin', title: local ? 'このパソコンの中の計算で見つけました' : '文脈を読んで見つけました', text: local ? '検算' : 'AI' }), h('span', { class: 'weight', text: status }));
+      // 札は「要修正」だけ。済んだ指摘は文字で状態を示し、確認推奨には何も付けない。
+      const head = h('div', { class: 'finding-head' }, h('span', { class: 'place', text: placeOf(f), title: placeOf(f) }), h('span', { class: 'category', text: f.category_label || f.category || '確認' }),
+        h('span', { class: 'origin', title: local ? 'このパソコンの中の計算で見つけました' : 'AI が文脈を読んで見つけました', text: local ? '検算' : 'AI' }),
+        done || isHigh(f) ? h('span', { class: 'finding-state' + (done ? '' : ' badge'), text: status }) : null);
       const title = h('h3', { class: 'finding-title', text: plain(f.issue_summary) || '内容を確認してください' });
       const el = h('article', { class: `finding ${sevClass(f)}${folded ? ' is-folded' : ''}${id === selectedId ? ' is-selected' : ''}`, tabindex: '0', data: { id }, 'aria-label': `${placeOf(f)} ${plain(f.issue_summary)} ${status}` }, head, title);
-      if (folded) el.append(h('button', { type: 'button', class: 'btn btn-plain finding-undo', text: '戻す', 'aria-label': '未対応に戻す', onclick: event => { event.stopPropagation(); changeStatus(f, f.review_status); } }));
+      const mark = (value, label, extra) => h('button', { type: 'button', class: 'btn btn-line' + (extra || ''), text: f.review_status === value ? '未対応に戻す' : label, onclick: event => { event.stopPropagation(); changeStatus(id, value); } });
+      if (folded) el.append(mark(f.review_status, '', ' finding-undo'));
       else {
         const refPlace = [f.reference_file, refPlaceOf(f)].filter(Boolean).join(' ');
         append(el, [h('dl', { class: 'pair' },
           quote ? h('div', { class: 'pair-row' }, h('dt', { text: '対象箇所' }), h('dd', { class: 'quote' }, change ? paint(change.left, 'del') : quote)) : null,
-          suggestion ? h('div', { class: 'pair-row' }, h('dt', { text: action ? '確認すること' : '修正案' }), h('dd', { class: 'suggestion' }, change ? paint(change.right, 'ins') : suggestion)) : null,
+          suggestion ? h('div', { class: 'pair-row' }, h('dt', { text: action ? '確認内容' : '修正案' }), h('dd', { class: 'suggestion' }, change ? paint(change.right, 'ins') : suggestion)) : null,
           f.reference_quote ? h('div', { class: 'pair-row pair-ref' }, h('dt', { text: '原文' }), h('dd', null, h('span', { class: 'quote', text: f.reference_quote }), refPlace ? h('span', { class: 'from', text: '（' + refPlace + '）' }) : null,
-            references.length ? h('button', { type: 'button', class: 'link', text: '並べて見る', onclick: event => { event.stopPropagation(); selectedId = id; setPane('paper'); setMode('compare'); select(id); } }) : null)) : null),
+            references.length ? h('button', { type: 'button', class: 'link', text: '並べて比較', onclick: event => { event.stopPropagation(); selectedId = id; setPane('paper'); setMode('compare'); select(id); } }) : null)) : null),
           f.reason && plain(f.reason) !== plain(f.issue_summary) ? h('p', { class: 'reason', text: plain(f.reason) }) : null,
           h('div', { class: 'finding-actions' },
-            f.suggestion ? h('button', { type: 'button', class: 'btn btn-line', onclick: event => { event.stopPropagation(); copyInto(event.currentTarget, String(f.suggestion)); } }, icon('copy'), h('span', { text: action ? '確認内容をコピー' : '修正案をコピー' })) : null,
-            h('button', { type: 'button', class: 'btn btn-plain only-narrow', text: '紙面で見る', onclick: event => { event.stopPropagation(); select(id); setPane('paper'); } }),
-            h('span', { class: 'spacer' }),
-            h('button', { type: 'button', class: 'btn btn-done', 'aria-pressed': String(f.review_status === 'resolved'), onclick: event => { event.stopPropagation(); changeStatus(f, 'resolved'); } }, icon('check'), h('span', { text: '対応済み' })),
-            h('button', { type: 'button', class: 'btn btn-plain', 'aria-pressed': String(f.review_status === 'ignored'), text: '対象外', onclick: event => { event.stopPropagation(); changeStatus(f, 'ignored'); } }))]);
+            f.suggestion ? h('button', { type: 'button', class: 'btn btn-line btn-copy', text: action ? '確認内容をコピー' : '修正案をコピー', onclick: event => { event.stopPropagation(); copyInto(event.currentTarget, String((findingOf(id) || f).suggestion)); } }) : null,
+            h('button', { type: 'button', class: 'btn btn-line only-narrow', text: '紙面で見る', onclick: event => { event.stopPropagation(); select(id); setPane('paper'); } }),
+            mark('resolved', '対応済みにする'), mark('ignored', '対象外にする'))]);
       }
       el.addEventListener('click', event => {
         if (String(window.getSelection() || '') && !event.target.closest('button')) return;
-        if (done) { if (expanded.has(id) && !event.target.closest('.pair,.reason')) expanded.delete(id); else expanded.add(id); selectedId = id; renderList(); }
+        if (isDone(findingOf(id) || f)) { if (expanded.has(id) && !event.target.closest('.pair,.reason')) expanded.delete(id); else expanded.add(id); selectedId = id; renderList(); }
         select(id);
       });
       return el;
@@ -1020,21 +1026,19 @@ export function createReviewKit() {
     function renderList() {
       const open = findings.filter(f => !isDone(f)), high = open.filter(isHigh).length, done = findings.length - open.length;
       const partial = coverage && (coverage.isPartial || (coverage.uncheckedItems || []).length > 0);
-      // 結論
+      // 結論。件数は、合計をここに、内訳を絞り込みのボタンに、それぞれ 1 回だけ出す。
       verdict.dataset.state = open.length ? 'open' : findings.length ? 'cleared' : running ? 'running' : partial ? 'partial' : 'clean';
-      count.textContent = open.length ? num(open.length) : '';
+      count.textContent = open.length ? num(findings.length) : '';
       verdictUnit.textContent = open.length ? '件' : '';
-      verdictText.textContent = open.length ? '要確認' : findings.length ? (running ? 'ここまでの指摘はすべて確認済みです' : 'すべての指摘を確認しました')
-        : running ? 'ここまでの検算で指摘はありません' : partial && !Number(coverage.checkedUnitsLocal) && !Number(coverage.checkedUnitsAi) ? 'まだチェックできていません' : partial ? '検査した範囲では、指摘は見つかりませんでした' : '指摘事項は見つかりませんでした';
-      const facts = coverage ? `全 ${num(coverage.totalUnits || (target && target.unitCount))} ${unitWord(target)}${coverage.tablesChecked ? ` ・ 表 ${num(coverage.tablesChecked)} 件検算済` : ''}` : '';
-      tally.replaceChildren(...(open.length
-        ? [h('span', { class: 'tally-item is-high' }, '要修正 ', h('b', { text: num(high) })), h('span', { class: 'tally-item is-check' }, '確認推奨 ', h('b', { text: num(open.length - high) })), done ? h('span', { class: 'tally-item is-done' }, '済み ', h('b', { text: num(done) })) : null]
-        : [h('span', { class: 'tally-note', text: findings.length ? `${num(findings.length)} 件中 ${num(done)} 件` : running ? '続きを調べています' : partial ? '検査していない範囲が残っています' : facts })]).filter(Boolean));
-      const share = n => (findings.length ? (n / findings.length) * 100 : 0) + '%';
-      [high, open.length - high, done].forEach((n, i) => { gauge.children[i].style.width = share(n); });
-      const totals = { all: findings.length, open: open.length, high, done };
-      statusChips.forEach(chip => { const n = totals[chip.dataset.key]; chip.lastChild.textContent = num(n); chip.setAttribute('aria-pressed', String(statusFilter === chip.dataset.key)); });
-      groupChips.forEach(chip => { const n = findings.filter(f => groupOf(f) === chip.dataset.key).length; chip.lastChild.textContent = n ? num(n) : ''; chip.disabled = !n && groupFilter !== chip.dataset.key; chip.hidden = chip.dataset.key === 'source' && chip.disabled && !references.length; chip.setAttribute('aria-pressed', String(groupFilter === chip.dataset.key)); });
+      verdictText.textContent = open.length ? '指摘' : findings.length ? (running ? 'ここまでの指摘はすべて確認済みです' : 'すべての指摘を確認しました')
+        : running ? 'チェックしています' : partial && !Number(coverage.checkedUnitsLocal) && !Number(coverage.checkedUnitsAi) ? 'まだチェックできていません' : partial ? '検査した範囲では、指摘は見つかりませんでした' : '指摘事項は見つかりませんでした';
+      const totals = { all: 0, open: open.length, high, done };
+      filters.hidden = !findings.length && !running;
+      statuses.set(statusFilter);
+      statuses.buttons.forEach((b, i) => { const n = totals[b.dataset.key]; b.textContent = STATUS[i][1] + (n ? ' ' + num(n) : ''); });
+      group.value = groupFilter;
+      [...group.options].forEach((o, i) => { if (!i) return; const n = findings.filter(f => groupOf(f) === o.value).length; o.textContent = GROUPS[i - 1][1] + (n ? `（${num(n)}）` : ''); o.disabled = !n && groupFilter !== o.value; });
+      waiting.hidden = !running;
 
       // 一覧。変わっていない項目は作り直さず、読んでいる位置を動かさない。
       const rows = shown(), keep = new Set(rows.map(f => String(f.id)));
@@ -1054,13 +1058,9 @@ export function createReviewKit() {
       if (anchorId && cards.has(anchorId) && (scroller.scrollTop > 0 || selectedId || listPane.matches(':hover'))) scroller.scrollTop += cards.get(anchorId).el.getBoundingClientRect().top - anchorTop;
       if (focusId && cards.has(focusId) && !list.contains(document.activeElement)) cards.get(focusId).el.focus({ preventScroll: true });
 
-      empty.hidden = rows.length > 0;
-      if (!rows.length) {
-        if (findings.length) empty.replaceChildren(h('p', { text: '条件に合う指摘はありません。' }), h('button', { type: 'button', class: 'btn btn-line', text: '絞り込みを解除', onclick: () => { statusFilter = 'all'; groupFilter = ''; term = search.value = ''; renderList(); } }));
-        else if (running) empty.replaceChildren(h('p', { text: '見つかった指摘は、調べ終えた分からここに並びます。' }));
-        else if (partial) empty.replaceChildren(h('p', { text: '検査していない範囲があるため、文書全体に問題がないとは言えません。上の案内から範囲を確かめてください。' }));
-        else empty.replaceChildren(h('p', { text: '提出前に、固有名詞と最終の数字だけはご自身の目でも確かめてください。' }));
-      }
+      // 空の知らせは、指摘があるのに絞り込みで 0 件になったときだけ。結論は見出しに 1 回だけ出す。
+      empty.hidden = rows.length > 0 || !findings.length;
+      if (!empty.hidden) empty.replaceChildren(h('p', { text: '条件に合う指摘はありません。' }), h('button', { type: 'button', class: 'btn btn-line', text: '絞り込みを解除', onclick: () => { statusFilter = 'all'; groupFilter = ''; term = search.value = ''; renderList(); } }));
     }
     function syncMarks() { paperA.setMarks(marksFor('target')); if (mode !== 'target') paperB.setMarks(marksFor('reference')); }
     function move(delta) {
@@ -1078,7 +1078,7 @@ export function createReviewKit() {
       const key = event.key, inList = list.contains(event.target);
       if (key === 'j' || key === 'J' || key === 'ArrowRight' || (inList && key === 'ArrowDown')) { event.preventDefault(); move(1); }
       else if (key === 'k' || key === 'K' || key === 'ArrowLeft' || (inList && key === 'ArrowUp')) { event.preventDefault(); move(-1); }
-      else if ((key === 'x' || key === 'X') && selectedId) { const f = findings.find(x => String(x.id) === selectedId); if (f) changeStatus(f, isDone(f) ? f.review_status : 'resolved'); }
+      else if ((key === 'x' || key === 'X') && selectedId) { const f = findingOf(selectedId); if (f) changeStatus(selectedId, isDone(f) ? f.review_status : 'resolved'); }
       else if ((key === 'r' || key === 'R') && references.length) setMode(mode === 'target' ? 'reference' : 'target');
       else if (key === 'Enter' && event.target.classList && event.target.classList.contains('finding')) event.target.click();
     }
@@ -1109,7 +1109,7 @@ export function createReviewKit() {
     };
   }
 
-  return { h, icon, num, plain, isDone, isHigh, placeOf, refPlaceOf, groupOf, unitWord, coverageText, uncheckedText, findQuote, locateInPdf, diffTokens, parseCell, columnName, popover, createViewer, createRibbon, createDesk };
+  return { h, icon, num, skeleton, segment, plain, isDone, isHigh, placeOf, refPlaceOf, groupOf, unitWord, coverageText, uncheckedText, findQuote, locateInPdf, diffTokens, parseCell, columnName, popover, createViewer, createRibbon, createDesk };
 }
 
 // ======================================================================
@@ -1181,7 +1181,7 @@ export function reportMain(createKit) {
   const day = new Date(DATA.exported_at).toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' });
   document.getElementById('report-app').append(
     h('header', { class: 'topbar' }, h('div', { class: 'brand' }, document.getElementById('brand-mark').content.cloneNode(true), h('h1', { class: 'brand-name', text: '指摘レポート' })),
-      h('div', { class: 'topbar-doc' }, h('strong', { text: DATA.file_name, title: DATA.file_name }), h('span', { text: day + ' 時点' + (DATA.reference_file_names.length ? ' ・ 原文 ' + DATA.reference_file_names.join('、') : '') })), actions),
+      h('div', { class: 'topbar-doc' }, h('strong', { text: DATA.file_name, title: DATA.file_name }), h('span', { text: day + ' 時点' + (DATA.reference_file_names.length ? ' ・ 日本語原文 ' + DATA.reference_file_names.join('、') : '') })), actions),
     ribbon.element, desk.element);
 
   const merged = () => DATA.findings.map(f => ({ ...f, review_status: statuses[f.id] || 'open' }));
@@ -1342,13 +1342,13 @@ export function buildReportMarkdown(data) {
   const range = kit.coverageText(cov, { unitKind: data.unit_kind, format: data.file_format, unitCount: data.total_pages });
   if (range) out.push('', `検査範囲：${range}`);
   if (cov.uncheckedItems.length) out.push('', `**未検査：${cov.uncheckedItems.map(kit.uncheckedText).join('、')}**`);
-  if (data.reference_file_names.length) out.push('', `日本語の原文：${data.reference_file_names.join('、')}`);
+  if (data.reference_file_names.length) out.push('', `日本語原文：${data.reference_file_names.join('、')}`);
   let n = 0;
   for (const [title, items] of [['要修正', high], ['確認推奨', rest]]) {
     if (!items.length) continue;
     out.push('', `### ${title}`, '');
     for (const f of items) {
-      out.push(`${++n}. **${line(kit.placeOf(f))}　${line(f.category_label || f.category || '確認')}** — ${line(kit.plain(f.issue_summary))}`);
+      out.push(`${++n}. **${line(kit.placeOf(f))}　${line(f.category_label || f.category || '確認')}**：${line(kit.plain(f.issue_summary))}`);
       if (f.quote) out.push(`   - 対象箇所：${line(f.quote)}`);
       if (f.suggestion) out.push(`   - 修正案：${line(kit.plain(f.suggestion))}`);
       if (f.reference_quote) out.push(`   - 原文（${[f.reference_file, kit.refPlaceOf(f)].filter(Boolean).join(' ')}）：${line(f.reference_quote)}`);
@@ -1424,6 +1424,8 @@ function describeDocuments(source) {
 }
 
 const BRAND_MARK_SVG = '<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path class="mark-shu" d="M5 3.5v25"/><path class="mark-ink" d="M26 14V9.5l-6-6h-10v25h6M20 3.5v6h6M14 14.5h7M14 19h4"/><path class="mark-shu" d="m19 28.5.8-3.6 6.7-6.7 2.8 2.8-6.7 6.7z"/></svg>';
+// アプリ本体（index.html）と同じ印。レポートの中に持たせ、ブラウザに /favicon.ico を探しに行かせない。
+const FAVICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='32' height='32' rx='4' fill='%23fffefb' stroke='none'/%3E%3Cpath d='M5 3.5v25m14 0 .8-3.6 6.7-6.7 2.8 2.8-6.7 6.7z' stroke='%23c83e2b'/%3E%3Cpath d='M26 14V9.5l-6-6h-10v25h6M20 3.5v6h6M14 14.5h7M14 19h4' stroke='%231c1b18'/%3E%3C/svg%3E";
 
 function reportHtml({ data, documents, css, scripts, folder }) {
   // 結果フォルダの HTML は、IE モードや確認の印が残らない開き方になりやすいので、直接開いたときは入口を案内する。
@@ -1435,7 +1437,7 @@ function reportHtml({ data, documents, css, scripts, folder }) {
 var ie=!!document.documentMode;
 window.__reportDirectBlocked=ie||${direct};
 if(!window.__reportDirectBlocked)return;
-var box=document.createElement('div');box.id='report-direct-message';box.setAttribute('style','position:fixed;top:0;left:0;right:0;bottom:0;background:#faf8f3;color:#1c1b18;padding:48px;font:20px/1.9 sans-serif;z-index:99;');
+var box=document.createElement('div');box.id='report-direct-message';box.setAttribute('style','position:fixed;top:0;left:0;right:0;bottom:0;background:#faf8f3;color:#1c1b18;padding:32px;font:16px/1.9 sans-serif;z-index:99;');
 box.appendChild(document.createTextNode('${message}'));
 if(!ie){var link=document.createElement('a');link.href='#';link.setAttribute('style','display:block;margin-top:24px;color:#2f5d62;');link.appendChild(document.createTextNode('このまま表示する（確認の印はこのブラウザにだけ残ります）'));link.onclick=function(){window.__reportDirectBlocked=false;box.parentNode.removeChild(box);if(window.__reportAllowDisplay)window.__reportAllowDisplay();return false;};box.appendChild(link);}
 document.body.appendChild(box);
@@ -1447,6 +1449,7 @@ document.body.appendChild(box);
 <meta http-equiv="X-UA-Compatible" content="IE=edge">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>指摘レポート ${escapeHtml(data.file_name)}</title>
+<link rel="icon" href="${FAVICON}">
 <style>${css.replace(/<\/style/gi, '<\\/style')}</style>
 </head>
 <body class="report">
@@ -1481,19 +1484,19 @@ function openCommand() {
     'if not exist "%~dp0_data\\*.html" if not exist "%~dp0*.html" goto :missing',
     'start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "%~dp0_data\\report-server.ps1"',
     'exit /b 0', ':missing',
-    'echo ZIPの中から開いています。ZIPを右クリック →「すべて展開」してから、展開したフォルダの「指摘レポートを開く.cmd」を実行してください。',
+    'echo ZIPの中から開いています。ZIPを右クリックして「すべて展開」を選び、展開したフォルダの「指摘レポートを開く.cmd」を実行してください。',
     'pause', 'exit /b 1', ''].join('\r\n');
 }
 function folderReadme(data) {
   return ['文書校正アシスト 指摘レポート', '',
     `1. 「${OPEN_CMD}」を実行します。ZIP のときは、先に「すべて展開」してください。`,
     '   このパソコンの中だけで動く仕組みで、レポートを Edge に開きます。外部への送信は行いません。',
-    '2. 右の指摘を選ぶと、左の紙面で該当箇所を示します。直したら「対応済み」、直さないと決めたら「対象外」を押します。',
+    '2. 右の指摘を選ぶと、左の紙面で該当箇所を示します。直したら「対応済みにする」、直さないと決めたら「対象外にする」を押します。',
     '3. 印は _data\\確認状況.json に残り、開き直しても続きから見られます。フォルダごと渡せば相手にも伝わります。',
     '   書き込めないフォルダから開いたときは、印はそのパソコンのブラウザにだけ残ります。',
     '4. 見終わったらタブを閉じてください。_data フォルダは表示に必要なので、移動・削除しないでください。', '',
     'このフォルダには、チェックした文書の中身が入っています。元の文書を渡してよい相手にだけ共有してください。',
-    data.reference_file_names.length ? `日本語の原文も入っています：${data.reference_file_names.join('、')}` : '', ''].join('\r\n');
+    data.reference_file_names.length ? `日本語原文も入っています：${data.reference_file_names.join('、')}` : '', ''].join('\r\n');
 }
 
 // 「<対象名>_校正結果」フォルダの中身。ZIP での受け渡しとフォルダ保存の両方で使う。

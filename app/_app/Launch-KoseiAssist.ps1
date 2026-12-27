@@ -441,11 +441,11 @@ function Close-KoseiLauncherSplash {
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     $script:KoseiSplash = $null
-    if ($Entry -ne 'Drop') { $script:KoseiSplash = Show-KoseiLauncherSplash 'PDF校正アシストを起動しています…' }
+    if ($Entry -ne 'Drop') { $script:KoseiSplash = Show-KoseiLauncherSplash 'PDF校正アシストを起動しています' }
     $progress = {
         param([int]$Done, [int]$Total)
         if ($Entry -eq 'Drop' -and $NoTray) { return }
-        if (-not $script:KoseiSplash) { $script:KoseiSplash = Show-KoseiLauncherSplash 'アプリを準備しています…' }
+        if (-not $script:KoseiSplash) { $script:KoseiSplash = Show-KoseiLauncherSplash 'アプリを準備しています' }
         if ($Done -eq 1 -or $Done % 10 -eq 0 -or $Done -eq $Total) { Set-KoseiLauncherSplashText $script:KoseiSplash ('新しい版を準備しています（' + $Done + ' / ' + $Total + '）') }
     }
     try {

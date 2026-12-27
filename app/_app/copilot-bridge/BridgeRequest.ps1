@@ -1,4 +1,6 @@
-﻿function Read-BridgeFields($Object,$Allowed) {
+﻿. "$PSScriptRoot\BridgeMessages.ps1"
+
+function Read-BridgeFields($Object,$Allowed) {
     if ($Object -isnot [pscustomobject]) { throw 'invalid_job' }
     $fields=@{}
     foreach ($p in $Object.PSObject.Properties) {
@@ -77,17 +79,38 @@ function Resolve-BridgeAttachments($Files,$Plain,[long]$MaxAttachmentBytes) {
 }
 
 function Set-BridgeModelOrder($Request) {
+    $Request.requestedModel='Auto'
+    if ($Request['model'] -is [string] -and $Request.model) { $Request.requestedModel=$Request.model }
+    elseif ($Request['modelCandidates'] -is [array] -and $Request.modelCandidates.Length -and $Request.modelCandidates[0] -is [string]) {
+        $Request.requestedModel=$Request.modelCandidates[0]
+    }
     if ($BridgeModelPolicy -ceq 'app') { return }
     $asked=@($Request['model'])+@($Request['modelCandidates']) | Where-Object { $_ -is [string] -and $_ -match '\bsonnet\b' }
     foreach ($key in 'model','modelCandidates','fallbackOnLimit') { $Request.Remove($key) }
-    if ($BridgeModelPolicy -ceq 'all' -or $asked) {
+    if ($BridgeModelPolicy -ceq 'all' -or ($BridgeModelPolicy -ceq 'requested' -and $asked)) {
         $Request.modelCandidates=@('sonnet','Auto')
         $Request.fallbackOnLimit=$true
     }
 }
 
-function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
-    $r=Read-BridgeFields $Body prompt,promptMode,context,agentUrl,sessionId,leaseId,model,modelCandidates,fallbackOnLimit,attachments,allowPlainLinks,completion,artifacts
+function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB,[bool]$Continuing=$false) {
+    $r=Read-BridgeFields $Body prompt,promptMode,context,agentUrl,sessionId,leaseId,model,modelCandidates,fallbackOnLimit,attachments,allowPlainLinks,completion,artifacts,messages,system,responseFormat,idempotencyKey,queueTimeoutSec
+    $sent=@()
+    if ($r.ContainsKey('messages') -or $r.ContainsKey('system')) {
+        $messages=@()
+        if ($r.ContainsKey('messages')) { $messages=$r.messages }
+        if ($messages -isnot [array]) { throw 'invalid_job' }
+        # prompt を併記したときは、会話の最後に続く今回の依頼として扱う。
+        if ($r.ContainsKey('prompt')) { $messages=@($messages)+[pscustomobject]@{role='user';content=$r.prompt} }
+        $built=ConvertTo-BridgeMessagesPrompt $messages $r['system'] $Continuing
+        $r.prompt=$built.prompt
+        $sent=@($built.files)
+        $r.Remove('messages')
+        $r.Remove('system')
+    }
+    $r.responseFormat=if ($r.ContainsKey('responseFormat')) { Resolve-BridgeResponseFormat $r.responseFormat }
+    if ($r.ContainsKey('idempotencyKey') -and ($r.idempotencyKey -isnot [string] -or $r.idempotencyKey -cnotmatch '\A[\x20-\x7e]{1,128}\z')) { throw 'invalid_job' }
+    if ($r.ContainsKey('queueTimeoutSec') -and ($r.queueTimeoutSec -isnot [int] -or $r.queueTimeoutSec -lt 1 -or $r.queueTimeoutSec -gt 3600)) { throw 'invalid_job' }
     if ($r['prompt'] -isnot [string] -or !$r['prompt'].Trim()) { throw 'invalid_job' }
     if ($r.ContainsKey('agentUrl')) {
         $url=$r.agentUrl
@@ -158,6 +181,10 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     $r['completion']=$c
     $r['artifacts']=$a
     if (!$r.ContainsKey('attachments')) { $r['attachments']=@() }
+    if ($sent.Count) {
+        if ($r.attachments -isnot [array]) { throw 'invalid_files' }
+        $r.attachments=@($r.attachments)+$sent
+    }
     $r.maxAttachmentBytes=$MaxAttachmentBytes
     $r['files']=@(Resolve-BridgeAttachments $r['attachments'] $r['allowPlainLinks'] $MaxAttachmentBytes)
     $extra=''
@@ -166,6 +193,8 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     }
     $r['text']=ConvertTo-BridgePrompt $r['prompt'] $extra $r.promptMode
     foreach ($file in $r['files']) { if ($file.plain) { $r['text']+=[Environment]::NewLine+$file.path } }
+    $shape=Get-BridgeJsonInstruction $r.responseFormat
+    if ($shape) { $r['text']+=[Environment]::NewLine+[Environment]::NewLine+$shape }
     if ($c['appendEndMarkerInstruction'] -and $c['endMarker'] -and !$r['text'].Contains($c['endMarker'])) { $r['text']+=[Environment]::NewLine+'回答の末尾に次の文字列を一度だけ記載してください。'+$c['endMarker'] }
     $r
 }

@@ -492,14 +492,25 @@ function isQuoteProvenSameValueClaim(finding) {
   return pairs.every(pair => claimValueAppearsIn(quote, pair.leftKey) && claimValueAppearsIn(reference, pair.rightKey));
 }
 
+// 「伏せてあるので照合できない」と言い切って終わる文。伏字が理由で、結論が照合不能のものだけ。
+const MASK_BLOCKED = /(?:伏せ?字|伏せられ|(?:マスク|秘匿)され|数値が隠され|placeholder|⟦#[A-Z0-9]+⟧)[^。！？\n]{0,20}?(?:ため|ので|から|おり|て)[、\s]*[^。！？\n]{0,20}?(?:確認|照合|比較|判定|検証)(?:が|は|も)?(?:でき(?:ない|ません|ず)|不可|不能|困難)(?:です|である|な状態です)?\s*(?:[。！!]|$)/iu;
+export function isMaskBlockedClaim(finding) {
+  const text = [finding?.issueSummary || finding?.issue_summary, finding?.reason, finding?.model_reason].filter(Boolean).join("\n");
+  // すべての文が照合不能の訴えであること。ほかの主張が1文でもあれば残す。
+  const sentences = text.split(/(?<=[。！？])|\n/).map(s => s.trim()).filter(Boolean);
+  return sentences.length > 0 && sentences.every(s => MASK_BLOCKED.test(s));
+}
 export function isMaskedPlaceholderOnlyMismatchFinding(finding) {
-  if (!NUMERIC_MISMATCH_CATEGORIES.has(String(finding?.category || "").toLowerCase())) return false;
+  const numeric = NUMERIC_MISMATCH_CATEGORIES.has(String(finding?.category || "").toLowerCase());
+  // 数値以外の指摘では、引用した箇所に実際の伏字があるときだけ、照合不能の訴えとみなす。
+  if (isMaskBlockedClaim(finding)) return numeric || finding?.quotedMaskedValue === true;
+  if (!numeric) return false;
   const text = `${finding?.issueSummary || finding?.issue_summary || ""} ${finding?.reason || ""} ${finding?.model_reason || ""}`;
-  const withoutPlaceholders = text.replace(/⟦#[A-Z0-9]+⟧/giu, "");
-  return /(?:伏字|マスク|placeholder|⟦#[A-Z0-9]+⟧)/iu.test(text)
+  const withoutPlaceholders = text.replace(/⟦#[A-Z0-9]+⟧|\bREF\d+|P\.\s*\d+/giu, "");
+  return /(?:伏せ?字|マスク|placeholder|⟦#[A-Z0-9]+⟧)/iu.test(text)
     && /(?:記号|placeholder|⟦#[A-Z0-9]+⟧)/iu.test(text)
     && /(?:一致していな|不一致|異な|mismatch|different)/iu.test(text)
-    && !/[0-9]/u.test(withoutPlaceholders);
+    && !/[0-9０-９]|通貨記号|符号|正負|マイナス/u.test(withoutPlaceholders);
 }
 
 export function downgradeSuspectNumericSeverity(finding) {

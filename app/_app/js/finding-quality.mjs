@@ -1047,12 +1047,16 @@ function instructionTargetPresent(comparableQuote, token) {
 
 function noOpComparisonText(value, { foldQuarters = false } = {}) {
   // 指示対象語の照合（foldQuarters）では語境界を保つため空白を 1 個へ畳む。
-  // 修正案と原文の同一判定では空白を全除去する（空白差は ws-only 経路が扱う）。
   if (foldQuarters) {
     return foldQuarterNotationCasePreserving(value).replace(/[\s 　]+/gu, " ").trim();
   }
   const normalized = String(value ?? "");
-  return normalized.replace(/[\s 　]+/gu, "");
+  return normalized.replace(/[\s 　]+/gu, "");
+}
+/** 英単語の間に空白を足すだけの直し（alot → a lot）。空白を取る向き（T otal → Total）は抽出時の字間なので含めない。 */
+export function insertsLatinWordBreak(quote, suggestion) {
+  const breaks = text => (String(text).match(/[A-Za-z]\s+(?=[A-Za-z])/g) || []).length;
+  return noOpComparisonText(quote) === noOpComparisonText(suggestion) && breaks(suggestion) > breaks(quote);
 }
 
 // 「A」を「B」に… の置換指示。A が原文にあり A≠B なら、指示どおりに直すと文面が変わる（#151）。
@@ -1092,6 +1096,7 @@ export function isNoOpSuggestionFinding(finding = {}) {
   const quote = String(finding?.quote ?? "");
   const suggestion = String(finding?.suggestion ?? "");
   if (!quote.trim() || !suggestion.trim()) return false;
+  if (insertsLatinWordBreak(quote, suggestion) && !finding?.extractedFromPdf) return false;
   if (noOpComparisonText(quote) === noOpComparisonText(suggestion)) return true;
   const kind = String(finding?.suggestionKind ?? finding?.suggestion_kind ?? "").trim().toLowerCase();
   const isInstruction = kind === "action" || looksLikeActionSuggestion(suggestion);

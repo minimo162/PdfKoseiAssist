@@ -45,7 +45,7 @@ function Open-NewChat {
             Start-Sleep -Milliseconds 100
         }
     }
-    if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -eq 'model-family') {
+    if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -in 'model-family','chat-api') {
         $Shared.Models=@('Auto','GPT-6.2','GPT-6.2 Sol','Opus 5.5','Sonnet 5.5','Think Deeper')
     } else { $Shared.Models=@('Auto','Limited','Second') }
     $Shared.ModelsScanned=$true
@@ -54,6 +54,21 @@ function Open-NewChat {
     Write-BridgeEvent newChat
     $until=[datetime]::UtcNow.AddMilliseconds([int]$env:COPILOT_BRIDGE_MOCK_NEWCHAT_MS)
     while ([datetime]::UtcNow -lt $until) { Assert-BridgeActive $context; Start-Sleep -Milliseconds 20 }
+}
+
+# Keeps the tab, as the real transport does. A prompt of mock:reset-fail makes the next reset fail once.
+function Reset-BridgeChatTab {
+    if ($session['ResetFail'] -or !$session['Url']) {
+        $session.Remove('ResetFail')
+        Close-BridgeTab
+        Open-NewChat
+        return $false
+    }
+    $session.Turns=0
+    $session.Text=$session.ConversationUrl=$null
+    Write-BridgeEvent resetChat
+    Write-BridgeEvent newChat
+    $true
 }
 
 function Select-BridgeModel($Name) { Write-BridgeEvent selectModel }
@@ -77,9 +92,72 @@ function Get-BridgeSigninStatus {
 
 function Hide-BridgeWindow { Write-BridgeEvent hide }
 
+# The mock treats its reply text as Markdown source. Text is the same string, so older contracts are unaffected.
+function ConvertFrom-MockMarkdown([string]$Markdown) {
+    if ($session['RichSource'] -cne $Markdown -or !$session['Rich']) {
+        $blocks=@(foreach ($m in [regex]::Matches($Markdown,'(?ms)^(`{3,})([^\r\n`]*)\r?\n(.*?)^\1[ \t]*\r?$')) {
+            @{language=$m.Groups[2].Value.Trim();code=($m.Groups[3].Value -replace '\r?\n\z','')}
+        })
+        $seen=@{}
+        $citations=@(foreach ($m in [regex]::Matches($Markdown,'(?<!!)\[([^\]\r\n]+)\]\((https?://[^)\s]+)\)')) {
+            if ($seen.ContainsKey($m.Groups[2].Value)) { continue }
+            $seen[$m.Groups[2].Value]=$true
+            @{title=$m.Groups[1].Value;url=$m.Groups[2].Value}
+        })
+        $session.RichSource=$Markdown
+        $session.Rich=@{codeBlocks=$blocks;citations=$citations}
+    }
+    $session.Rich
+}
+
+# What a reader of the rendered page would copy: headings, table rules, fences and link targets are gone.
+function ConvertTo-MockPlainText([string]$Markdown) {
+    $lines=@(foreach ($line in $Markdown -split '\r?\n') {
+        if ($line -match '^\s*(`{3,}|\|(\s*-{3,}\s*\|)+\s*$)') { continue }
+        if ($line -match '^\|') { $line=$line.Trim('|',' ') -replace '\s*(?<!\\)\|\s*','' }
+        ($line -replace '^#{1,6} ','' -replace '\[([^\]]+)\]\(https?://[^)\s]+\)','$1').Replace('**','')
+    })
+    ($lines -join "`n").Trim()
+}
+
 function Get-BridgeSnapshot {
-    @{text=$session.Text;toolText='';security=$false;users=$session.Turns;limit=$false;blocked=$false;busy=$false;progress=0;links=@()
-        refused=$false;truncated=($session['Truncated'] -eq $true);conversation=$false}
+    $snapshot=@{text=$session.Text;toolText='';security=$false;users=$session.Turns;limit=$false;limitScope='transient';blocked=$false;busy=$false;progress=0;links=@()
+        refused=$false;truncated=($session['Truncated'] -eq $true);conversation=$false;markdown=[string]$session.Text}
+    if ($session['Frames']) {
+        # Each read moves one frame on, so a scripted reply grows, shrinks or hits a limit at an exact point.
+        $index=[Math]::Min([int]$session.FrameIndex,$session.Frames.Count-1)
+        $session.FrameIndex=$index+1
+        $frame=$session.Frames[$index]
+        $snapshot.busy=$index -lt $session.Frames.Count-1
+        $snapshot.markdown=[string](Get-BridgeField $frame markdown (Get-BridgeField $frame text ''))
+        $snapshot.text=[string](Get-BridgeField $frame text (ConvertTo-MockPlainText $snapshot.markdown))
+        $snapshot.limitScope=Get-BridgeField $frame limitScope 'transient'
+        foreach ($name in 'limit','security','blocked','refused','truncated') { $snapshot[$name]=[bool](Get-BridgeField $frame $name $false) }
+    }
+    $rich=ConvertFrom-MockMarkdown $snapshot.markdown
+    $snapshot.codeBlocks=$rich.codeBlocks
+    $snapshot.citations=$rich.citations
+    $snapshot
+}
+
+# Scenario chat-api. The prompt carries mock:script=<Base64 JSON>, so one host can play many replies.
+# attempts holds one list of frames per tried model.
+function Start-MockScript($Request) {
+    $session.Remove('Frames')
+    $match=[regex]::Match([string]$Request.prompt,'mock:script=([A-Za-z0-9+/=]+)')
+    if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -cne 'chat-api') { return }
+    $Request.completion.timeouts.stableMs=50
+    if (!$match.Success) { return }
+    $script=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($match.Groups[1].Value)))
+    $Request.completion.timeouts.stableMs=[int](Get-BridgeField $script stableMs 50)
+    $fail=Get-BridgeField $script fail
+    if ($fail) { throw $fail }
+    $job=$context.Job
+    $attempt=[int]$job['MockAttempt']
+    $job['MockAttempt']=$attempt+1
+    $attempts=@($script.attempts)
+    $session.Frames=@($attempts[[Math]::Min($attempt,$attempts.Count-1)].frames)
+    $session.FrameIndex=0
 }
 
 # Scenario allin-pipeline. A deterministic stand-in for the replies of one document pipeline.
@@ -490,10 +568,15 @@ function Invoke-Job($Request,$Model) {
             attempts=20;elapsedMs=2004;before=0;expected=198;firstDiff=-1;text='synthetic-private';note='https://invalid.test/x'})
     }
     if ($Request.prompt -in 'mock:service_busy','mock:input_failed') { throw $Request.prompt.Substring(5) }
+    if ($Request.prompt -eq 'mock:reset-fail') { $session.ResetFail=$true }
+    Start-MockScript $Request
     if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -eq 'model-limit' -and $Model -eq 'Limited') { throw 'model_limit' }
     if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -eq 'model-family' -and $Model -in ($env:COPILOT_BRIDGE_MOCK_LIMITED -split ',')) { throw 'model_limit' }
     $session.Truncated=$Request.prompt -eq 'mock:truncated'
     $session.Turns++
+    $session.AttemptSent=$true
+    Set-BridgeMark $context.Job Sent
+    if ($env:COPILOT_BRIDGE_MOCK_SCENARIO -eq 'model-family' -and $env:COPILOT_BRIDGE_MOCK_WEEKLY -eq $Model) { throw (New-BridgeLimitFailure @{limitScope='weekly'}) }
     if ($Request.prompt -match '^mock:delay=(\d+)') {
         $end=[datetime]::UtcNow.AddMilliseconds([int]$Matches[1])
         Publish-BridgeProgress 'partial'
@@ -501,7 +584,7 @@ function Invoke-Job($Request,$Model) {
     }
     $session.Text=switch ($env:COPILOT_BRIDGE_MOCK_SCENARIO) {
         'turn-count' { [string]$session.Turns }
-        'echo-input' { $Request.text }
+        { $_ -in 'echo-input','chat-api' } { $Request.text }
         'allin-pipeline' { Get-MockPipelineReply $Request }
         default { if ($env:COPILOT_BRIDGE_MOCK_REPLY) { $env:COPILOT_BRIDGE_MOCK_REPLY } else { '{"ok":true}' } }
     }

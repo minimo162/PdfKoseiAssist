@@ -39,16 +39,16 @@
     </div>
     <div class="topbar-doc" id="topbar-doc"></div>
     <div class="topbar-actions">
-      <div class="copilot" id="copilot"><span class="copilot-state">Copilot 接続準備中</span></div>
+      <div class="copilot" id="copilot"><span class="copilot-state"><span class="wide">Copilot </span>接続準備中</span></div>
       <button type="button" class="btn btn-line only-doc" id="new-document"><span>別の文書<span class="wide">をチェック</span></span></button>
       <div class="menu-anchor only-work">
         <button type="button" class="btn btn-line" id="output-button" aria-haspopup="true" aria-expanded="false"><span><span class="wide">結果を</span>出力</span><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
         <div class="popover" id="output-menu" hidden>
-          <button type="button" data-close data-output="html">HTML レポートを保存<small>1 つのファイルで、相手に渡してそのまま開けます</small></button>
-          <button type="button" data-close data-output="pdf" id="output-pdf">注釈付き PDF を保存<small>指摘の場所に印と番号を付けます。選ぶと理由を読めます</small></button>
+          <button type="button" data-close data-output="html">HTML レポートを保存<small>1 つのファイルでそのまま渡せます</small></button>
+          <button type="button" data-close data-output="pdf" id="output-pdf">注釈付き PDF を保存</button>
           <button type="button" data-close data-output="folder">レポート一式をフォルダに保存<small>確認の印をファイルに残せます</small></button>
           <hr>
-          <button type="button" data-close data-output="csv">CSV（表計算用）を保存</button>
+          <button type="button" data-close data-output="csv">CSV を保存</button>
           <button type="button" data-close data-output="json">JSON を保存</button>
           <button type="button" data-close data-output="markdown">Markdown をコピー</button>
         </div>
@@ -58,7 +58,7 @@
         <div class="popover" id="menu" hidden>
           <button type="button" data-close id="show-copilot">Copilot の画面を表示</button>
           <button type="button" data-close id="show-privacy">Copilot に送る内容</button>
-          <button type="button" data-close id="show-manual">手動入出力（オフライン補助）<small>自動で送れないときに、依頼文の書き出しと回答の取り込みを手で行います</small></button>
+          <button type="button" data-close id="show-manual">手動入出力</button>
           <hr>
           <button type="button" data-close id="exit-app">アプリを終了</button>
         </div>
@@ -68,17 +68,19 @@
 
   <main class="view view-start" id="view-start">
     <section class="intake" id="intake" aria-labelledby="intake-title">
-      <span class="proof-mark" aria-hidden="true"><svg class="icon" viewBox="0 0 16 16"><path d="M3 12.5 8 4l5 8.5"/></svg></span>
-      <h1 id="intake-title">チェックする文書をここにドロップ、<br>またはファイルを選択</h1>
-      <p class="intake-lead">業務文書の文章・数値・日英整合チェック。日本語の原文は一緒に置けます。</p>
+      <h1 id="intake-title">チェックする文書をここにドロップ</h1>
+      <p class="intake-lead">日本語原文も一緒に置けます。</p>
       <div class="intake-actions">
         <button type="button" class="btn btn-main" id="choose-file">ファイルを選ぶ</button>
-        <button type="button" class="btn btn-line" id="paste-text">テキストを直接貼り付ける</button>
+        <button type="button" class="btn btn-line" id="paste-text">テキストを貼り付ける</button>
       </div>
       <div class="intake-message" id="intake-message" role="status"></div>
       <p class="intake-formats">PDF / Word (.docx) / Excel (.xlsx, .xlsm, .csv, .tsv) / PowerPoint (.pptx) / テキスト (.txt, .md)</p>
     </section>
-    <p class="privacy">ファイルはこのパソコンの中で読み取ります。Copilot に送るのは、金額や数値を記号に置き換えた文章だけです。</p>
+    <div class="intake-notes">
+      <p class="privacy">Copilot に送るのは、金額や数値を記号に置き換えた文章だけです。元のファイルは送りません。</p>
+      <div class="recover" id="recover" hidden></div>
+    </div>
   </main>
 
   <main class="view view-setup" id="view-setup"></main>

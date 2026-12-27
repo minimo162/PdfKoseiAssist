@@ -19,6 +19,12 @@ namespace CopilotBridge {
             public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
             public UIntPtr ProcessMemory, JobMemory, PeakProcess, PeakJob;
         }
+        // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: 48 bytes in both 32-bit and 64-bit processes.
+        [StructLayout(LayoutKind.Sequential)]
+        struct Accounting {
+            public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
+            public uint PageFaults, Total, Active, Terminated;
+        }
         [StructLayout(LayoutKind.Sequential)]
         struct Startup {
             public int Size;
@@ -30,6 +36,8 @@ namespace CopilotBridge {
         struct Child { public IntPtr Process, Thread; public int Id, ThreadId; }
         [DllImport("kernel32",SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr attributes,string name);
         [DllImport("kernel32",SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job,int kind,ref Limits info,int size);
+        [DllImport("kernel32",SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job,int kind,out Accounting info,int size,IntPtr returned);
+        [DllImport("kernel32",SetLastError=true)] static extern bool TerminateJobObject(IntPtr job,uint exitCode);
         [DllImport("kernel32",SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
         [DllImport("kernel32",SetLastError=true,CharSet=CharSet.Unicode)]
         static extern bool CreateProcess(string file,StringBuilder args,IntPtr pa,IntPtr ta,bool inherit,int flags,
@@ -108,6 +116,28 @@ namespace CopilotBridge {
                 CloseHandle(child.Thread);
                 CloseHandle(child.Process);
             }
+        }
+
+        // True only when every process in the job, not just the one we started, is confirmed gone. Zero checks once.
+        public bool WaitForExit(int timeoutMs) {
+            // A null job handle would query the job this process itself runs in.
+            if (handle==IntPtr.Zero) return true;
+            var timer = Stopwatch.StartNew();
+            while (true) {
+                Accounting info;
+                if (QueryInformationJobObject(handle,1,out info,Marshal.SizeOf(typeof(Accounting)),IntPtr.Zero) && info.Active==0) return true;
+                var left = timeoutMs-timer.ElapsedMilliseconds;
+                if (left<=0) return false;
+                Thread.Sleep((int)Math.Min(25,left));
+            }
+        }
+
+        // Closing the job also ends its processes, but returns before they are gone. The job stays usable afterwards.
+        public bool Terminate(int timeoutMs) {
+            if (handle==IntPtr.Zero) return true;
+            // A failed request shows up as a job that never empties.
+            TerminateJobObject(handle,1);
+            return WaitForExit(timeoutMs);
         }
 
         // The start window stays hidden, so it can own later windows of its kind. Owned windows never get a taskbar button,

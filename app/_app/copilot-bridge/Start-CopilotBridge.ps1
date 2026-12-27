@@ -24,9 +24,8 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (!$locked) { exit 3 }
-    foreach ($module in 'BridgeHttp','JobObject','ArtifactDirectory') {
-        Add-Type -TypeDefinition (Get-Content -LiteralPath "$PSScriptRoot\$module.cs" -Raw -Encoding UTF8)
-    }
+    # 1 回にまとめて、起動のたびに走るコンパイラとウイルス検査を減らす。
+    Add-Type -LiteralPath @(foreach ($module in 'BridgeHttp','JobObject','ArtifactDirectory','BridgeJson') { "$PSScriptRoot\$module.cs" })
     [void][IO.Directory]::CreateDirectory($StateDir)
     $instance=$name.Substring($name.IndexOf('\')+1)
     $temp=[IO.Path]::Combine([IO.Path]::GetTempPath(),'copilot-bridge',$instance)
@@ -37,7 +36,11 @@ try {
         PoolSize=$PoolSize;SessionIdleSec=$SessionIdleSec;JobTtlSec=$JobTtlSec;Temp=$temp;Group=[CopilotBridge.JobObject]::new()}
     try { Start-BridgeServer $options $Port $Resident }
     finally {
-        try { $options.Group.Dispose() }
+        try {
+            # ジョブを閉じるだけでは、中のプロセスが消える前にホストが終わる。先に全部いなくなったことを確かめる。
+            if (!$options.Group.WaitForExit(0)) { $null=$options.Group.Terminate(5000) }
+            $options.Group.Dispose()
+        }
         finally { if ($Transport -eq 'cdp') { Exit-BridgeEdgeProfile $options.Profile } }
         Remove-BridgeDirectory $temp
     }

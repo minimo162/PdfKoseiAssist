@@ -1,5 +1,5 @@
 ﻿Set-StrictMode -Version 2.0
-$BridgeVersion = '0.3.5'
+$BridgeVersion = '0.4.1'
 
 $BridgeTrayTimeouts='local_timeout','remote_timeout','final_timeout'
 $BridgeSubreasons=@{
@@ -11,6 +11,11 @@ $BridgeSubreasons=@{
         'upload_banner','final_failed')+$BridgeTrayTimeouts
     cdp_disconnected=@('cdp_timeout','ws_closed','message_too_large','socket_not_open','tab_absent','endpoint_unreadable','socket_connect_failed')
     model_unavailable=@('menu_incomplete_timeout','model_not_in_menu','model_disabled')
+    invalid_json_output=@('json_absent','json_syntax','json_mismatch','json_ambiguous')
+    no_response=@('no_response')
+    timeout=@('timeout')
+    stall_timeout=@('stall_timeout')
+    worker_error=@('unexpected_exception')
 }
 
 function Test-BridgeSubreason($Code,$Subreason) {
@@ -44,6 +49,21 @@ $BridgeInputEnums=@{
     pageKind=@('home','conversation','chat','other')
 }
 
+$BridgeJsonKeys='blocks','pendingCode','textLen','markdownLen','parsed','matched','hasBrace','hasQuote','hasCurlyQuote','hasHiddenSpace'
+
+# 想定外の例外は、文面を残さず、型の名前と起きた場所だけを残す。
+$BridgeExceptionPatterns=@{exceptionType='\A[A-Za-z]{1,48}\z';script='\A(?:Bridge|Copilot)[A-Za-z]{1,32}\.ps1\z'}
+
+function Get-BridgeExceptionDetail($Record) {
+    $info=$Record.InvocationInfo
+    $detail=@{exceptionType=$Record.Exception.GetBaseException().GetType().Name;script='';line=0}
+    if ($info -and $info.ScriptName) {
+        $detail.script=[IO.Path]::GetFileName($info.ScriptName)
+        $detail.line=$info.ScriptLineNumber
+    }
+    $detail
+}
+
 function ConvertTo-BridgeDiagnostic($Value,$Keys=$BridgeDiagnosticKeys,$Enums=@{},$Patterns=@{}) {
     $result=@{}
     if ($null -ne $Value) {
@@ -65,7 +85,19 @@ function ConvertTo-BridgeDiagnostic($Value,$Keys=$BridgeDiagnosticKeys,$Enums=@{
     $result
 }
 
+$BridgeShellEnums=@{shellKind=@('none','empty','limit','error','other')}
+$BridgeWaitFlags='busySeen','progressSeen','bannerError','busy','progress','reloaded','conversation','limit'
+$BridgeWaitCounts='silentMs','shellLen','bannerTextCount','answerCount','articleCount','bannerCount','charCount'
+
 function ConvertTo-BridgeFailureDetail($Subreason,$Value) {
+    if ($Subreason -cin 'timeout','stall_timeout','no_response') {
+        $detail=ConvertTo-BridgeDiagnostic $Value ($BridgeWaitFlags+$BridgeWaitCounts) $BridgeShellEnums
+        foreach ($key in @($detail.Keys)) {
+            if ($key -ceq 'shellKind') { continue }
+            if (($key -cin $BridgeWaitFlags) -ne ($detail[$key] -is [bool]) -or $detail[$key] -lt 0) { $detail.Remove($key) }
+        }
+        return $detail
+    }
     if ($Subreason -cin $BridgeSubreasons.input_failed) {
         $detail=ConvertTo-BridgeDiagnostic $Value $BridgeInputKeys $BridgeInputEnums $BridgeInputPatterns
         foreach ($key in @($detail.Keys)) {
@@ -74,6 +106,8 @@ function ConvertTo-BridgeFailureDetail($Subreason,$Value) {
         return $detail
     }
     if ($Subreason -cin $BridgeTrayTimeouts) { return ConvertTo-BridgeDiagnostic $Value }
+    if ($Subreason -ceq 'unexpected_exception') { return ConvertTo-BridgeDiagnostic $Value @('line') @{} $BridgeExceptionPatterns }
+    if ($Subreason -cin $BridgeSubreasons.invalid_json_output) { return ConvertTo-BridgeDiagnostic $Value $BridgeJsonKeys }
     if ($Subreason -cin $BridgeChooserFailures) { return ConvertTo-BridgeDiagnostic $Value $BridgeChooserKeys $BridgeChooserEnums }
     return @{}
 }
@@ -90,16 +124,22 @@ function New-BridgeFailure($Code,$Subreason,$Diagnostic) {
 
 $BridgeDefaultStableMs = 1800
 $BridgeMarkerStableMs = 600
+# 1 回で入力欄へ入れる文字数。画面側の都合で小さくしたいときは、その PC の環境変数で上書きする。
+$BridgePromptChunk = 6000
+if ($env:COPILOT_BRIDGE_PROMPT_CHUNK -match '\A[0-9]{3,5}\z' -and [int]$env:COPILOT_BRIDGE_PROMPT_CHUNK -in 500..20000) {
+    $BridgePromptChunk = [int]$env:COPILOT_BRIDGE_PROMPT_CHUNK
+}
 $BridgeOrigins = @('https://copilot.cloud.microsoft','https://m365.cloud.microsoft')
 # 個人用と業務用のアカウントが並ぶ端末では、素の /chat だとアカウントの選択で止まる。auth=2 は職場または学校に絞る。
 $BridgeChatUrl = $BridgeOrigins[0]+'/chat?auth=2'
 
-# モデルの順番はここだけで決める。アプリの model・modelCandidates・fallbackOnLimit では変わらない。
+# モデルの順番はこの方針とアプリの要求から決める。
 #   all       … すべてのジョブを Sonnet → 自動
 #   requested … Sonnet を指定したジョブだけ Sonnet → 自動、ほかは自動だけ。Sonnet の枠を節約するときに使う
-$BridgeModelPolicy = 'all'
+#   auto      … 明示指定も含めて自動だけ
+$BridgeModelPolicy = 'requested'
 # 配布し直さずに切り替えるときは、その PC の環境変数で全アプリをまとめて上書きする。app（アプリの指定どおり）はテスト専用。
-if ($env:COPILOT_BRIDGE_MODEL_POLICY -cin 'all','requested' -or
+if ($env:COPILOT_BRIDGE_MODEL_POLICY -cin 'all','requested','auto' -or
     ($env:COPILOT_BRIDGE_MODEL_POLICY -ceq 'app' -and $env:COPILOT_BRIDGE_ALLOW_MOCK -ceq '1')) {
     $BridgeModelPolicy = $env:COPILOT_BRIDGE_MODEL_POLICY
 }
@@ -132,9 +172,96 @@ function Resolve-BridgeModelName([string]$Token,[string[]]$Names) {
     return $best
 }
 
+function Get-BridgeSharedDirectory {
+    if ($env:COPILOT_BRIDGE_SHARED_STATE_DIR) { return $env:COPILOT_BRIDGE_SHARED_STATE_DIR }
+    [IO.Path]::Combine($env:LOCALAPPDATA,'vpack','copilot-bridge')
+}
+
+function Invoke-BridgeSharedLock([scriptblock]$Action) {
+    $mutex=[Threading.Mutex]::new($false,'Local\CopilotBridgeSharedState')
+    try {
+        try { $null=$mutex.WaitOne() } catch [Threading.AbandonedMutexException] {}
+        try { & $Action } finally { $mutex.ReleaseMutex() }
+    } finally { $mutex.Dispose() }
+}
+
+function Get-BridgeLimitExpiry($LimitScope,[int]$Minutes=30,[datetime]$Now=[datetime]::Now) {
+    if ($LimitScope -cne 'weekly') { return $Now.AddMinutes($Minutes) }
+    if ($Now.DayOfWeek -eq 'Monday') { return $Now.AddHours(6) }
+    $Now.Date.AddDays((8-[int]$Now.DayOfWeek)%7).AddMinutes(5)
+}
+
+function New-BridgeLimitFailure($Source) {
+    $errorLimit=[Exception]::new('model_limit')
+    $errorLimit.Data['limitScope']=Get-BridgeField $Source limitScope 'transient'
+    $errorLimit
+}
+
+function Sync-BridgeLimits($Model,$Expiry) {
+    if (!$Shared['Cache'] -or $null -eq $Shared['Limits']) { return }
+    Invoke-BridgeSharedLock {
+        $root=Get-BridgeSharedDirectory
+        $paths=@([IO.Path]::Combine($root,'cooldown.json'),$Shared.Cache) | Select-Object -Unique
+        $now=[datetime]::UtcNow
+        $merged=@{}
+        if ($Model) { $merged[$Model]=$Expiry.ToUniversalTime() }
+        foreach ($path in $paths) {
+            if (![IO.File]::Exists($path)) { continue }
+            try { $saved=ConvertFrom-Json -InputObject (Read-BridgeText $path) -ErrorAction Stop }
+            catch { continue }
+            foreach ($p in $saved.PSObject.Properties) {
+                $date=[datetime]::MinValue
+                if (![datetime]::TryParse($p.Value,[ref]$date)) { continue }
+                $utc=$date.ToUniversalTime()
+                if ($utc -gt $now -and $utc -gt $merged[$p.Name]) { $merged[$p.Name]=$utc }
+            }
+        }
+        $values=@{}
+        foreach ($key in $merged.Keys) { $values[$key]=$merged[$key].ToString('o') }
+        [Threading.Monitor]::Enter($Shared.Limits.SyncRoot)
+        try {
+            $Shared.Limits.Clear()
+            foreach ($key in $values.Keys) { $Shared.Limits[$key]=$values[$key] }
+        } finally { [Threading.Monitor]::Exit($Shared.Limits.SyncRoot) }
+        if ($Model) {
+            $null=[IO.Directory]::CreateDirectory($root)
+            $json=ConvertTo-Json -InputObject $values -Compress
+            foreach ($path in $paths) { Write-BridgeState $path $json }
+        }
+    }
+}
+
+function Set-BridgeModelLimited($Model,[int]$Minutes=30,$LimitScope='transient') {
+    if (!$Model -or $Model -ceq 'Auto') { return }
+    Sync-BridgeLimits $Model (Get-BridgeLimitExpiry $LimitScope $Minutes)
+}
+
 function Test-BridgeModelLimited($Model) {
+    Sync-BridgeLimits
     $until=if ($Shared['Limits']) { $Shared.Limits[$Model] }
     $until -and [datetime]::Parse($until).ToUniversalTime() -gt [datetime]::UtcNow
+}
+
+# Only known model labels may cross the logging boundary. Never persist arbitrary request or DOM text.
+function Get-BridgeUsageModel($Name) {
+    if ($Name -is [string] -and $Name -match '\A(?:Auto|(?:Claude[ :])?(?:sonnet|opus|haiku)(?: \d+(?:\.\d+)*)?|GPT(?:[: ](?:base|latest)|[- ]\d+(?:\.\d+)*)?(?:[- :]Sol)?|Sol|Think[ -]Deeper|Limited|Second)\z') { return $Name }
+    ''
+}
+
+function Write-BridgeUsage($Requested,$Used,$Result) {
+    try {
+        $client=[string](Get-BridgeField $Options ClientName '')
+        if (!(Test-BridgeClientName $client)) { $client='' }
+        $line=ConvertTo-Json -Compress -InputObject ([ordered]@{
+            timestamp=[datetime]::UtcNow.ToString('o');clientName=$client
+            requestedModel=Get-BridgeUsageModel $Requested;usedModel=Get-BridgeUsageModel $Used;result=$Result
+        })
+        Invoke-BridgeSharedLock {
+            $dir=Get-BridgeSharedDirectory
+            $null=[IO.Directory]::CreateDirectory($dir)
+            [IO.File]::AppendAllText([IO.Path]::Combine($dir,'usage.jsonl'),$line+[Environment]::NewLine,[Text.UTF8Encoding]::new($false))
+        }
+    } catch { Write-Warning 'usage_write_failed' }
 }
 
 # 新しいチャットで先に選んでおくモデル。全ジョブが Sonnet から始まる設定のときだけ、自動を経由せずに選ぶ。
@@ -160,6 +287,15 @@ function Get-BridgeMessage($Code) {
         'active_leases' { '他の接続が使用中のため終了できません。' }
         'idle' { '待機中です。' }
         'warming' { '準備中です。' }
+        'queue_timeout' { '順番待ちが制限時間を超えました。' }
+        'invalid_json_output' { '回答が、指定された JSON の形式になりませんでした。' }
+        'unsupported_json_schema' { '対応していない JSON Schema の指定が含まれています。' }
+        'unsupported_content_part' { '対応していない種類の入力が messages に含まれています。' }
+        'port_mismatch' { '同じ利用名のホストが、別のポートで動いています。' }
+        'host_start_failed' { 'ホストを起動できませんでした。' }
+        'host_start_timeout' { 'ホストの起動が制限時間内に終わりませんでした。' }
+        'unsupported_parameter' { '対応していないパラメーターが指定されています。' }
+        'stream_rewritten' { 'Stream content was rewritten upstream; retry without streaming or use /v2/jobs/{id}/events.' }
         default { '処理を完了できませんでした。' }
     }
 }
@@ -446,11 +582,18 @@ function ConvertTo-BridgePrompt([string]$Prompt,[string]$ContextText,[ValidateSe
     $plain
 }
 
+# 画面がすぐ追いつくことが多いので短く待ち始め、遅いときだけ間隔を広げる。
+function Get-BridgeBackoffMs([int]$Attempt) {
+    if ($Attempt -le 0) { return 20 }
+    if ($Attempt -eq 1) { return 50 }
+    100
+}
+
 function Get-BridgeElapsedSeconds($Timer) {
     $Timer.Elapsed.TotalSeconds
 }
 
-function Split-BridgePrompt([string]$Text,[ValidateRange(2,2147483647)][int]$Size) {
+function Split-BridgePrompt([string]$Text,[ValidateRange(2,2147483647)][int]$Size=$BridgePromptChunk) {
     for ($i=0; $i -lt $Text.Length; $i+=$n) {
         $n = [Math]::Min($Size,$Text.Length-$i)
         if ($i+$n -lt $Text.Length) {
@@ -489,6 +632,15 @@ function Get-BridgeArtifactPath($Directory,[string]$Link) {
         $path = [IO.Path]::Combine($Directory,$next)
     }
     $path
+}
+
+# 応答や画面の値は、版によって項目がないことがある。連想配列でも画面から来た値でも、ないときは既定値を返す。
+function Get-BridgeField($Object,[string]$Name,$Default=$null) {
+    $value=$null
+    if ($Object -is [Collections.IDictionary]) { $value=$Object[$Name] }
+    elseif ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { $value=$Object.$Name }
+    if ($null -eq $value) { return ,$Default }
+    ,$value
 }
 
 function ConvertFrom-BridgeReplyJson([string]$Text) {

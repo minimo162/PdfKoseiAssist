@@ -136,15 +136,7 @@ const numericSuffixAfter = (src, endIndex) => {
   return { exp, pct };
 };
 export const sameNumbers = (text) => {
-  const src = stripPageRefs(text);
-  const out = [];
-  const re = /([0-9][0-9,]*(?:\.[0-9]+)?)/g;
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const { exp, pct } = numericSuffixAfter(src, m.index + m[0].length);
-    const base = m[1].replace(/,/g, "").replace(/\.0+$/, "");
-    out.push(base + "e" + exp + pct);
-  }
+  const out = extractSignedNumberTokens(stripPageRefs(text));
   if (out.length < 2) return false;
   return new Set(out).size === 1;
 };

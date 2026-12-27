@@ -141,6 +141,29 @@ export function pdfPage(blocks, { header = '', footer = '' } = {}) {
   return items;
 }
 
+// 住所のない Word 表。隣の列も同じ記載値にし、行引用と値だけで取り違えないことを確認する。
+{
+  const pair = async (expected, extra = false) => {
+    const doc = (ja, total) => loadDocument(makeDocx([ja ? '研修にかかる費用を報告します。' : 'This table shows the estimated training costs.', { rows: [
+      [ja ? '項目' : 'Item', ja ? '金額' : 'Amount', 'Budget'],
+      ['A', '150,000', '150,000'], ['B', '80,000', '90,000'], ['C', '20,000', '20,000'],
+      [ja ? '合計' : 'Total', total, ja ? '250,000' : '260,000'],
+    ].map(row => extra ? row : row.slice(0, 2)) }]), ja ? 'source.docx' : 'target.docx');
+    const target = await doc(false, '260,000'), source = await doc(true, expected);
+    return runLocalChecks({ target, references: [source] }).findings;
+  };
+  const merged = await pair('250,000');
+  assert.deepEqual(merged.map(f => f.category), ['sum_mismatch']);
+  const [sum] = merged;
+  assert.deepEqual([sum.cell_address, sum.stated_value, sum.quote], ['', '260,000', 'Total | 260,000']);
+  assert.deepEqual([sum.reference_file, sum.reference_page, sum.reference_quote], ['source.docx', 1, '合計 | 250,000']);
+  assert.match(sum.reference_location_label, /表/);
+  assert.match(sum.reason, /原文の表では 250,000/);
+  for (const findings of [await pair('240,000'), await pair('250,000', true)]) {
+    assert.deepEqual(findings.map(f => f.category), ['sum_mismatch', 'unit_conversion_mismatch']);
+  }
+}
+
 // ---- 検査 --------------------------------------------------------------------
 /** 同じ内容を、5つの形式の文書にする。 */
 async function inEveryFormat({ paragraphs, rows, sheetRows }) {

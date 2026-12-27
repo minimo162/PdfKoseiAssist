@@ -18,7 +18,8 @@ const dropMode = root.dataset.drop === '1';
 // ---------------------------------------------------------------------
 // 状態
 // ---------------------------------------------------------------------
-let view = 'start', busy = '', message = null, startError = '', stopping = false, saved = true, stopped = false;
+// busy: 読み込み中の内容 { text, role, name }。role が 'target' のときは、確かめて始める面を先に同じ形で見せる。
+let view = 'start', busy = null, message = null, startError = '', stopping = false, saved = true, stopped = false;
 let pendingStart = false;      // サインインが済みしだい始める
 let run = null;                // { startedAt, endedAt, localOnly, plan, cancelled, pending }
 let wasRunning = false, clock = 0, scheduled = 0, desk = null, ribbon = null, shownDocs = '';
@@ -80,27 +81,49 @@ function attention(key, text, label, action) {
   if (!key) return;
   document.body.append(h('div', { class: 'attention', role: 'alert', data: { key } }, h('span', { text }), h('button', { type: 'button', class: 'btn btn-line', text: label, onclick: action })));
 }
-function openDialog({ title, body, foot, onClose, wide }) {
-  const close = () => dialog.close();
-  const dialog = h('dialog', { 'aria-label': title, style: wide ? 'width:min(860px,calc(100vw - 32px))' : null },
-    h('div', { class: 'dialog-head' }, h('h2', { text: title }), h('button', { type: 'button', class: 'icon-btn', 'aria-label': '閉じる', onclick: close }, icon('close'))),
-    h('div', { class: 'dialog-body' }, body), foot ? h('div', { class: 'dialog-foot' }, foot(close)) : null);
+// 小窓は同時に 1 つだけ。開いている間は、次の小窓も、背面への文書のドロップも受け付けない。
+const dialogOpen = () => !!document.querySelector('dialog[open]');
+// foot を渡したときは、その中に閉じるボタンがあるので、右上の閉じる印は付けない。
+// 知らせ（say）と確認（confirm）は、別の小窓を重ねず、ボタンの段の中に出す。
+function openDialog({ title, body, foot, onClose, tall }) {
+  if (dialogOpen()) return null;
+  const note = h('p', { class: 'dialog-note', role: 'status' }), buttons = h('div', { class: 'dialog-buttons' });
+  let usual = [], asking = false;
+  const ui = {
+    close: () => dialog.close(),
+    say(text, tone = '') { note.textContent = text; bar.dataset.tone = tone; },
+    // 「やめる」は、確認を出したボタンと同じ場所（右端）に置く。続けて 2 回押しても先へ進まない。
+    confirm(text, yes, no, action) {
+      asking = true; ui.say(text, 'confirm');
+      const keep = h('button', { type: 'button', class: 'btn btn-line', text: no, onclick: ui.settle });
+      buttons.replaceChildren(h('button', { type: 'button', class: 'btn btn-line', text: yes, onclick: () => { ui.settle(); action(); } }), keep);
+      keep.focus();
+    },
+    settle(refocus = true) { ui.say(''); if (!asking) return; asking = false; buttons.replaceChildren(...usual); if (refocus) usual[usual.length - 1].focus(); },
+  };
+  const bar = h('div', { class: 'dialog-foot' }, note, buttons);
+  if (foot) buttons.append(...(usual = foot(ui)));
+  const dialog = h('dialog', { 'aria-label': title, class: tall ? 'is-tall' : null },
+    h('div', { class: 'dialog-head' }, h('h2', { text: title }), foot ? null : h('button', { type: 'button', class: 'icon-btn', 'aria-label': '閉じる', onclick: ui.close }, icon('close'))),
+    h('div', { class: 'dialog-body' }, body), foot ? bar : null);
   // 小窓の外側を押したら閉じる（文字を選んだまま外で指を離したときは閉じない）。
   let outside = false;
   dialog.addEventListener('pointerdown', event => { outside = event.target === dialog; });
-  dialog.addEventListener('click', event => { if (outside && event.target === dialog) close(); });
+  dialog.addEventListener('click', event => { if (outside && event.target === dialog) ui.close(); });
+  dialog.addEventListener('cancel', event => { if (asking) { event.preventDefault(); ui.settle(); } });
   dialog.addEventListener('close', () => { dialog.remove(); if (onClose) onClose(); });
   document.body.append(dialog);
   dialog.showModal();
-  return dialog;
+  return ui;
 }
-function ask({ title, text, yes, no = 'やめる' }) {
+function ask({ title, text, yes, no }) {
   return new Promise(resolve => {
     let answer = false;
-    openDialog({
+    const ui = openDialog({
       title, body: h('p', { style: 'white-space:pre-line', text }), onClose: () => resolve(answer),
-      foot: close => [h('button', { type: 'button', class: 'btn btn-plain', text: no, onclick: close }), h('button', { type: 'button', class: 'btn btn-line', text: yes, onclick: () => { answer = true; close(); } })],
+      foot: ({ close }) => [h('button', { type: 'button', class: 'btn btn-line', text: no, onclick: close }), h('button', { type: 'button', class: 'btn btn-main', text: yes, onclick: () => { answer = true; close(); } })],
     });
+    if (!ui) resolve(false);
   });
 }
 function openPrivacy() {
@@ -109,8 +132,7 @@ function openPrivacy() {
     body: [
       h('p', null, h('strong', { text: '送るもの' }), h('br'), '文書から読み取った文章です。金額や数値は、送る前にこのパソコンの中で記号（例: ⟦#ABC⟧）に置き換えます。'),
       h('p', null, h('strong', { text: '送らないもの' }), h('br'), '元のファイルと、置き換える前の金額・数値です。'),
-      h('p', null, h('strong', { text: 'このパソコンの中だけで行うこと' }), h('br'), '合計の検算、日付と曜日の照合、日英の数値の照合は、送らずに計算します。'),
-      h('p', { class: 'quiet', text: '会社名・人名などの言葉は置き換えません。送ってよい文書か迷うときは、「ローカル数値・表記チェックのみ今すぐ実行」を使ってください。' }),
+      h('p', { text: '会社名・人名などの言葉は置き換えません。送ってよい文書か迷うときは、「数値・表記だけをチェック」を使うと Copilot に何も送りません。' }),
     ],
   });
 }
@@ -140,27 +162,29 @@ function assign(files, languages) {
   const at = foreign < 0 ? 0 : foreign, mixed = foreign >= 0 && guess.some(isJapanese);
   return {
     target: files[at], references: files.filter((_, i) => i !== at),
-    note: mixed ? '英語の文書をチェック対象、日本語の文書を原文にしました。逆のときは入れ替えてください。' : '言語だけでは役割を決められないため、1 つ目をチェック対象、残りを照合用の資料にしました。違うときは入れ替えてください。',
+    note: mixed ? '' : '言語だけではチェック対象を決められないため、1 つ目を対象にしました。違うときは入れ替えてください。',
   };
 }
-async function work(label, task) {
+async function work(job, task) {
   if (busy) { toast('いま読み込んでいます。終わるまでお待ちください。'); return false; }
-  busy = label; message = null; render();
+  busy = job; message = null; render();
   try { await boot; await task(); return true; }
   catch (error) { message = { tone: 'error', text: textOf(error) || '文書を読み取れませんでした。' }; return false; }
-  finally { busy = ''; render(); }
+  finally { busy = null; render(); }
 }
 async function takeFiles(list, role) {
+  if (dialogOpen()) return;
   const files = [...list];
   const good = files.filter(f => EXTENSIONS.includes(extensionOf(f.name)));
   const bad = files.filter(f => !good.includes(f)).map(refuse);
   const report = note => { if (note || bad.length) message = { tone: bad.length ? 'error' : '', text: [note, bad.length > 1 ? `次の ${bad.length} 件は読み込めませんでした。` : '', ...bad].filter(Boolean).join('\n') }; };
   // 結果の面には知らせを置く場所がないので、小窓で見せる。
-  const refused = () => { report(''); if (view === 'work') { openDialog({ title: '読み込めませんでした', body: h('p', { style: 'white-space:pre-line;overflow-wrap:anywhere', text: message.text }) }); message = null; } render(); };
+  const refused = () => { report(''); if (view === 'work') { if (!openDialog({ title: '読み込めませんでした', body: h('p', { style: 'white-space:pre-line', text: message.text }) })) toast(message.text); message = null; } render(); };
   if (!good.length) { if (bad.length) refused(); return; }
-  if (view === 'work' && !(await leaveResults('置いた文書を読み込みますか？'))) return;
+  if (view === 'work' && !(await leaveResults('置いた文書を読み込みます。'))) return;
   const { target } = docs();
-  await work(good.length > 1 ? `${good.length} 件の文書を読み取っています…` : `「${good[0].name}」を読み取っています…`, async () => {
+  const name = good.length > 1 ? `${num(good.length)} 件の文書` : good[0].name;
+  await work({ text: '文書を読み取っています', role: role === 'reference' && target ? 'reference' : 'target', name }, async () => {
     let note = '', loaded = 0;
     // 1 件が読めなくても残りは読み込み、読めなかったものはすべて理由を知らせる。
     const attempt = async (file, task) => { try { const result = await task(); loaded++; return result; } catch (error) { bad.push(failure(file, error)); return null; } };
@@ -208,18 +232,17 @@ function titleFrom(text, fallback) {
 }
 function openPaste(role) {
   const reference = role === 'reference';
-  const name = h('input', { class: 'field', maxlength: '80', placeholder: '空のままなら、本文の最初の行から付けます' });
-  const area = h('textarea', { class: 'field', rows: '12', placeholder: reference ? '日本語の原文をここに貼り付け' : 'メールや原稿の本文をここに貼り付け', 'aria-label': '本文' });
-  const problem = h('p', { class: 'warn', hidden: true, role: 'alert' });
-  openDialog({
-    title: reference ? '日本語の原文を貼り付ける' : 'テキストを貼り付ける',
-    body: [area, h('label', null, h('span', { class: 'quiet', text: '文書の名前' }), name), problem],
-    foot: close => [h('button', { type: 'button', class: 'btn btn-plain', text: 'やめる', onclick: close }), h('button', {
-      type: 'button', class: 'btn btn-main', text: 'この内容で進む', async onclick() {
-        if (!area.value.trim()) { problem.textContent = '本文が空です。チェックする文章を貼り付けてください。'; problem.hidden = false; area.focus(); return; }
+  const name = h('input', { class: 'field', maxlength: '80', id: 'paste-name' });
+  const area = h('textarea', { class: 'field', 'aria-label': '本文' });
+  const ui = openDialog({
+    title: reference ? '日本語原文を貼り付ける' : 'テキストを貼り付ける', tall: true,
+    body: [h('div', { class: 'dialog-fill' }, area), h('div', null, h('label', { class: 'dialog-label', for: 'paste-name', text: '文書の名前（空なら本文の最初の行）' }), name)],
+    foot: ({ close, say }) => [h('button', { type: 'button', class: 'btn btn-line', text: '貼り付けをやめる', onclick: close }), h('button', {
+      type: 'button', class: 'btn btn-main', text: 'テキストを読み込む', async onclick() {
+        if (!area.value.trim()) { say('本文が空です。チェックする文章を貼り付けてください。', 'error'); area.focus(); return; }
         const text = area.value, title = name.value.trim() || titleFrom(text, reference ? '貼り付けた日本語原文' : '貼り付けたテキスト');
         close();
-        await work('貼り付けた文章を読み取っています…', async () => {
+        await work({ text: '貼り付けた文章を読み取っています', role: reference ? 'reference' : 'target', name: title }, async () => {
           if (reference) await controller.addReferenceText(text, title); else await controller.loadTargetText(text, title);
           run = null;
           go('setup');
@@ -227,7 +250,14 @@ function openPaste(role) {
       },
     })],
   });
-  area.focus();
+  if (ui) area.focus();
+}
+// 枠のどこを押してもファイルを選べるようにする。中のボタンは、それぞれの動きをする。
+function clickToChoose(element, role) {
+  element.addEventListener('click', event => {
+    if (busy || event.target.closest('button, a, input') || String(window.getSelection() || '')) return;
+    choose(role);
+  });
 }
 function acceptDrops(element, role) {
   let depth = 0;
@@ -252,7 +282,7 @@ const FORMATS = { pdf: 'PDF', docx: 'Word', xlsx: 'Excel', xlsm: 'Excel', csv: '
 function factsOf(doc) {
   const out = [], sheet = unitWord(doc) === 'シート';
   if (unitWord(doc) !== 'セクション') out.push(`全 ${num(doc.unitCount)} ${unitWord(doc)}`);
-  if (doc.totalChars && !sheet) out.push(`約 ${num(doc.totalChars >= 1000 ? Math.round(doc.totalChars / 100) * 100 : doc.totalChars)} 文字`);
+  if (doc.totalChars && !sheet) out.push((doc.totalChars >= 1000 ? `約 ${num(Math.round(doc.totalChars / 100) * 100)}` : num(doc.totalChars)) + ' 文字');
   if (doc.tableCount) out.push(`表 ${num(doc.tableCount)} 件`);
   return out.join(' ・ ');
 }
@@ -263,10 +293,10 @@ function warningsOf(doc) {
     const { label = '', reason = '' } = typeof item === 'string' ? { reason: item } : item;
     if (reason) reasons.set(reason, [...(reasons.get(reason) || []), label].filter(Boolean));
   }
-  return [...reasons].slice(0, 4).map(([reason, places]) => (places.length ? `${places.slice(0, 5).join('・')}${places.length > 5 ? ` ほか ${num(places.length - 5)} か所` : ''}：` : '') + reason);
+  return [...reasons].map(([reason, places]) => (places.length ? `${places.slice(0, 5).join('・')}${places.length > 5 ? ` ほか ${num(places.length - 5)} か所` : ''}：` : '') + reason);
 }
 const passText = p => (typeof p === 'string' ? p : (p && (p.label || p.title || p.description)) || '');
-const DEPTHS = [['quick', 'クイック'], ['standard', '標準（推奨）'], ['thorough', '徹底']];
+const DEPTHS = [['quick', 'クイック'], ['standard', '標準'], ['thorough', '徹底']];
 // 「1」「2」が文書のどこを指すかの対応。ページ番号で分かる PDF と、1 つしかない文書では要らない。
 function placesOf(doc) {
   if (doc.unitCount < 2 || unitWord(doc) === 'ページ') return [];
@@ -280,62 +310,59 @@ const RANGE = /^\s*(?:すべて|\d+\s*(?:[-–〜~]\s*\d+)?(?:\s*[,、]\s*\d+\s*
 let setup = null;
 function buildSetup() {
   const el = {};
-  el.message = h('p', { class: 'warn', role: 'status', hidden: true, style: 'white-space:pre-line' });
-  el.recover = h('div', { class: 'warn', hidden: true });
+  el.message = h('p', { class: 'warn', role: 'status', hidden: true });
+  el.recover = h('div', { class: 'recover', hidden: true });
   el.name = h('h1', { class: 'doc-name' });
   el.facts = h('div', { class: 'doc-facts' });
   el.warnings = h('div');
-  el.swap = h('button', { type: 'button', class: 'btn btn-line', text: '⇄ 対象と原文を入れ替える', onclick: () => work('入れ替えています…', () => controller.swapTargetAndFirstReference()) });
-  el.target = h('section', { class: 'sheet drop-target', 'aria-label': 'チェックする文書' }, h('p', { class: 'eyebrow', text: 'チェックする文書' }), el.name, el.facts, el.warnings,
-    h('div', { class: 'doc-actions' }, el.swap, h('button', { type: 'button', class: 'btn btn-plain', text: '別のファイルに替える', onclick: () => choose('target') })));
+  el.swap = h('button', { type: 'button', class: 'btn btn-line', text: '対象と原文を入れ替える', onclick: () => work({ text: '対象と原文を入れ替えています', role: '' }, () => controller.swapTargetAndFirstReference()) });
+  el.replace = h('button', { type: 'button', class: 'btn btn-line', text: '別のファイルに替える', onclick: () => choose('target') });
+  el.target = h('section', { class: 'sheet drop-target', 'aria-label': 'チェックする文書' }, el.name, el.facts, el.warnings, h('div', { class: 'doc-actions' }, el.swap, el.replace));
   el.sourceTitle = h('h2');
-  el.sourceLead = h('p', { class: 'quiet' });
-  el.sourceOpen = h('button', { type: 'button', class: 'btn btn-plain', text: '＋ 照合用の元資料・参照ファイルを追加する（任意）', 'aria-expanded': 'false', onclick: () => { sourceOpen = true; render(); el.pick.focus(); } });
+  el.sourceOpen = h('button', { type: 'button', class: 'btn btn-line', 'aria-expanded': 'false', onclick: () => { sourceOpen = true; render(); el.pick.focus(); } }, icon('plus'), '照合する資料を追加');
   el.list = h('ul', { class: 'source-list' });
   el.pick = h('button', { type: 'button', class: 'btn btn-line', text: 'ファイルを選ぶ', onclick: () => choose('reference') });
-  el.add = h('div', { class: 'source-add drop-target' }, h('span', { text: 'ここにドロップ' }), el.pick, h('button', { type: 'button', class: 'btn btn-plain', text: 'テキストを貼り付ける', onclick: () => openPaste('reference') }));
-  el.sourceBody = h('div', null, el.sourceTitle, el.sourceLead, el.list, el.add);
-  el.source = h('section', { class: 'source', 'aria-label': '照合する原文' }, el.sourceOpen, el.sourceBody);
+  el.paste = h('button', { type: 'button', class: 'btn btn-line', text: 'テキストを貼り付ける', onclick: () => openPaste('reference') });
+  el.add = h('div', { class: 'source-add drop-target' }, h('span', { text: 'ここにドロップ' }), el.pick, el.paste);
+  el.sourceBody = h('div', null, el.sourceTitle, el.list, el.add);
+  el.source = h('section', { class: 'source', 'aria-label': '照合する日本語原文・資料' }, el.sourceOpen, el.sourceBody);
 
-  el.depths = DEPTHS.map(([key, label]) => h('button', { type: 'button', role: 'radio', data: { key }, text: label, onclick: () => setOptions({ depth: key }) }));
-  const depthRow = h('div', { class: 'segment', role: 'radiogroup', 'aria-label': 'チェックの深さ' }, el.depths);
-  depthRow.addEventListener('keydown', event => {
-    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key], i = el.depths.indexOf(document.activeElement);
-    if (!step || i < 0) return;
-    event.preventDefault();
-    const next = el.depths[(i + step + 3) % 3];
-    next.click(); next.focus();
-  });
-  el.range = h('input', { class: 'field', 'aria-describedby': 'range-problem', oninput: () => { el.rangeProblem.hidden = RANGE.test(el.range.value); }, onchange: () => { if (RANGE.test(el.range.value)) setOptions({ pageRange: el.range.value.replace(/すべて/, '').trim() }); } });
+  el.depth = kit.segment('key', 'チェックの深さ', DEPTHS, key => setOptions({ depth: key }));
+  el.range = h('input', { class: 'field', id: 'check-range', placeholder: 'すべて', 'aria-describedby': 'range-problem', oninput: () => { el.rangeProblem.hidden = RANGE.test(el.range.value); }, onchange: () => { if (RANGE.test(el.range.value)) setOptions({ pageRange: el.range.value.replace(/すべて/, '').trim() }); } });
   el.rangeProblem = h('p', { class: 'warn', id: 'range-problem', hidden: true, text: '「1-5, 8」のように、番号と範囲で入力してください。' });
   el.rangeLabel = h('span'); el.rangeTotal = h('span', { class: 'range-total' });
-  el.rangeFixed = h('p', { class: 'range-fixed' });
   el.guideList = h('ol');
-  el.guide = h('details', { class: 'range-guide' }, h('summary', { text: '番号と内容の対応を見る' }), el.guideList);
-  el.by = {};
+  el.guide = h('details', { class: 'range-guide' }, h('summary', null, '番号と内容の対応', icon('down')), el.guideList);
+  el.rangeGroup = h('div', { class: 'setup-group' }, h('label', { class: 'setup-label', for: 'check-range' }, el.rangeLabel, el.rangeTotal), el.range, el.rangeProblem, el.guide);
   const check = (key, label) => {
     const box = h('input', { type: 'checkbox', onchange: () => setOptions({ checks: { ...options().checks, [key]: box.checked } }) });
     el[key] = box;
-    el.by[key] = h('span', { class: 'check-by' });
-    return h('label', { class: 'check' }, box, h('span', { text: label }), el.by[key]);
+    return h('label', { class: 'check' }, box, h('span', { text: label }));
   };
-  el.alignRow = null;
   const text = check('text', '文章・表現・論理'), numeric = check('numeric', '数値・表・日付');
   el.alignRow = check('reference', '原文との整合');
-  el.plan = h('div', { class: 'plan', 'aria-live': 'polite' });
+  el.planText = h('span', { 'aria-live': 'polite' });
+  el.planMore = h('button', { type: 'button', class: 'link', text: '回数の内訳を見る', 'aria-expanded': 'false' });
+  el.planList = h('div', { class: 'popover plan-popover', hidden: true });
+  el.planWarnings = h('div', { class: 'start-reason' });
+  el.reason = h('div', { class: 'start-reason', role: 'status', hidden: true });
   el.start = h('button', { type: 'button', class: 'btn btn-main', text: 'チェックを開始', onclick: () => start(false) });
-  el.reason = h('div', { class: 'start-reason', hidden: true });
-  el.local = h('button', { type: 'button', class: 'btn btn-line', text: 'ローカル数値・表記チェックのみ今すぐ実行', onclick: () => start(true) });
-  $('view-setup').append(h('div', { class: 'setup' },
-    h('div', { class: 'setup-docs' }, el.recover, el.message, el.target, el.source),
-    h('div', { class: 'setup-side' },
-      h('div', { class: 'setup-group' }, h('span', { class: 'label', text: 'チェックの深さ' }), depthRow),
-      h('div', { class: 'setup-group' }, h('label', { class: 'label', for: 'check-range' }, el.rangeLabel, el.rangeTotal), el.range, el.rangeFixed, el.rangeProblem, el.guide),
-      h('fieldset', null, h('legend', { text: 'チェックする観点' }), text, numeric, el.alignRow),
-      el.plan, h('div', { class: 'start-block' }, el.reason, el.start, el.local))));
-  el.range.id = 'check-range';
+  el.local = h('button', { type: 'button', class: 'btn btn-line', text: '数値・表記だけをチェック', onclick: () => start(true) });
+  // 変わる文章はすべて下の帯の左側に出す。帯は画面の下端に固定なので、行が増えてもボタンは動かない。
+  $('view-setup').append(
+    h('div', { class: 'setup' },
+      h('div', { class: 'setup-docs' }, el.target, el.message, el.source, el.recover),
+      h('div', { class: 'setup-side' },
+        h('div', { class: 'setup-group' }, h('span', { class: 'setup-label', text: 'チェックの深さ' }), el.depth.element),
+        h('fieldset', { class: 'setup-group' }, h('legend', { class: 'setup-label', text: 'チェックする観点' }), text, numeric, el.alignRow),
+        el.rangeGroup)),
+    h('div', { class: 'start-block' }, h('div', { class: 'start-inner' },
+      h('div', { class: 'plan' }, el.reason, el.planWarnings, h('p', { class: 'plan-line' }, el.planText, el.planMore), el.planList),
+      h('div', { class: 'start-buttons' }, el.local, el.start))));
+  kit.popover(el.planMore, el.planList);
   acceptDrops(el.target, 'target');
   acceptDrops(el.add, 'reference');
+  clickToChoose(el.add, 'reference');
   return el;
 }
 let sourceOpen = false;
@@ -351,80 +378,89 @@ function numericOnly() {
 }
 
 function renderSetup() {
-  const { target, references } = docs();
-  if (!target) return;
+  const now = docs(), pending = !!busy && busy.role === 'target';
+  // 別の面から読み込んでいる間は、まだ決まっていない欄（原文・範囲）を前の文書の内容で見せない。
+  const target = pending && view !== 'setup' ? null : now.target, references = target ? now.references : [];
+  if (!target && !pending) return;
   setup = setup || buildSetup();
-  const el = setup, o = options(), state = ready().state, japanese = isJapanese(target.language || target.languageLabel);
-  el.message.hidden = !message && !busy;
-  el.message.textContent = busy || (message && message.text) || '';
-  el.message.dataset.tone = !busy && message ? message.tone : '';
-  el.name.textContent = target.fileName;
-  el.facts.replaceChildren(h('span', { class: 'badge', text: FORMATS[target.format] || String(target.format || '').toUpperCase() }), h('span', { text: factsOf(target) }), h('span', { text: target.languageLabel || '' }));
-  el.warnings.replaceChildren(...warningsOf(target).map(text => h('p', { class: 'warn', text })));
+  const el = setup, o = options(), state = ready().state;
+  // 読み込み中も、名前・深さ・観点・ボタンは最初から本番と同じ場所に置く。
+  el.message.hidden = !message;
+  el.message.textContent = (message && message.text) || '';
+  el.message.dataset.tone = message ? message.tone : '';
+  el.name.textContent = pending ? busy.name : target.fileName;
+  el.facts.replaceChildren(pending ? kit.skeleton(38) : [FORMATS[target.format] || String(target.format || '').toUpperCase(), factsOf(target), target.languageLabel].filter(Boolean).join(' ・ '));
+  el.warnings.replaceChildren(...(pending ? [] : warningsOf(target).map(text => h('p', { class: 'warn', text }))));
   el.swap.hidden = !references.length;
-
-  const open = sourceOpen || references.length > 0 || !japanese;
-  el.sourceOpen.hidden = open;
-  el.sourceBody.hidden = !open;
-  el.sourceTitle.textContent = japanese ? '照合用の元資料・参照ファイル' : '日本語の原文を添える';
-  el.sourceLead.textContent = japanese ? '任意です。元資料と食い違う数値や記述を探します。' : '任意です。訳抜け・数値の単位換算・意味のズレを照合します。';
-  el.list.hidden = !references.length;
-  const listKey = JSON.stringify([references.map(d => d.id), o.referenceRanges]);
-  if (el.list.dataset.key !== listKey && !el.list.contains(document.activeElement?.closest('input'))) {
-    el.list.dataset.key = listKey;
-    el.list.replaceChildren(...references.map(doc => {
-      const range = h('input', { class: 'field field-small', placeholder: '自動', value: o.referenceRanges[doc.id] || '', 'aria-label': `「${doc.fileName}」の使う範囲`, onchange: () => {
-        if (!RANGE.test(range.value)) { toast('範囲は「1-5, 8」のように入力してください。'); range.focus(); return; }
-        setOptions({ referenceRanges: { ...options().referenceRanges, [doc.id]: range.value.replace(/すべて/, '').trim() } });
-      } });
-      return h('li', { class: 'source-item' }, h('strong', { text: doc.fileName }), h('span', { class: 'quiet', text: [FORMATS[doc.format], factsOf(doc), doc.languageLabel].filter(Boolean).join(' ・ ') }),
-        h('button', { type: 'button', class: 'icon-btn', 'aria-label': `「${doc.fileName}」を外す`, onclick: () => { controller.removeReference(doc.id); render(); } }, icon('close')),
-        doc.unitCount > 1 ? h('label', { class: 'source-range' }, h('span', { text: `使う${unitWord(doc)}` }), range) : null, warningsOf(doc).map(text => h('p', { class: 'warn', text })));
-    }));
-  }
-  for (const button of el.depths) { const on = button.dataset.key === o.depth; button.setAttribute('aria-checked', String(on)); button.tabIndex = on ? 0 : -1; }
-  if (document.activeElement !== el.range) { el.range.value = o.pageRange || ''; el.rangeProblem.hidden = true; }
-  const word = unitWord(target), units = target.unitCount, several = units > 1;
-  el.rangeLabel.textContent = word + '範囲';
-  el.rangeTotal.textContent = several ? `全 ${num(units)} ${word}` : '';
-  el.range.placeholder = `すべて（例: ${units > 7 ? '1-5, 8' : units > 2 ? `1-${units - 1}` : '1'}）`;
-  el.range.hidden = !several;
-  el.rangeFixed.hidden = several;
-  el.rangeFixed.textContent = `${word === 'セクション' ? '全文' : '全体'}（1${word}）`;
-  if (el.guide.dataset.doc !== target.id) {
-    const places = placesOf(target);
-    el.guide.dataset.doc = target.id;
-    el.guide.open = false;
-    el.guide.hidden = !places.length;
-    el.guideList.replaceChildren(...places.map(p => h('li', { title: p.text }, h('b', { text: String(p.number) }), h('span', { text: p.text }))));
-  }
+  for (const button of [el.swap, el.replace, el.pick, el.paste]) button.disabled = !!busy;
+  el.depth.set(o.depth);
   for (const key of ['text', 'numeric', 'reference']) el[key].checked = o.checks[key] !== false;
   el.alignRow.hidden = !references.length;
-
+  el.source.hidden = el.rangeGroup.hidden = !target;
+  if (target) renderSource(el, target, references, o);
+  if (target) renderRange(el, target, o);
+  renderPlan(el, target, references, o, state);
+  renderRecover(el.recover);
+}
+function renderSource(el, target, references, o) {
+  const japanese = isJapanese(target.language || target.languageLabel), loading = busy && busy.role === 'reference' ? busy.name : '';
+  const open = sourceOpen || references.length > 0 || !japanese || !!loading;
+  el.sourceOpen.hidden = open;
+  el.sourceBody.hidden = !open;
+  el.sourceTitle.textContent = japanese ? '照合する資料（任意）' : '日本語原文（任意）';
+  el.list.hidden = !references.length && !loading;
+  const listKey = JSON.stringify([references.map(d => d.id), o.referenceRanges, loading]);
+  if (el.list.dataset.key === listKey || el.list.contains(document.activeElement?.closest('input'))) return;
+  el.list.dataset.key = listKey;
+  el.list.replaceChildren(...references.map(doc => {
+    const range = h('input', { class: 'field', placeholder: '自動', value: o.referenceRanges[doc.id] || '', 'aria-label': `「${doc.fileName}」の使う範囲`, onchange: () => {
+      if (!RANGE.test(range.value)) { toast('範囲は「1-5, 8」のように入力してください。'); range.focus(); return; }
+      setOptions({ referenceRanges: { ...options().referenceRanges, [doc.id]: range.value.replace(/すべて/, '').trim() } });
+    } });
+    return h('li', { class: 'source-item' }, h('strong', { text: doc.fileName }), h('span', { class: 'quiet', text: [FORMATS[doc.format], factsOf(doc), doc.languageLabel].filter(Boolean).join(' ・ ') }),
+      h('button', { type: 'button', class: 'icon-btn', 'aria-label': `「${doc.fileName}」を外す`, title: 'この文書を外す', onclick: () => { controller.removeReference(doc.id); render(); } }, icon('close')),
+      doc.unitCount > 1 ? h('label', { class: 'source-range' }, h('span', { text: `使う${unitWord(doc)}` }), range) : null, warningsOf(doc).map(text => h('p', { class: 'warn', text })));
+  }), ...(loading ? [h('li', { class: 'source-item' }, h('strong', { text: loading }), kit.skeleton(34))] : []));
+}
+function renderRange(el, target, o) {
+  if (document.activeElement !== el.range) { el.range.value = o.pageRange || ''; el.rangeProblem.hidden = true; }
+  const word = unitWord(target), units = target.unitCount;
+  el.rangeGroup.hidden = units < 2;   // 1 つしかない文書では選ぶものがない
+  el.rangeLabel.textContent = word + '範囲';
+  el.rangeTotal.textContent = `全 ${num(units)} ${word}（例: ${units > 7 ? '1-5, 8' : units > 2 ? `1-${units - 1}` : '1'}）`;
+  if (el.guide.dataset.doc === target.id) return;
+  const places = placesOf(target);
+  el.guide.dataset.doc = target.id;
+  el.guide.open = false;
+  el.guide.hidden = !places.length;
+  el.guideList.replaceChildren(...places.map(p => h('li', { title: p.text }, h('b', { text: String(p.number) }), h('span', { text: p.text }))));
+}
+function renderPlan(el, target, references, o, state) {
   const none = !o.checks.text && !o.checks.numeric && !(o.checks.reference && references.length), localRun = numericOnly();
-  el.by.text.textContent = 'AIチェック';
-  el.by.numeric.textContent = localRun || !o.checks.numeric ? 'このパソコンで検算' : 'このパソコンで検算 ＋ AIチェック';
-  el.by.reference.textContent = 'このパソコンで数値照合 ＋ AIチェック';
-  const plan = controller.previewPlan() || {}, passes = localRun || none ? 0 : Number(plan.estimatedAiPasses) || 0;
-  let warnings = plan.warnings || [];
+  const plan = target ? controller.previewPlan() || {} : {}, passes = busy || localRun || none ? 0 : Number(plan.estimatedAiPasses) || 0;
+  let warnings = busy ? [] : plan.warnings || [];
   // 検算だけのときは AI の回数に関する案内を出さず、範囲の書き間違いだけを知らせる。
-  if (localRun) { warnings = []; try { parseRange(o.pageRange, units); } catch (error) { warnings = [textOf(error)]; } }
-  el.plan.replaceChildren(...(none ? [] : [h('p', null, o.checks.numeric ? 'ローカル数値・日付検算（即時）' : 'ローカル表記チェック（即時）', ' ＋ ', h('strong', { text: `AIチェック ${num(passes)} 回` }), passes ? '（数値は自動マスク保護）' : ''),
-    passes ? h('ul', null, (plan.passDescriptions || []).slice(0, 5).map((p, i) => h('li', { text: `${i + 1}. ${passText(p)}` }))) : null,
-    passes ? h('p', { class: 'plan-note', text: `回数は、深さと文書${references.length ? '・原文' : ''}の長さで決まります。` }) : localRun ? h('p', { class: 'plan-note', text: `「文章・表現・論理」${references.length ? 'か「原文との整合」' : ''}を選ぶと、AIチェックも行います。` }) : null]).filter(Boolean),
-    ...warnings.map(w => h('p', { class: 'warn', text: passText(w) })));
+  if (localRun && target && !busy) { warnings = []; try { parseRange(o.pageRange, target.unitCount); } catch (error) { warnings = [textOf(error)]; } }
+  const line = busy ? busy.text : none ? '' : localRun ? '数値・日付の検算だけを行います（AIチェックなし）' : (o.checks.numeric ? '数値・日付の検算' : '表記のチェック') + (passes ? `と AIチェック ${num(passes)} 回` : '');
+  if (el.planText.textContent !== line) el.planText.textContent = line;
+  el.planMore.hidden = passes < 2;
+  if (el.planMore.hidden && !el.planList.hidden) el.planMore.click();
+  const steps = passes < 2 ? [] : (plan.passDescriptions || []).map(passText);
+  if (el.planList.dataset.key !== JSON.stringify(steps)) { el.planList.dataset.key = JSON.stringify(steps); el.planList.replaceChildren(h('ol', null, steps.map(text => h('li', { text })))); }
+  el.planWarnings.hidden = !warnings.length;
+  el.planWarnings.replaceChildren(...warnings.map(w => h('p', { class: 'warn', text: passText(w) })));
 
+  const signin = state === 'signin_required' && !localRun;
   el.start.disabled = !!busy || none || pendingStart;
-  el.start.textContent = pendingStart ? 'サインインを待っています' : 'チェックを開始';
+  el.start.textContent = pendingStart ? 'サインイン待ち' : signin ? 'サインインして開始' : 'チェックを開始';
   el.local.disabled = !!busy;
   el.local.hidden = localRun;   // 「チェックを開始」がそのまま検算だけになる
-  const why = none ? 'チェックする観点を 1 つ以上選んでください。' : startError ? friendly(startError)
+  const why = busy ? '' : none ? 'チェックする観点を 1 つ以上選んでください。' : startError ? friendly(startError)
     : pendingStart ? '開いた Edge で会社のアカウントにサインインしてください。済むと自動で始まります。'
-    : appLost() ? LOST + '。' : localRun ? '' : state === 'signin_required' ? 'AI チェックには Copilot へのサインインが必要です。' : state === 'error' ? 'Copilot に接続できていません。数値と表記のチェックはこのまま実行できます。' : '';
+    : appLost() ? LOST + '。' : signin ? 'AIチェックには Copilot へのサインインが必要です。' : !localRun && state === 'error' ? 'Copilot に接続できていません。数値・表記だけのチェックは実行できます。' : '';
   el.reason.hidden = !why;
-  el.reason.replaceChildren(...(why ? [h('p', { class: 'warn', text: why }), pendingStart ? h('button', { type: 'button', class: 'btn btn-plain', text: '待つのをやめる', onclick: () => { pendingStart = false; render(); } })
-    : state === 'signin_required' ? h('button', { type: 'button', class: 'btn btn-signin', text: 'Copilot にサインイン', onclick: signin }) : ''] : []));
-  renderRecover(el.recover);
+  el.reason.replaceChildren(...(why ? [h('p', { class: 'warn', text: why })] : []),
+    ...(why && pendingStart ? [h('button', { type: 'button', class: 'btn btn-line', text: 'サインインを待たずに戻る', onclick: () => { pendingStart = false; render(); } })] : []));
 }
 
 // ---------------------------------------------------------------------
@@ -465,11 +501,11 @@ async function untilStopped(seconds = 40) {
   if (isRunning()) throw new Error('チェックを止められませんでした。少し待ってから、もう一度お試しください。');
 }
 // 結果から離れる前の確認。離れてよければ true。
-async function leaveResults(next = '新しい文書の選択画面に戻りますか？') {
+async function leaveResults(next = '文書を選ぶ画面に戻ります。') {
   const running = isRunning(), count = findingsNow().length;
-  if (running && !(await ask({ title: 'チェックを中断しますか', text: 'いまのチェックを途中で止めて、別の文書に移ります。', yes: '中断して移る', no: '続ける' }))) return false;
+  if (running && !(await ask({ title: 'チェックを中断しますか', text: '途中までの結果は残りません。', yes: 'チェックを中断する', no: 'チェックを続ける' }))) return false;
   // 書き出したあとでも、押し間違いで結果が消えないように必ず確かめる。
-  if (!running && !(await ask({ title: '結果を閉じますか', text: `現在のチェック結果を閉じて、${next}\n${count && !saved ? `指摘 ${num(count)} 件は、まだ保存していません。` : ''}もう一度見るには、チェックのやり直しが必要です。`, yes: count && !saved ? '保存せずに閉じる' : '閉じる', no: '結果に戻る' }))) return false;
+  if (!running && !(await ask({ title: '結果を閉じますか', text: `${next}もう一度見るには、チェックのやり直しが必要です。${count && !saved ? `\n指摘 ${num(count)} 件は、まだ保存していません。` : ''}`, yes: count && !saved ? '保存せずに閉じる' : '結果を閉じる', no: '結果に戻る' }))) return false;
   try { if (running) { await stopRun(); await untilStopped(); } } catch (error) { toast(textOf(error)); return false; }
   return true;
 }
@@ -485,7 +521,7 @@ async function newDocument() {
 }
 async function exitApp() {
   const running = isRunning(), kept = !!recoverable() || (view === 'work' && !saved && findingsNow().length > 0);
-  if (!(await ask({ title: 'アプリを終了しますか', text: running ? 'チェックを中断して終了します。途中までの結果は残りません。' : kept ? '保存していないチェック結果は、終了すると残りません。' : 'この画面と、裏で動いている処理を終わらせます。', yes: '終了する' }))) return;
+  if (!(await ask({ title: 'アプリを終了しますか', text: running ? 'チェックを中断して終了します。途中までの結果は残りません。' : kept ? '保存していないチェック結果は、終了すると残りません。' : 'この画面を閉じます。', yes: 'アプリを終了する', no: 'アプリに戻る' }))) return;
   try {
     let body = {};
     if (running) {
@@ -506,26 +542,25 @@ async function exitApp() {
 // 前回の結果の復元
 // ---------------------------------------------------------------------
 const recoverable = () => { const info = controller.getRecoverableInfo(); return info && info.recoverable !== false ? info : null; };
-let recoverLater = false;
 function recoverButtons() {
-  return [h('button', { type: 'button', class: 'btn btn-line', text: '復元', onclick: restore }), h('button', { type: 'button', class: 'btn btn-plain', text: '破棄', async onclick() {
-    if (!(await ask({ title: '前回の結果を破棄しますか', text: '前回のチェック結果を消します。あとから復元できません。', yes: '破棄する' }))) return;
+  return [h('button', { type: 'button', class: 'btn btn-line', text: '前回の結果を復元', onclick: restore }), h('button', { type: 'button', class: 'btn btn-plain', text: '前回の結果を破棄', async onclick() {
+    if (!(await ask({ title: '前回の結果を破棄しますか', text: 'あとから復元できません。', yes: '前回の結果を破棄', no: '前回の結果を残す' }))) return;
     try { await controller.discardRecoverableJob(); } catch (error) { toast(friendly(textOf(error))); }
     render();
   } })];
 }
 async function restore() {
-  await work('前回の結果を復元しています…', async () => {
+  await work({ text: '前回の結果を復元しています', role: '' }, async () => {
     const name = (recoverable() || {}).target_file_name, restored = await controller.restoreRecoverableJob();
     if (restored !== false && docs().target) { run = { startedAt: 0, endedAt: 0, localOnly: false, cancelled: false, plan: controller.previewPlan() || {} }; go('work'); }
-    else message = { tone: '', text: `${name ? `「${name}」` : '前回と同じ文書'}を読み込んでから「復元」を押すと、結果の続きを表示できます。日本語の原文を使ったときは、原文も一緒に置いてください。` };
+    else message = { tone: '', text: `${name ? `「${name}」` : '前回と同じ文書'}を読み込んでから「前回の結果を復元」を押すと、結果の続きを表示できます。日本語原文を使ったときは、一緒に置いてください。` };
   });
 }
 function renderRecover(box) {
-  const show = !!recoverable() && !recoverLater;
-  if (box.hidden === !show) return;
-  box.hidden = !show;
-  box.replaceChildren(...(show ? [h('span', { text: '前回のチェック結果が残っています。' }), ' ', ...recoverButtons()] : []));
+  const info = recoverable();
+  if (box.hidden === !info) return;
+  box.hidden = !info;
+  box.replaceChildren(...(info ? [h('span', { text: `${info.target_file_name ? `「${info.target_file_name}」の` : '前回の'}チェック結果が残っています` }), ...recoverButtons()] : []));
 }
 
 // ---------------------------------------------------------------------
@@ -575,14 +610,11 @@ function renderWork(now) {
   if (!desk) buildWork();
   const { target, references } = docs(), running = !!now.running, p = progressOf(now), cov = coverage();
   const error = !running && (startError || now.last_error) && !(run && run.cancelled) ? friendly(startError || now.last_error) : '';
-  const passes = Array.from({ length: Math.min(p.total, 8) }, (_, i) => ({ state: i < p.done || (!running && !error && !(cov && cov.isPartial)) ? 'done' : running ? (p.localDone && i === p.done ? 'active' : 'wait') : 'failed', label: passText(((run && run.plan && run.plan.passDescriptions) || [])[i]) || `AIチェック ${i + 1} 回目`, short: `AI ${i + 1}` }));
   const localOnly = run && run.localOnly;
   ribbon.update({
     running, stopping, coverage: cov, doc: target, error, elapsed: running ? elapsed() : '',
-    steps: run && run.startedAt ? [{ state: p.localDone ? 'done' : 'active', label: 'このパソコンの中での検算', short: '検算' }, ...passes] : [],
-    text: running ? (!p.localDone ? '数値・日付・合計を検算しています' : p.total ? `AIチェック ${p.current} / ${p.total}：${p.label || '文章を確認しています'}` : '確認しています') : '',
-    detail: running && p.localDone ? 'ローカル検算完了' : '',
-    action: !running && localOnly && numericOnly() ? { label: '観点を選び直す', run: () => go('setup') } : !running && (localOnly || error || (run && run.cancelled)) ? { label: localOnly ? 'AIチェックも実行' : error ? '設定に戻る' : 'もう一度チェック', run: () => { go('setup'); if (localOnly || !error) start(false); } } : null,
+    text: running ? (!p.localDone ? '数値・日付・合計を検算しています' : p.total ? `AIチェック ${p.current} / ${p.total}：${p.label || '文章を確認しています'}` : 'チェックしています') : '',
+    action: !running && localOnly && numericOnly() ? { label: '観点を選び直す', run: () => go('setup') } : !running && (localOnly || error || (run && run.cancelled)) ? { label: localOnly ? 'AIチェックも実行する' : error ? '設定に戻る' : 'もう一度チェックする', run: () => { go('setup'); if (localOnly || !error) start(false); } } : null,
   });
   desk.setProgress({ coverage: cov, running });
   const key = [target, ...references].map(d => d && d.id).join('|');
@@ -644,40 +676,42 @@ async function openManual() {
   if (!packets.length) { toast('いまの設定では、AI に渡す依頼文はありません。'); return; }
   let at = 0;
   const idOf = p => String(p.packet_id || ''), promptOf = p => String(p.prompt || ''), bodyOf = p => String(p.text || '');
-  const select = h('select', { class: 'field', 'aria-label': '依頼文の番号', onchange: () => { at = Number(select.value); area.value = ''; note.hidden = true; } }, packets.map((p, i) => h('option', { value: String(i), text: `${i + 1} / ${packets.length}　${clean(p.label) || '依頼文'}` })));
-  const area = h('textarea', { class: 'field', rows: '9', placeholder: 'AI の回答をそのまま貼り付け', 'aria-label': 'AI の回答' });
-  const note = h('p', { class: 'warn', hidden: true, role: 'status' });
-  const say = (text, tone) => { note.textContent = text; note.dataset.tone = tone || ''; note.hidden = false; };
   const whole = p => [promptOf(p), bodyOf(p)].filter(Boolean).join('\n\n');
-  openDialog({
-    title: '手動入出力（オフライン補助）', wide: true,
+  const select = h('select', { class: 'field', id: 'manual-packet', onchange: () => { at = Number(select.value); area.value = ''; ui.settle(); } }, packets.map((p, i) => h('option', { value: String(i), text: `${i + 1} / ${packets.length}　${clean(p.label) || '依頼文'}` })));
+  const area = h('textarea', { class: 'field', id: 'manual-answer', oninput: () => ui.settle(false) });
+  const take = h('button', { type: 'button', class: 'btn btn-main', text: '回答を取り込む', onclick() {
+    if (!area.value.trim()) { ui.say('回答が空です。AI の回答を貼り付けてください。', 'error'); area.focus(); return; }
+    // 同じ条件で、まだ回答の無い依頼文なら足されるだけ。AI の結果が消えるときに限って、この小窓の中で確かめる。
+    const id = idOf(packets[at]), key = conditionKey(), waiting = !!run && run.key === key && controller.getPackets().some(p => p.packet_id === id && p.status !== 'done');
+    const replaces = !waiting && (findingsNow().some(f => f.source !== 'local') || (controller.getCoverage() || {}).checkedUnitsAi > 0);
+    if (replaces) ui.confirm('いまの AI の指摘は消え、この回答に置き換わります。', '置き換えて取り込む', '取り込みをやめる', () => importAnswer(id, key, true));
+    else importAnswer(id, key, false);
+  } });
+  async function importAnswer(id, key, replaces) {
+    try {
+      const count = findingsNow().length;
+      await controller.importManualResponseText(area.value, id);
+      const after = findingsNow().length;
+      run = { startedAt: 0, endedAt: 0, localOnly: false, cancelled: false, key, plan: controller.previewPlan() || {} };
+      area.value = '';
+      go('work');
+      ui.say(`取り込みました。指摘は ${num(after)} 件です${replaces ? '' : `（${num(Math.max(0, after - count))} 件増えました）`}。`);
+      if (at < packets.length - 1) { at++; select.value = String(at); }
+    } catch (error) { ui.say('取り込めませんでした。' + textOf(error), 'error'); }
+  }
+  const ui = openDialog({
+    title: '手動入出力', tall: true,
     body: [
-      h('p', { class: 'quiet', text: '依頼文の数値は記号に置き換えてあります。AI に貼り付けて、返ってきた回答をここに戻してください。' }),
-      h('div', { class: 'setup-group' }, h('strong', { text: '1. 依頼文を渡す' }), select, h('div', { class: 'intake-actions', style: 'margin-top:10px' },
-        h('button', { type: 'button', class: 'btn btn-line', text: '依頼文をコピー', async onclick() { try { await navigator.clipboard.writeText(whole(packets[at])); say('コピーしました。AI の入力欄に貼り付けてください。'); } catch { say('コピーできませんでした。ZIP で保存してください。', 'error'); } } }),
+      h('div', null, h('label', { class: 'dialog-label', for: 'manual-packet', text: 'AI に渡す依頼文（数値は記号に置き換え済み）' }), select, h('div', { class: 'dialog-row' },
+        h('button', { type: 'button', class: 'btn btn-line', text: '依頼文をコピー', async onclick() { ui.settle(); try { await navigator.clipboard.writeText(whole(packets[at])); ui.say('依頼文をコピーしました。'); } catch { ui.say('コピーできませんでした。ZIP で保存してください。', 'error'); } } }),
         h('button', { type: 'button', class: 'btn btn-line', text: 'すべての依頼文を ZIP で保存', onclick() {
-          const files = packets.map((p, i) => ({ name: `依頼文_${String(i + 1).padStart(2, '0')}.txt`, bytes: new TextEncoder().encode('﻿' + whole(p)) }));
+          ui.settle();
+          const files = packets.map((p, i) => ({ name: `依頼文_${String(i + 1).padStart(2, '0')}.txt`, bytes: new TextEncoder().encode('\ufeff' + whole(p)) }));
           download(`${safeFileBase(target.fileName)}_依頼文.zip`, buildZip(files), 'application/zip');
-          say('ZIP を保存しました。');
+          ui.say('ZIP を保存しました。');
         } }))),
-      h('div', { class: 'setup-group' }, h('strong', { text: '2. 回答を取り込む' }), area), note],
-    foot: close => [h('button', { type: 'button', class: 'btn btn-plain', text: '閉じる', onclick: close }), h('button', { type: 'button', class: 'btn btn-line', text: '回答を取り込む', async onclick() {
-      if (!area.value.trim()) { say('回答が空です。AI の回答を貼り付けてください。', 'error'); area.focus(); return; }
-      // 同じ条件で、まだ回答の無い依頼文なら足されるだけ。AI の結果が消えるときに限って確かめる。
-      const id = idOf(packets[at]), key = conditionKey(), waiting = !!run && run.key === key && controller.getPackets().some(p => p.packet_id === id && p.status !== 'done');
-      const replaces = !waiting && (findingsNow().some(f => f.source !== 'local') || (controller.getCoverage() || {}).checkedUnitsAi > 0);
-      if (replaces && !(await ask({ title: 'AI の結果を置き換えますか', text: 'いま表示している AI の指摘は消え、手動で取り込む結果に置き換わります。残したいときは、先に「結果を出力」で保存してください。', yes: '置き換えて取り込む' }))) return;
-      try {
-        const count = findingsNow().length;
-        await controller.importManualResponseText(area.value, id);
-        const after = findingsNow().length;
-        run = { startedAt: 0, endedAt: 0, localOnly: false, cancelled: false, key, plan: controller.previewPlan() || {} };
-        area.value = '';
-        go('work');
-        say(`取り込みました。指摘は ${num(after)} 件です${replaces ? '' : `（${num(Math.max(0, after - count))} 件増えました）`}。`);
-        if (at < packets.length - 1) { at++; select.value = String(at); }
-      } catch (error) { say('取り込めませんでした。' + textOf(error), 'error'); }
-    } })],
+      h('div', { class: 'dialog-fill' }, h('label', { class: 'dialog-label', for: 'manual-answer', text: 'AI の回答' }), area)],
+    foot: ({ close }) => [h('button', { type: 'button', class: 'btn btn-line', text: '手動入出力を閉じる', onclick: close }), take],
   });
 }
 
@@ -693,25 +727,18 @@ function renderCopilot() {
   const state = appLost() ? 'lost' : String(ready().state || 'unknown'), slot = $('copilot');
   if (slot.dataset.state === state) return;
   slot.dataset.state = state;
-  slot.replaceChildren(state === 'signin_required' ? h('button', { type: 'button', class: 'btn btn-signin', text: 'Copilot にサインイン', onclick: signin })
-    : h('span', { class: 'copilot-state', role: 'status', data: { state }, title: state === 'ready' ? 'Copilot 準備完了' : state === 'lost' ? LOST : '', text: state === 'ready' ? 'Copilot 準備完了' : state === 'lost' ? 'アプリ本体の接続終了' : state === 'error' ? 'Copilot 未接続' : 'Copilot 接続準備中' }));
+  const say = (title, ...kids) => h('span', { class: 'copilot-state', role: 'status', data: { state }, title }, ...kids), wide = h('span', { class: 'wide', text: 'Copilot ' });
+  slot.replaceChildren(state === 'signin_required' ? h('button', { type: 'button', class: 'btn btn-line', 'aria-label': 'Copilot にサインイン', onclick: signin }, h('span', null, h('span', { class: 'wide', text: 'Copilot に' }), 'サインイン'))
+    : state === 'lost' ? say(LOST, h('span', { class: 'wide', text: 'アプリ本体の' }), '接続終了')
+    : state === 'ready' ? say('Copilot 準備完了', wide, '準備完了') : state === 'error' ? say('Copilot 未接続', wide, '未接続') : say('Copilot 接続準備中', wide, '接続準備中'));
 }
-let topbarKey = '';
-function renderTopbar(now) {
-  const { target } = docs(), recover = view === 'start' && !!recoverable();
-  let line = '';
-  if (view === 'work' && now.running) {
-    const p = progressOf(now);
-    line = !p.localDone ? `検算しています（${elapsed()}）` : `ローカル検算完了${p.total ? ` ・ AIチェック ${p.current} / ${p.total} を実行中` : ''}（${elapsed()}）`;
-  } else if (view === 'work' && run && run.startedAt) line = run.localOnly ? 'ローカル検算のみ完了' : run.cancelled ? '中断しました' : startError || now.last_error ? '最後まで終わりませんでした' : `チェック完了${run.endedAt ? `（${elapsed()}）` : ''}`;
-  else if (target && view !== 'start') line = factsOf(target);
-  const key = JSON.stringify([view, target && target.id, line, recover]);
-  if (key === topbarKey) return;
-  topbarKey = key;
-  const box = $('topbar-doc');
-  if (recover) box.replaceChildren(h('div', { class: 'recover' }, h('span', { text: '前回のチェック結果が残っています' }), recoverButtons()));
-  else if (view === 'start' || !target) box.replaceChildren();
-  else box.replaceChildren(h('strong', { text: target.fileName, title: target.fileName }), h('span', { text: line }));
+// 進み具合・検査した範囲・件数は、それぞれ下の帯と指摘の一覧に 1 回だけ出す。上の帯は文書の名前だけを持つ。
+let topbarName = '';
+function renderTopbar() {
+  const { target } = docs(), name = view === 'work' && target ? target.fileName : '';
+  if (name === topbarName) return;
+  topbarName = name;
+  $('topbar-doc').replaceChildren(...(name ? [h('strong', { text: name, title: name })] : []));
 }
 function render() {
   if (stopped) return;
@@ -729,14 +756,17 @@ function render() {
   if (running && !clock) clock = setInterval(render, 1000);
   if (!running && clock) { clearInterval(clock); clock = 0; }
 
+  const loading = view !== 'setup' && !!busy && busy.role === 'target';
+  root.toggleAttribute('data-loading', loading);
   renderCopilot();
-  renderTopbar(now);
+  renderTopbar();
   if (view === 'start') {
     const box = $('intake-message');
-    box.replaceChildren(...(busy ? [h('p', { text: busy })] : message ? [h('p', { class: 'warn', style: 'white-space:pre-line', data: { tone: message.tone }, text: message.text })] : []));
-    $('choose-file').disabled = !!busy;
+    box.replaceChildren(...(busy ? [h('p', { text: busy.text })] : message ? [h('p', { class: 'warn', data: { tone: message.tone }, text: message.text })] : []));
+    $('choose-file').disabled = $('paste-text').disabled = !!busy;
+    renderRecover($('recover'));
   }
-  if (view === 'setup') renderSetup();
+  if (view === 'setup' || loading) renderSetup();
   if (view === 'work' && docs().target) renderWork(now);
   $('output-pdf').hidden = (docs().target || {}).format !== 'pdf';
   $('output-button').disabled = running;
@@ -744,10 +774,10 @@ function render() {
 
   const r = ready(), click = running && (now.needs_user_visibility || (now.progress && now.progress.phase === 'needs_user_visibility'));
   if (!appLost()) lostSeen = false;
-  if (appLost() && !lostSeen) attention('lost', LOST, '閉じる', () => { lostSeen = true; attention(''); });
+  if (appLost() && !lostSeen && view !== 'setup') attention('lost', LOST, 'この知らせを閉じる', () => { lostSeen = true; attention(''); });
   else if (click && needsSignin()) attention('signin', 'Copilot へのサインインが必要です。済むとチェックが続きます。', 'Copilot にサインイン', signin);
   else if (click) attention('click', 'Copilot の画面を一度クリックすると、チェックが続きます。', 'Copilot の画面を表示', showCopilot);
-  else if (r.settings_error) attention('settings', '設定ファイルを読めないため、標準の設定で動いています。', '閉じる', () => { settingsSeen = true; attention(''); });
+  else if (r.settings_error) attention('settings', '設定ファイルを読めないため、標準の設定で動いています。', 'この知らせを閉じる', () => { settingsSeen = true; attention(''); });
   else attention('');
   if (settingsSeen && document.querySelector('.attention[data-key="settings"]')) attention('');
 
@@ -837,6 +867,9 @@ $('choose-file').addEventListener('click', () => choose('target'));
 $('paste-text').addEventListener('click', () => openPaste('target'));
 $('new-document').addEventListener('click', newDocument);
 acceptDrops($('intake'), 'target');
+clickToChoose($('intake'), 'target');
+// 小窓が開いている間は、背面で文書を受け取らない（置けないことをカーソルでも示す）。
+window.addEventListener('dragover', event => { if (dialogOpen() && event.dataTransfer) event.dataTransfer.dropEffect = 'none'; });
 window.addEventListener('drop', event => { if (event.dataTransfer && event.dataTransfer.files.length) takeFiles(event.dataTransfer.files, view === 'setup' ? 'reference' : 'target'); });
 kit.popover($('output-button'), $('output-menu'));
 kit.popover($('menu-button'), $('menu'));
