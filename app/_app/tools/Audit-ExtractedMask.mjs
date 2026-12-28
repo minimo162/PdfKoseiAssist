@@ -1,4 +1,4 @@
-// Audit-ExtractedMask.mjs — PDF.jsで保存済みの抽出JSONを、ブラウザ無しで再監査する。
+// Audit-ExtractedMask.mjs — Native PDFで保存済みの抽出JSONを、ブラウザ無しで再監査する。
 //
 //   node tools/Audit-DocumentMask.mjs doc.pdf --save-extract tmp/doc.extract.json
 //   node tools/Audit-ExtractedMask.mjs tmp/doc.extract.json --lang ja --json tmp/doc.audit.json
@@ -8,7 +8,7 @@ import { basename, resolve } from "node:path";
 import { Masker, maskSidecarByRole, verify } from "../js/number-mask.mjs";
 import { LAYOUT_TEXT_RECONSTRUCTION_VERSION } from "../js/pdf-text-reconstruct.mjs";
 import {
-  PDFJS_EXTRACT_SCHEMA, PDFJS_BUNDLED_VERSION, TEXT_RECONSTRUCTION_VERSION,
+  NATIVE_PDF_SCHEMA, NATIVE_PDF_VERSION, TEXT_RECONSTRUCTION_VERSION,
   EXTRACT_TEXT_SEPARATOR, sha256File, sha256Text, writeJsonAtomic,
 } from "./pdfjs-headless-runner.mjs";
 
@@ -22,11 +22,11 @@ const inputPath = resolve(inputArg);
 const lang = argv.includes("--lang") ? String(argv[argv.indexOf("--lang") + 1] || "en") : "en";
 const data = JSON.parse(readFileSync(inputPath, "utf8"));
 if (!Array.isArray(data.pages)) throw new Error("extract.json に pages 配列がありません");
-if (data.schema !== PDFJS_EXTRACT_SCHEMA) {
-  throw new Error(`unsupported extract schema: expected ${PDFJS_EXTRACT_SCHEMA}, got ${data.schema || "(missing)"}`);
+if (data.schema !== NATIVE_PDF_SCHEMA) {
+  throw new Error(`unsupported extract schema: expected ${NATIVE_PDF_SCHEMA}, got ${data.schema || "(missing)"}`);
 }
-if (String(data.pdfjsVersion) !== PDFJS_BUNDLED_VERSION) {
-  throw new Error(`PDF.js version mismatch: expected ${PDFJS_BUNDLED_VERSION}, got ${data.pdfjsVersion || "(missing)"}`);
+if (String(data.engineVersion) !== NATIVE_PDF_VERSION) {
+  throw new Error(`Native PDF version mismatch: expected ${NATIVE_PDF_VERSION}, got ${data.engineVersion || "(missing)"}`);
 }
 if (![TEXT_RECONSTRUCTION_VERSION, LAYOUT_TEXT_RECONSTRUCTION_VERSION].includes(String(data.reconstructionVersion))) {
   throw new Error(`text reconstruction version mismatch: expected ${TEXT_RECONSTRUCTION_VERSION} or ${LAYOUT_TEXT_RECONSTRUCTION_VERSION}, got ${data.reconstructionVersion || "(missing)"}`);

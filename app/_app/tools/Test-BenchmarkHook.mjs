@@ -81,15 +81,32 @@ try {
   catch { browser = await chromium.launch({ channel: "msedge" }); }
   try {
     const page = await browser.newPage();
-    // 古い Chromium 向け（同梱 PDF.js が要求する新しめの Map API を補う）。
-    await page.addInitScript(() => {
-      for (const C of [Map, WeakMap]) {
-        if (!C.prototype.getOrInsertComputed) C.prototype.getOrInsertComputed = function (k, f) {
-          if (this.has(k)) return this.get(k); const v = f(k); this.set(k, v); return v; };
-        if (!C.prototype.getOrInsert) C.prototype.getOrInsert = function (k, v) {
-          if (this.has(k)) return this.get(k); this.set(k, v); return v; };
-      }
+    // 紙面の描画役。登録していない PDF には 404 を返し、登録後は白い紙に線を引いた画像を返す。
+    const drawn = { sessions: new Set(), pages: new Map(), early: 0, broken: false };
+    const paper = await (async () => {
+      const maker = await browser.newPage();
+      const list = await maker.evaluate(() => ["image/jpeg", "image/png"].map(type => {
+        const canvas = Object.assign(document.createElement("canvas"), { width: 1200, height: 1697 }), pen = canvas.getContext("2d");
+        pen.fillStyle = "#fff"; pen.fillRect(0, 0, 1200, 1697); pen.fillStyle = "#222"; for (let y = 120; y < 1500; y += 60) pen.fillRect(120, y, 960, 14);
+        return canvas.toDataURL(type, 0.8).split(",")[1];
+      }));
+      await maker.close();
+      return { jpeg: Buffer.from(list[0], "base64"), png: Buffer.from(list[1], "base64") };
+    })();
+    await page.route("**/api/pdf/session", route => {
+      const sha = route.request().headers()["x-pdf-sha256"];
+      drawn.sessions.add(sha);
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, sha256: sha }) });
     });
+    await page.route("**/api/pdf/render", route => {
+      const ask = route.request().postDataJSON();
+      if (drawn.broken) return route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"stub"}' });
+      if (!drawn.sessions.has(ask.sha256)) { drawn.early++; return route.fulfill({ status: 404, contentType: "application/json", body: '{"ok":false,"code":"pdf_session_not_found"}' }); }
+      if (ask.format === "jpeg" && ask.destinationWidth === 1600) drawn.pages.set(ask.sha256, (drawn.pages.get(ask.sha256) || new Set()).add(ask.pageNumber));
+      return route.fulfill({ status: 200, contentType: "image/" + ask.format, body: paper[ask.format] });
+    });
+    const outside = [];
+    page.on("request", request => { if (/pdfjs|pdflib/i.test(request.url())) outside.push(request.url()); });
     const pageErrors = [];
     page.on("pageerror", e => pageErrors.push(String(e.message).slice(0, 160)));
 
@@ -163,7 +180,13 @@ try {
     const exported = await page.evaluate(() => window.__koseiAutomation.exportReportZip('/api/drop/0123456789abcdef0123456789abcdef/report'));
     t("指摘0件でも実ZIPを生成してアップロード", exported.ok && exported.findings === 0 && uploaded?.readUInt32LE(0) === 0x04034b50 && uploaded.length === exported.bytes, JSON.stringify(exported));
 
+    t(`対象${T_PAGES}ページと比較資料${R_PAGES}ページの紙面を、すべて入れる`,
+      JSON.stringify([...drawn.pages.values()].map(set => set.size)) === JSON.stringify([T_PAGES, R_PAGES]) && drawn.early === 2, JSON.stringify([[...drawn.pages.values()].map(set => set.size), drawn.early]));
     await checkReportBrowser(browser, uploaded);
+    drawn.broken = true; uploaded = null;
+    const refused = await page.evaluate(() => window.__koseiAutomation.exportReportZip('/api/drop/0123456789abcdef0123456789abcdef/report').then(() => "", error => error.message));
+    t("紙面を描けないときは、欠けたレポートを保存せずに理由を返す", /1ページの紙面を画像にできませんでした/.test(refused) && uploaded === null, refused);
+    drawn.broken = false;
 
     // 実際に開始できるか。Run-Benchmark.ps1 は status().running が true になることで
     // 開始を確認するので、ここが false のままだと「開始を確認できませんでした」で落ちる。
@@ -217,6 +240,7 @@ try {
         running && s.running === true && !s.last_error, JSON.stringify(s));
     }
 
+    t("外部の PDF 部品を読みに行かない", outside.length === 0, outside.join(" / "));
     t("ページ内で例外が出ていない", pageErrors.length === 0, pageErrors.join(" / "));
   } finally {
     await browser.close();

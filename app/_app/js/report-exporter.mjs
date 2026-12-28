@@ -3,6 +3,8 @@
 // createReviewKit と reportMain は、アプリの画面で使うほか、関数の中身を文字列にして
 // 出力レポートにも埋め込む。そのため外側の変数を参照しない（引数と自分の中だけで完結させる）。
 
+import { buildNativeAnnotatedPdf, createNativePdfEngine, openNativePdfDocument } from './native-pdf.mjs';
+
 export function createReviewKit() {
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const ICONS = {
@@ -78,14 +80,21 @@ export function createReviewKit() {
     if (/section/.test(kind)) return 'セクション';
     return 'ページ';
   }
+  const pageNumber = value => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
+  // 旧版の訳し漏れには、対象の引用がなくても先頭のページや節が入っていた。
+  function referenceOnly(f) {
+    return f.reference_only === true || (f.reference_only == null && !String(f.quote || '').trim()
+      && !!String(f.reference_quote || '').trim() && ['omission', 'unit_conversion_mismatch'].includes(f.category));
+  }
   function placeOf(f) {
+    if (referenceOnly(f)) return '原文のみ';
     if (f.location_label) return String(f.location_label);
     if (f.cell_address) return String(f.cell_address);
-    return f.page ? 'P.' + f.page : '文書全体';
+    return pageNumber(f.page) ? 'P.' + f.page : '文書全体';
   }
   function refPlaceOf(f) {
     if (f.reference_location_label) return String(f.reference_location_label);
-    return f.reference_page ? 'P.' + f.reference_page : '';
+    return pageNumber(f.reference_page) ? 'P.' + f.reference_page : '';
   }
   const GROUPS = [['numeric', '数値・日付'], ['source', '原文整合'], ['text', '文章・表現'], ['term', '用語・構成']];
   function groupOf(f) {
@@ -237,6 +246,58 @@ export function createReviewKit() {
     return boxes;
   }
 
+  // ---- PDF の紙面の画像 ---------------------------------------------------
+  // PDF を画像にするのは、このパソコンの中で動く配信役（アプリ本体・結果フォルダ）。
+  // 描けない PDF（暗号化・破損）は code が pdf_unreadable になり、通信の失敗と区別できる。
+  function createPageClient(request = (url, init) => fetch(url, init)) {
+    const opening = new Map();
+    const post = (path, body, headers, signal) => request(path, { method: 'POST', cache: 'no-store', headers, body, signal });
+    async function failure(response) {
+      const body = await response.json().catch(() => ({}));
+      return Object.assign(new Error(body.message || body.error || `PDF の紙面を描けませんでした（${response.status}）。`), { code: body.code || '', status: response.status });
+    }
+    // 同じ PDF を何ページも同時に描き始めても、本体を渡すのは 1 回だけ。
+    function open({ sha256, rawBytes }) {
+      if (!opening.has(sha256)) {
+        opening.set(sha256, (async () => {
+          const response = await post('/api/pdf/session', rawBytes, { 'Content-Type': 'application/pdf', 'X-Pdf-Sha256': sha256 });
+          if (!response.ok) throw await failure(response);
+          return response.json();
+        })().finally(() => opening.delete(sha256)));
+      }
+      return opening.get(sha256);
+    }
+    async function render({ sha256, rawBytes, pageNumber, destinationWidth, format = 'png', signal }) {
+      const ask = () => post('/api/pdf/render', JSON.stringify({ sha256, pageNumber, destinationWidth, format }), { 'Content-Type': 'application/json' }, signal);
+      let response = await ask();
+      if (response.status === 404) {
+        const error = await failure(response);
+        if (error.code !== 'pdf_session_not_found') throw error;
+        await open({ sha256, rawBytes });
+        if (signal) signal.throwIfAborted();
+        response = await ask();
+      }
+      if (!response.ok) throw await failure(response);
+      const image = await response.blob();
+      if (!image.size || !image.type.startsWith('image/')) throw new Error('PDF の紙面の画像を受け取れませんでした。');
+      return image;
+    }
+    return { open, render };
+  }
+  // 暗号化された PDF は、ページ数も大きさも中身からは確かめられない。描く側が答えた大きさ [幅, 高さ] で紙面を組む。
+  function sizedPdf(pdf, sizes) {
+    return {
+      ...pdf, numPages: sizes.length,
+      async getPage(n) {
+        const [w, h] = sizes[n - 1];
+        return {
+          getViewport: ({ scale = 1 } = {}) => ({ width: w * scale, height: h * scale, scale, rotation: 0, convertToViewportPoint: (x, y) => [x * scale, (h - y) * scale] }),
+          getTextContent: async () => ({ items: [], styles: {} }),
+        };
+      },
+    };
+  }
+
   // ---- 変更箇所の比較 -----------------------------------------------------
   function diffTokens(before, after) {
     const cut = s => String(s).match(/[A-Za-z0-9]+(?:[.,'’][A-Za-z0-9]+)*|\s+|[\s\S]/gu) || [];
@@ -276,8 +337,46 @@ export function createReviewKit() {
     return { sheet: m[1] || '', col, row: Number(m[3]), name: m[2].toUpperCase() + m[3] };
   }
 
+  // 同じ名前の資料や、ページ番号のない旧データを先頭の原文に結び付けない。
+  // 場所だけで一意にならないときは、引用全体が一致する資料・箇所だけに絞る。
+  function referencePlace(f, references) {
+    const name = String(f.reference_file || '').trim(), label = String(f.reference_location_label || '').trim();
+    const quote = String(f.reference_quote || '').trim(), page = pageNumber(f.reference_page);
+    if (!quote && !page && !label) return null;
+    const docs = name ? references.filter(d => d.fileName === name) : references;
+    if (!docs.length) return null;
+    const cell = label.match(/(?:^|[\s!])(\$?[A-Z]{1,3}\$?[1-9]\d*)$/i)?.[1] || '';
+    const sheet = cell && label.includes('!') ? parseCell(label)?.sheet : '';
+    const labelPage = pageNumber(label.match(/^(?:P\.?\s*|ページ\s*|スライド\s*|セクション\s*)(\d+)(?:\s|$)/i)?.[1]
+      || label.match(/^(\d+)\s*ページ(?:\s|$)/)?.[1]);
+    const number = page || labelPage;
+    const candidates = [];
+    for (const doc of docs) {
+      const units = doc.units || [];
+      let matches = number ? units.filter(u => Number(u.unitNumber) === number) : units;
+      if (sheet) matches = matches.filter(u => u.sheetName === sheet || u.unitLabel === sheet);
+      if (label && !number && !sheet) {
+        const named = units.filter(u => [u.unitLabel, u.sheetName && 'シート「' + u.sheetName + '」'].some(s => s && (label === s || label.startsWith(s + ' '))));
+        if (named.length || /^シート「/.test(label)) matches = named;
+      }
+      for (const unit of matches) candidates.push({ doc, unit, cell });
+      if (!units.length && number && doc.format === 'pdf' && (doc.pdfGlobal || doc.rawBytes?.length || doc.pdfContext)
+          && (!doc.unitCount || number <= doc.unitCount)) candidates.push({ doc, unit: { unitNumber: number }, cell });
+    }
+    if (candidates.length === 1 && name && (number || label || quote)) return candidates[0];
+    if (!quote) return null;
+    const needle = fold(quote).out;
+    if (!needle) return null;
+    const hits = candidates.filter(({ unit }) => {
+      const text = unit.plainText || (unit.blocks || []).map(b => b.table
+        ? b.table.rows.map(row => (row || []).map(c => c?.text || '').join(' ')).join('\n') : b.text).join('\n');
+      return fold(text).out.includes(needle);
+    });
+    return hits.length === 1 ? hits[0] : null;
+  }
+
   // ---- 紙面ビューア -------------------------------------------------------
-  // options: { getPdf(doc) → pdf.js の文書, onPick(id), label }
+  // options: { getPdf(doc) → native-pdf.mjs の文書, renderPageImage({ doc, pageNumber, … }) → 画像の Blob, onPick(id), label }
   function createViewer(options) {
     const caption = h('div', { class: 'viewer-caption' });
     const scroll = h('div', { class: 'viewer-scroll', tabindex: '0', role: 'region', 'aria-label': options.label });
@@ -336,8 +435,35 @@ export function createReviewKit() {
     }
     function markAttrs(m) { return (m.id === activeId ? 'is-active ' : '') + m.tone; }
 
-    // PDF: 見えているページだけを描く。
-    async function pdfView(doc, mine) {
+    // 1 ページ分の画像を受け取り、新しい canvas に描く。取り消した描画は、画面に触れないまま終わる。
+    function renderPage({ wait, ...page }) {
+      const controller = new AbortController(), { signal } = controller;
+      const promise = (async () => {
+        if (wait) await new Promise(done => setTimeout(done, wait));
+        signal.throwIfAborted();
+        const blob = await options.renderPageImage({ ...page, signal });
+        signal.throwIfAborted();
+        const image = await createImageBitmap(blob);
+        try {
+          signal.throwIfAborted();
+          // 届く画像は、頼んだ幅と違うことがある（Windows の表示倍率が掛かる）。縦横比は必ず実際の画像に合わせる。
+          const width = Math.min(image.width, page.destinationWidth), height = Math.max(1, Math.round(image.height * width / image.width));
+          const canvas = h('canvas', { width, height }), context = canvas.getContext('2d', { alpha: false });
+          context.imageSmoothingQuality = 'high';
+          context.drawImage(image, 0, 0, width, height);
+          return canvas;
+        } finally { image.close(); }
+      })();
+      return { promise, cancel: () => controller.abort() };
+    }
+    function stopDrawing(rec) {
+      const job = rec.job;
+      rec.job = null;
+      if (job && job.task) job.task.cancel();
+    }
+
+    // PDF: 見えているページだけを描く。onUnreadable は、紙面そのものを描けない PDF と分かったときに呼ぶ。
+    async function pdfView(doc, mine, onUnreadable) {
       const pdf = await options.getPdf(doc);
       if (mine !== token) return null;
       const pages = [];
@@ -347,7 +473,7 @@ export function createReviewKit() {
         for (let i = from; i < Math.min(from + 24, pdf.numPages); i++) batch.push(i === 0 || pdf.numPages > 600 ? first : pdf.getPage(i + 1));
         for (const page of await Promise.all(batch)) {
           const size = page.getViewport({ scale: 1 });
-          pages.push({ w: size.width, h: size.height, drawn: 0, task: null, boxes: new Map() });
+          pages.push({ w: size.width, h: size.height, drawn: 0, job: null, boxes: new Map() });
         }
       }
       if (mine !== token) return null;
@@ -372,7 +498,7 @@ export function createReviewKit() {
       const watch = new IntersectionObserver(entries => {
         for (const entry of entries) {
           const i = Number(entry.target.dataset.unit) - 1;
-          if (entry.isIntersecting) { visible.add(i); draw(i); } else { visible.delete(i); }
+          if (entry.isIntersecting) { visible.add(i); draw(i); } else { visible.delete(i); stopDrawing(pages[i]); }
         }
         if (visible.size) for (const rec of pages) {
           const i = pages.indexOf(rec);
@@ -383,24 +509,27 @@ export function createReviewKit() {
         const rec = pages[i], s = scale();
         if (!rec.sheet.firstChild) rec.sheet.append(pageSkeleton());
         drawMarks(i);
-        if (rec.drawn === s || rec.wants === s) return;
-        rec.wants = s;
-        if (rec.task) { try { rec.task.cancel(); } catch {} }
+        if (rec.drawn === s || (rec.job && rec.job.scale === s)) return;
+        stopDrawing(rec);
+        const job = rec.job = { scale: s, task: null };
         try {
           const page = await pdf.getPage(i + 1);
-          if (mine !== token || rec.wants !== s) return;
+          if (rec.job !== job) return;
           let ratio = Math.min(window.devicePixelRatio || 1, 2);
           ratio = Math.min(ratio, Math.sqrt(16e6 / (rec.w * rec.h * s * s)));
           const viewport = page.getViewport({ scale: s * ratio });
-          const canvas = h('canvas', { width: Math.ceil(viewport.width), height: Math.ceil(viewport.height) });
-          rec.task = page.render({ canvas, canvasContext: canvas.getContext('2d', { alpha: false }), viewport });
-          await rec.task.promise;
-          if (rec.wants !== s) return;
+          // 描き直しは少し待つ。幅や倍率を続けて変えている途中の大きさは、描かずに済ませる。
+          job.task = renderPage({ doc, pdf, sha256: pdf.sha256, rawBytes: pdf.rawBytes, pageNumber: i + 1, destinationWidth: Math.ceil(viewport.width), wait: rec.drawn ? 120 : 0 });
+          const canvas = await job.task.promise;
+          if (rec.job !== job) return;
           rec.sheet.replaceChildren(canvas);
           rec.drawn = s;
         } catch (error) {
-          if (!/cancel/i.test(String((error && (error.name + error.message)) || ''))) console.error(error);
-        } finally { if (rec.wants === s) { rec.wants = 0; rec.task = null; } }
+          if (rec.job !== job) return;
+          if (error && error.code === 'pdf_unreadable') { onUnreadable(error); return; }
+          console.error(error);
+          say(`${i + 1}ページの紙面を表示できませんでした`);
+        } finally { if (rec.job === job) rec.job = null; }
       }
       async function boxesFor(i, mark) {
         const rec = pages[i];
@@ -448,7 +577,8 @@ export function createReviewKit() {
         },
         decorate() { pages.forEach((rec, i) => { if (visible.has(i)) drawMarks(i); }); },
         async focus(m) {
-          const i = Math.min(pages.length, Math.max(1, m.unit || 1)) - 1;
+          if (!pageNumber(m.unit) || m.unit > pages.length) { say('該当するページを特定できませんでした'); return; }
+          const i = m.unit - 1;
           const boxes = m.quote ? await boxesFor(i, m) : [];
           if (mine !== token || activeId !== m.id) return;
           const rec = pages[i];
@@ -462,7 +592,7 @@ export function createReviewKit() {
             say(m.quote ? `文字の位置を特定できなかったため、${i + 1}ページ全体を表示しています` : '');
           }
         },
-        destroy() { watch.disconnect(); pages.forEach(rec => { if (rec.task) try { rec.task.cancel(); } catch {} }); },
+        destroy() { watch.disconnect(); pages.forEach(stopDrawing); },
       };
     }
 
@@ -512,7 +642,7 @@ export function createReviewKit() {
         if (hit) return { target: hit };
       }
       const same = targets.filter(t => t.unit === m.unit);
-      const lists = [m.block ? targets.filter(t => t.block === m.block) : [], same, targets.length < 6000 ? targets : []];
+      const lists = [m.block ? targets.filter(t => t.block === m.block) : [], same, !m.reference && targets.length < 6000 ? targets : []];
       if (m.quote) for (const list of lists) {
         const found = findQuote(list.filter(t => !t.rowOnly), m.quote) || findQuote(list.filter(t => t.rowOnly), m.quote);
         if (found) return found.holder.rowOnly ? { target: found.holder } : { target: found.holder, start: found.start, end: found.end };
@@ -588,7 +718,11 @@ export function createReviewKit() {
         focus(m) {
           const hit = places.get(m.key);
           if (hit) { say(''); reveal(hit.target.el.querySelector('.is-active') || hit.target.el); }
-          else { if (m.unit) api.go(Math.min(heads.length, m.unit)); say(m.quote ? '該当する文字の位置を特定できませんでした' : ''); }
+          else {
+            const index = units.findIndex(u => u.unitNumber === m.unit);
+            if (index >= 0) api.go(index + 1);
+            say(m.quote ? '該当する文字の位置を特定できませんでした' : '');
+          }
         },
         destroy() {},
       };
@@ -707,7 +841,12 @@ export function createReviewKit() {
         decorate: paintCells,
         focus(m) {
           const spot = spotOf(m);
-          if (!spot) { say('該当するセルを特定できませんでした'); if (m.unit) show(sheets.findIndex(s => s.unit.unitNumber === m.unit)); return; }
+          if (!spot) {
+            say('該当するセルを特定できませんでした');
+            const index = sheets.findIndex(s => s.unit.unitNumber === m.unit);
+            if (index >= 0) { selected = ''; show(index); }
+            return;
+          }
           say('');
           const i = sheets.findIndex(s => s.unit.unitNumber === spot.unit);
           selected = spot.addr;
@@ -736,32 +875,46 @@ export function createReviewKit() {
       if (current === doc) return;
       const mine = ++token;
       if (view) view.destroy();
-      view = null; current = doc; zoom = 0; showZoom();
+      view = null; current = doc; activeId = ''; queued = null; zoom = 0; showZoom();
       say(''); bar.dataset.ready = '0'; chosen = 0; scroll.scrollTop = 0; scroll.scrollLeft = 0;
       if (!doc) { scroll.replaceChildren(); return; }
       const format = String(doc.format || '').toLowerCase();
       // 待っている間も、PDF のページと同じ場所・同じ形で見せる（ほかの形式は待たずに組み上がる）。
       scroll.replaceChildren(h('div', { class: 'pdf-stack', role: 'status', 'aria-label': '紙面を開いています' }, h('div', { class: 'page-wait' }, pageSkeleton())));
-      try {
-        if (format === 'pdf') {
-          try { view = await pdfView(doc, mine); }
-          catch (error) {
-            console.error(error);
-            if (mine !== token) return;
-            if (!(doc.units || []).some(u => (u.blocks || []).length || u.plainText)) throw error;
-            view = flowView(doc);
-            say('PDF の紙面を表示できないため、読み取った文字を表示しています');
-          }
-        } else view = unitWord(doc) === 'シート' ? sheetView(doc) : flowView(doc);
-      } catch (error) {
+      const ready = () => {
+        bar.dataset.ready = '1';
+        view.decorate(); updatePlace(); showZoom();
+        if (queued) { const id = queued; queued = null; focus(id); }
+      };
+      const giveUp = error => {
         console.error(error);
-        if (mine === token) scroll.replaceChildren(h('p', { class: 'viewer-wait', text: 'この文書の紙面を表示できませんでした。指摘の一覧はそのまま使えます。' }));
-        return;
-      }
-      if (mine !== token || !view) return;
-      bar.dataset.ready = '1';
-      view.decorate(); updatePlace(); showZoom();
-      if (queued) { const id = queued; queued = null; focus(id); }
+        if (mine !== token) return;
+        if (view) view.destroy();
+        view = null; bar.dataset.ready = '0'; say('');
+        scroll.replaceChildren(h('p', { class: 'viewer-wait', text: 'この文書の紙面を表示できませんでした。指摘の一覧はそのまま使えます。' }));
+      };
+      // 紙面を描けない PDF は、読み取った文字で見せる。
+      const showText = error => {
+        if (mine !== token) return;
+        if (!(doc.units || []).some(u => (u.blocks || []).length || u.plainText)) { giveUp(error); return; }
+        console.error(error);
+        if (view) view.destroy();
+        view = flowView(doc);
+        if (activeId) queued = activeId;
+        ready();
+        say('PDF の紙面を表示できないため、読み取った文字を表示しています');
+      };
+      try {
+        if (format !== 'pdf') view = unitWord(doc) === 'シート' ? sheetView(doc) : flowView(doc);
+        else {
+          let loaded;
+          try { loaded = await pdfView(doc, mine, showText); }
+          catch (error) { showText(error); return; }
+          if (mine !== token || !loaded) return;
+          view = loaded;
+        }
+        ready();
+      } catch (error) { giveUp(error); }
     }
     function setMarks(next) { marks = next; if (view) view.decorate(); }
     function focus(id) {
@@ -769,7 +922,11 @@ export function createReviewKit() {
       if (!view) { queued = id; return; }
       view.decorate();
       const m = marks.find(x => x.id === id);
-      if (m) view.focus(m); else say('');
+      if (m) {
+        if (m.unit && m.unit <= view.count) chosen = m.unit;
+        view.focus(m);
+      } else say('');
+      updatePlace();
     }
     return {
       element, caption, setDocument, setMarks, focus,
@@ -859,17 +1016,22 @@ export function createReviewKit() {
   }
 
   // ---- 校正デスク（左に紙面、右に指摘） -----------------------------------
-  // options: { getPdf, onStatus(id, status), openStatus, copy(text), savedNote }
+  // options: { getPdf, renderPageImage, onStatus(id, status), openStatus, copy(text), savedNote }
   function createDesk(options) {
     const openStatus = options.openStatus || 'open';
     let target = null, references = [], findings = [], coverage = null, running = false, selectedId = '', refDoc = null;
     let statusFilter = 'all', groupFilter = '', term = '', order = 'severity', mode = 'target';
-    const cards = new Map(), expanded = new Set();
+    const cards = new Map(), expanded = new Set(), referencePlaces = new Map();
 
     const pick = id => select(id, { from: 'paper' });
-    const paperA = createViewer({ label: 'チェック対象の紙面', getPdf: options.getPdf, onPick: pick });
-    const paperB = createViewer({ label: '日本語原文の紙面', getPdf: options.getPdf, onPick: pick });
-    const refSelect = h('select', { class: 'field', 'aria-label': '表示する日本語原文', onchange: () => { refDoc = references[Number(refSelect.value)] || references[0]; showReference(); } });
+    const paperA = createViewer({ label: 'チェック対象の紙面', getPdf: options.getPdf, renderPageImage: options.renderPageImage, onPick: pick });
+    const paperB = createViewer({ label: '日本語原文の紙面', getPdf: options.getPdf, renderPageImage: options.renderPageImage, onPick: pick });
+    const refSelect = h('select', { class: 'field', 'aria-label': '表示する日本語原文', onchange: () => {
+      refDoc = references[Number(refSelect.value)];
+      showReference();
+      const f = findingOf(selectedId);
+      paperB.focus(f && refOf(f)?.doc === refDoc ? selectedId : '');
+    } });
     const modes = segment('mode', '紙面の表示', [['target', 'チェック対象'], ['reference', '日本語原文'], ['compare', '並べて比較']], key => setMode(key));
     const switcher = h('div', { class: 'desk-switch', hidden: true }, modes.element, refSelect);
     const papers = h('div', { class: 'desk-papers' }, paperA.element, paperB.element);
@@ -899,37 +1061,49 @@ export function createReviewKit() {
       element.dataset.mode = key;
       modes.set(key);
       refSelect.hidden = references.length < 2 || key === 'target';
-      if (key !== 'target') showReference();
       if (selectedId) focusPapers();
+      else if (key !== 'target') showReference();
     }
-    const refOf = f => references.find(d => d.fileName === f.reference_file) || (f.reference_quote || f.reference_page ? references[0] : null) || null;
+    function refOf(f) {
+      const key = JSON.stringify([f.reference_file, f.reference_page, f.reference_location_label, f.reference_quote]);
+      if (!referencePlaces.has(key)) referencePlaces.set(key, referencePlace(f, references));
+      return referencePlaces.get(key);
+    }
+    function referenceName(doc) {
+      const names = references.filter(d => d.fileName === doc.fileName);
+      return names.length > 1 ? '（' + (names.indexOf(doc) + 1) + '）' + doc.fileName : doc.fileName;
+    }
     function marksFor(side) {
-      const own = side === 'target' ? findings : findings.filter(f => refOf(f) === refDoc && (f.reference_quote || f.reference_location_label));
+      const reference = side === 'reference';
+      const own = findings.filter(f => reference ? refOf(f)?.doc === refDoc : !referenceOnly(f));
       return own.map(f => {
-        const quote = side === 'target' ? f.quote : f.reference_quote, label = side === 'target' ? f.location_label : f.reference_location_label;
-        const cell = side === 'target' && f.cell_address ? f.cell_address : (/![A-Z$]+\d+/i.test(String(label || '')) ? label : '');
-        const unit = Number(side === 'target' ? f.page : f.reference_page) || 0, block = side === 'target' ? f.block_id || '' : '';
-        return { id: String(f.id), quote: String(quote || ''), cell, unit, block, tone: sevClass(f), title: plain(f.issue_summary), key: [f.id, unit, block, cell, quote].join('\u0001') };
+        const ref = reference ? refOf(f) : null, quote = reference ? f.reference_quote : f.quote;
+        const cell = ref ? ref.cell : f.cell_address || (/![A-Z$]+\d+/i.test(String(f.location_label || '')) ? f.location_label : '');
+        const unit = pageNumber(ref ? ref.unit.unitNumber : f.page), block = reference ? '' : f.block_id || '';
+        return { id: String(f.id), reference, quote: String(quote || ''), cell, unit, block, tone: sevClass(f), title: plain(f.issue_summary), key: JSON.stringify([f.id, unit, block, cell, quote]) };
       });
     }
     function showReference() {
       if (!refDoc) return;
-      refSelect.value = String(Math.max(0, references.indexOf(refDoc)));
-      paperB.caption.textContent = '日本語原文　' + refDoc.fileName;
-      paperB.setMarks(marksFor('reference'));
+      refSelect.value = String(references.indexOf(refDoc));
+      refSelect.title = referenceName(refDoc);
+      paperB.caption.textContent = paperB.caption.title = '日本語原文　' + referenceName(refDoc);
+      if (paperB.document !== refDoc) paperB.setMarks([]);
       paperB.setDocument(refDoc);
+      paperB.setMarks(marksFor('reference'));
     }
     function focusPapers() {
       const f = findingOf(selectedId);
-      if (mode !== 'reference') paperA.focus(selectedId);
-      if (mode !== 'target' && f) {
-        const doc = refOf(f);
-        if (doc && doc !== refDoc) { refDoc = doc; showReference(); }
-        paperB.focus(doc ? selectedId : '');
+      if (mode !== 'reference' || (f && referenceOnly(f))) paperA.focus(f && !referenceOnly(f) ? selectedId : '');
+      if (mode !== 'target') {
+        const ref = f && refOf(f);
+        if (ref) refDoc = ref.doc;
+        if (paperB.document !== refDoc) showReference();
+        paperB.focus(ref ? selectedId : '');
       }
     }
     function select(id, from) {
-      const old = cards.get(selectedId);
+      const old = cards.get(selectedId), previous = findingOf(selectedId);
       selectedId = String(id || '');
       if (old) old.el.classList.remove('is-selected');
       const card = cards.get(selectedId);
@@ -940,10 +1114,16 @@ export function createReviewKit() {
         if (from && from.from) {
           const box = now.el.getBoundingClientRect(), room = scroller.getBoundingClientRect();
           if (box.top < room.top || box.bottom > room.bottom) scroller.scrollTop += box.top - room.top - 12;
-          if (from.from === 'paper') setPane(element.dataset.pane);
         }
       }
-      focusPapers();
+      const f = findingOf(selectedId), ref = f && refOf(f);
+      let next = from?.mode || mode;
+      if (!from?.mode && f && from?.from !== 'paper') {
+        if (referenceOnly(f) && ref && mode === 'target') next = 'reference';
+        else if (!referenceOnly(f) && mode === 'reference' && (!ref || (previous && referenceOnly(previous)))) next = 'target';
+      }
+      if (from?.paper || (!from && ref && referenceOnly(f))) { element.dataset.pane = 'paper'; panes.set('paper'); }
+      if (next !== mode) setMode(next); else focusPapers();
     }
     // カードは作り直さずに使い回すので、押されたときに、いまの一覧から指摘を引き直す（作ったときの f は古いことがある）。
     const findingOf = id => findings.find(x => String(x.id) === String(id)) || null;
@@ -974,7 +1154,8 @@ export function createReviewKit() {
     }
     function buildCard(f) {
       const id = String(f.id), done = isDone(f), folded = done && !expanded.has(id);
-      const quote = plain(f.quote), suggestion = plain(f.suggestion), action = f.suggestion_kind === 'action';
+      const only = referenceOnly(f), ref = refOf(f);
+      const quote = only ? '' : plain(f.quote), suggestion = plain(f.suggestion), action = f.suggestion_kind === 'action';
       const change = quote && suggestion && !action && quote !== suggestion ? diffTokens(quote, suggestion) : null;
       const status = f.review_status === 'resolved' ? '対応済み' : f.review_status === 'ignored' ? '対象外' : isHigh(f) ? '要修正' : '確認推奨';
       const local = !/ai|copilot|model/i.test(String(f.source || ''));
@@ -987,16 +1168,20 @@ export function createReviewKit() {
       const mark = (value, label, extra) => h('button', { type: 'button', class: 'btn btn-line' + (extra || ''), text: f.review_status === value ? '未対応に戻す' : label, onclick: event => { event.stopPropagation(); changeStatus(id, value); } });
       if (folded) el.append(mark(f.review_status, '', ' finding-undo'));
       else {
-        const refPlace = [f.reference_file, refPlaceOf(f)].filter(Boolean).join(' ');
+        const refPlace = [ref ? referenceName(ref.doc) : f.reference_file, refPlaceOf(f)].filter(Boolean).join(' ');
+        const unavailable = references.some(d => d.fileName === f.reference_file)
+          ? '原文の箇所を特定できません。資料と引用を照らし合わせてください。'
+          : '原文を開けません。手元の資料で引用を確認してください。';
         append(el, [h('dl', { class: 'pair' },
           quote ? h('div', { class: 'pair-row' }, h('dt', { text: '対象箇所' }), h('dd', { class: 'quote' }, change ? paint(change.left, 'del') : quote)) : null,
           suggestion ? h('div', { class: 'pair-row' }, h('dt', { text: action ? '確認内容' : '修正案' }), h('dd', { class: 'suggestion' }, change ? paint(change.right, 'ins') : suggestion)) : null,
           f.reference_quote ? h('div', { class: 'pair-row pair-ref' }, h('dt', { text: '原文' }), h('dd', null, h('span', { class: 'quote', text: f.reference_quote }), refPlace ? h('span', { class: 'from', text: '（' + refPlace + '）' }) : null,
-            references.length ? h('button', { type: 'button', class: 'link', text: '並べて比較', onclick: event => { event.stopPropagation(); selectedId = id; setPane('paper'); setMode('compare'); select(id); } }) : null)) : null),
+            ref ? h('button', { type: 'button', class: 'link', text: only ? '原文を見る' : '並べて比較', onclick: event => { event.stopPropagation(); select(id, { mode: only ? 'reference' : 'compare', paper: true }); } })
+              : h('span', { class: 'ref-unavailable', text: unavailable }))) : null),
           f.reason && plain(f.reason) !== plain(f.issue_summary) ? h('p', { class: 'reason', text: plain(f.reason) }) : null,
           h('div', { class: 'finding-actions' },
             f.suggestion ? h('button', { type: 'button', class: 'btn btn-line btn-copy', text: action ? '確認内容をコピー' : '修正案をコピー', onclick: event => { event.stopPropagation(); copyInto(event.currentTarget, String((findingOf(id) || f).suggestion)); } }) : null,
-            h('button', { type: 'button', class: 'btn btn-line only-narrow', text: '紙面で見る', onclick: event => { event.stopPropagation(); select(id); setPane('paper'); } }),
+            !only ? h('button', { type: 'button', class: 'btn btn-line only-narrow', text: '紙面で見る', onclick: event => { event.stopPropagation(); select(id, { paper: true }); } }) : null,
             mark('resolved', '対応済みにする'), mark('ignored', '対象外にする'))]);
       }
       el.addEventListener('click', event => {
@@ -1006,14 +1191,14 @@ export function createReviewKit() {
       });
       return el;
     }
-    const orderKey = f => [Number(f.page) || 9999, String(f.cell_address || '')];
+    const orderKey = f => referenceOnly(f) ? [Infinity, [f.reference_file, refPlaceOf(f)].join(' ')] : [pageNumber(f.page) || 9999, String(f.cell_address || '')];
     function shown() {
       const own = findings.filter(f => {
         if (statusFilter === 'open' && isDone(f)) return false;
         if (statusFilter === 'high' && (isDone(f) || !isHigh(f))) return false;
         if (statusFilter === 'done' && !isDone(f)) return false;
         if (groupFilter && groupOf(f) !== groupFilter) return false;
-        if (term && ![f.issue_summary, f.quote, f.suggestion, f.reason, f.reference_quote, f.category_label, placeOf(f)].join('\n').toLowerCase().includes(term)) return false;
+        if (term && ![f.issue_summary, f.quote, f.suggestion, f.reason, f.reference_quote, f.reference_file, refPlaceOf(f), f.category_label, placeOf(f)].join('\n').toLowerCase().includes(term)) return false;
         return true;
       });
       const rank = new Map(findings.map((f, i) => [f, i]));
@@ -1062,7 +1247,7 @@ export function createReviewKit() {
       empty.hidden = rows.length > 0 || !findings.length;
       if (!empty.hidden) empty.replaceChildren(h('p', { text: '条件に合う指摘はありません。' }), h('button', { type: 'button', class: 'btn btn-line', text: '絞り込みを解除', onclick: () => { statusFilter = 'all'; groupFilter = ''; term = search.value = ''; renderList(); } }));
     }
-    function syncMarks() { paperA.setMarks(marksFor('target')); if (mode !== 'target') paperB.setMarks(marksFor('reference')); }
+    function syncMarks() { paperA.setMarks(marksFor('target')); if (paperB.document) paperB.setMarks(marksFor('reference')); }
     function move(delta) {
       const rows = shown();
       if (!rows.length) return;
@@ -1090,13 +1275,15 @@ export function createReviewKit() {
         const nextTarget = next.target || null, nextRefs = next.references || [];
         const changed = nextTarget !== target;
         target = nextTarget; references = nextRefs;
+        referencePlaces.clear(); cards.clear();
         if (!references.includes(refDoc)) refDoc = references[0] || null;
         switcher.hidden = !references.length;
-        refSelect.replaceChildren(...references.map((d, i) => h('option', { value: String(i), text: d.fileName })));
-        paperA.caption.textContent = target ? 'チェック対象　' + target.fileName : '';
+        refSelect.replaceChildren(...references.map((d, i) => h('option', { value: String(i), text: referenceName(d) })));
+        paperA.caption.textContent = paperA.caption.title = target ? 'チェック対象　' + target.fileName : '';
         if (changed) { selectedId = ''; statusFilter = 'all'; groupFilter = ''; term = search.value = ''; expanded.clear(); }
+        if (!references.includes(paperB.document)) paperB.setDocument(null);
         paperA.setDocument(target);
-        setMode(references.length ? mode : 'target');
+        setMode(!changed && references.length ? mode : 'target');
         renderList();
       },
       setFindings(next) {
@@ -1109,21 +1296,21 @@ export function createReviewKit() {
     };
   }
 
-  return { h, icon, num, skeleton, segment, plain, isDone, isHigh, placeOf, refPlaceOf, groupOf, unitWord, coverageText, uncheckedText, findQuote, locateInPdf, diffTokens, parseCell, columnName, popover, createViewer, createRibbon, createDesk };
+  return { h, icon, num, skeleton, segment, plain, isDone, isHigh, pageNumber, referenceOnly, referencePlace, placeOf, refPlaceOf, groupOf, unitWord, coverageText, uncheckedText, findQuote, locateInPdf, createPageClient, sizedPdf, diffTokens, parseCell, columnName, popover, createViewer, createRibbon, createDesk };
 }
 
 // ======================================================================
 // 出力レポートの画面側（この関数もレポートの HTML に埋め込む）
 // ======================================================================
-export function reportMain(createKit) {
-  const kit = createKit();
+export function reportMain(createKit, createEngine) {
+  const kit = createKit(), engine = createEngine();
   const { h } = kit;
   const read = id => JSON.parse(document.getElementById(id).textContent);
   const DATA = read('report-data'), DOCS = read('report-documents');
   const key = 'kosei-report:' + DATA.exported_at;
   const given = new URLSearchParams(location.search).get('t') || '', token = /^[0-9a-f]{32}$/.test(given) ? given : '';
   const served = location.protocol === 'http:' && !!token;
-  const statuses = {};
+  const statuses = Object.create(null);
   for (const f of DATA.findings) if (kit.isDone(f)) statuses[f.id] = f.review_status;
   let writable = served, superseded = false, timer = 0, misses = 0;
 
@@ -1134,40 +1321,39 @@ export function reportMain(createKit) {
     for (const p of parts) { out.set(p, at); at += p.length; }
     return out;
   }
-  const pdfs = new Map();
-  let library = null;
-  function loadLibrary() {
-    if (!library) library = (async () => {
-      const parts = window.__PDF_KOSEI_PDFJS__;
-      if (!parts) throw new Error('PDF の表示部品がありません');
-      const url = b64 => URL.createObjectURL(new Blob([bytesOf(b64)], { type: 'text/javascript' }));
-      for (const proto of [Map.prototype, WeakMap.prototype]) if (!proto.getOrInsertComputed) Object.defineProperty(proto, 'getOrInsertComputed', { configurable: true, writable: true, value(k, make) { if (!this.has(k)) this.set(k, make(k)); return this.get(k); } });
-      const lib = await import(url(parts.lib));
-      lib.GlobalWorkerOptions.workerSrc = url(parts.worker);
-      return lib;
-    })();
-    return library;
-  }
-  class BundledData {
-    async fetch({ kind, filename }) {
-      const packed = kind === 'cMapUrl' && window.__PDF_KOSEI_PDFJS__.cmaps[filename];
-      if (!packed) throw new Error('同梱していない表示データです: ' + filename);
-      return bytesOf([packed]);
-    }
-  }
+  const pdfs = new WeakMap();
   function getPdf(doc) {
-    if (!pdfs.has(doc.id)) pdfs.set(doc.id, (async () => {
-      const lib = await loadLibrary();
+    if (!pdfs.has(doc)) pdfs.set(doc, (async () => {
+      if (!doc.pageImages && !served) throw Object.assign(new Error('紙面の画像がありません'), { code: 'pdf_unreadable' });
       const data = bytesOf(window[doc.pdfGlobal]);
       if (!data.length) throw new Error('PDF の中身がありません');
-      return lib.getDocument({ data, BinaryDataFactory: BundledData, cMapUrl: 'bundled/', cMapPacked: true, useWorkerFetch: false, useSystemFonts: true }).promise;
+      const pdf = await engine.openPdfDocument(data);
+      return doc.pageSizes ? kit.sizedPdf(pdf, doc.pageSizes) : pdf;
     })());
-    return pdfs.get(doc.id);
+    return pdfs.get(doc);
+  }
+  // 紙面は同梱の画像で見せる。結果フォルダの入口から開いたときは、画像より大きく拡げた分だけ描き直す。
+  const client = served ? kit.createPageClient() : null;
+  async function packedImage(doc, n, signal) {
+    if (!doc.pageImages) return null;
+    const images = () => (window.__PDF_KOSEI_PAGE_IMAGES__ || {})[doc.pdfKey + ':' + n];
+    // 結果フォルダでは画像が 1 ページずつ届く。すべて届き終わるまでは待つ。
+    while (!images() && document.readyState !== 'complete') { await new Promise(done => setTimeout(done, 30)); signal.throwIfAborted(); }
+    return images() || null;
+  }
+  async function renderPageImage({ doc, signal, ...page }) {
+    const packed = await packedImage(doc, page.pageNumber, signal);
+    if (client && (!packed || page.destinationWidth > packed.width)) {
+      try { return await client.render({ ...page, signal }); }
+      catch (error) { if (signal.aborted || !packed) throw error; console.warn(error); }
+    }
+    if (!packed) throw new Error(page.pageNumber + 'ページの画像がありません');
+    return new Blob([bytesOf([packed.data])], { type: 'image/jpeg' });
   }
 
   const note = h('span', { class: 'report-note', role: 'status' });
   const desk = kit.createDesk({
-    getPdf,
+    getPdf, renderPageImage,
     copy: text => navigator.clipboard.writeText(text),
     onStatus(id, status) {
       if (status === 'resolved' || status === 'ignored') statuses[id] = status; else delete statuses[id];
@@ -1263,13 +1449,8 @@ const PDF_CHUNK_BYTES = 49152;
 const TARGET_GLOBAL = '__PDF_KOSEI_TARGET_PDF_B64_CHUNKS__';
 const refGlobal = n => `__PDF_KOSEI_REF_PDF_B64_CHUNKS_${n}__`;
 const OPEN_CMD = '指摘レポートを開く.cmd';
-// 日本語の PDF を表示するための文字対応表（pdfjs/cmaps）。
-const CMAP_NAMES = ('78-EUC-H 78-EUC-V 78-H 78-RKSJ-H 78-RKSJ-V 78-V 78ms-RKSJ-H 78ms-RKSJ-V 83pv-RKSJ-H 90ms-RKSJ-H 90ms-RKSJ-V 90msp-RKSJ-H 90msp-RKSJ-V 90pv-RKSJ-H 90pv-RKSJ-V '
-  + 'Add-H Add-RKSJ-H Add-RKSJ-V Add-V Adobe-CNS1-UCS2 Adobe-GB1-UCS2 Adobe-Japan1-0 Adobe-Japan1-1 Adobe-Japan1-2 Adobe-Japan1-3 Adobe-Japan1-4 Adobe-Japan1-5 Adobe-Japan1-6 Adobe-Japan1-UCS2 Adobe-Korea1-UCS2 '
-  + 'EUC-H EUC-V Ext-H Ext-RKSJ-H Ext-RKSJ-V Ext-V GBK-EUC-H GBK-EUC-V H Hankaku Hiragana KSCms-UHC-H KSCms-UHC-V Katakana NWP-H NWP-V RKSJ-H RKSJ-V Roman '
-  + 'UniCNS-UCS2-H UniCNS-UTF16-H UniGB-UCS2-H UniGB-UTF16-H UniJIS-UCS2-H UniJIS-UCS2-HW-H UniJIS-UCS2-HW-V UniJIS-UCS2-V UniJIS-UTF16-H UniJIS-UTF16-V UniJIS-UTF32-H UniJIS-UTF32-V UniJIS-UTF8-H UniJIS-UTF8-V '
-  + 'UniJIS2004-UTF16-H UniJIS2004-UTF16-V UniJIS2004-UTF32-H UniJIS2004-UTF32-V UniJIS2004-UTF8-H UniJIS2004-UTF8-V UniJISPro-UCS2-HW-V UniJISPro-UCS2-V UniJISPro-UTF8-V UniJISX0213-UTF32-H UniJISX0213-UTF32-V UniJISX02132004-UTF32-H UniJISX02132004-UTF32-V '
-  + 'UniKS-UCS2-H UniKS-UTF16-H V').split(' ');
+// 同梱する紙面の画像の幅。300% に拡げても、印刷しても、小さな文字を読める大きさ（A4 縦で約 190dpi）。
+const PAGE_IMAGE_WIDTH = 1600;
 
 const encoder = new TextEncoder();
 const utf8 = text => encoder.encode(text);
@@ -1290,16 +1471,20 @@ function base64(bytes) {
 // source: { target, references, findings, coverage, version, exportedAt }
 export function buildReportData(source) {
   const target = source.target || {}, references = source.references || [], cov = source.coverage || {};
+  const { referenceOnly, pageNumber } = createReviewKit();
   const text = value => String(value ?? '');
-  const findings = (source.findings || []).map((f, i) => ({
-    no: i + 1, id: text(f.id || 'F' + (i + 1)), page: Number(f.page) || 0,
-    location_label: text(f.location_label), cell_address: text(f.cell_address), block_id: text(f.block_id),
-    severity: text(f.severity || 'medium'), group: text(f.group), category: text(f.category), category_label: text(f.category_label), source: text(f.source),
-    issue_summary: text(f.issue_summary), quote: text(f.quote), suggestion: text(f.suggestion), suggestion_kind: text(f.suggestion_kind), reason: text(f.reason),
-    reference_file: text(f.reference_file), reference_page: Number(f.reference_page) || 0, reference_location_label: text(f.reference_location_label), reference_quote: text(f.reference_quote),
-    review_status: text(f.review_status || 'open'), issue_scope: text(f.issue_scope),
-    confidence: typeof f.confidence === 'number' && Number.isFinite(f.confidence) ? f.confidence : null, needs_human_review: !!f.needs_human_review,
-  }));
+  const findings = (source.findings || []).map((f, i) => {
+    const only = referenceOnly(f);
+    return {
+      no: i + 1, id: text(f.id || 'F' + (i + 1)), page: only ? null : pageNumber(f.page),
+      location_label: only ? '' : text(f.location_label), cell_address: only ? '' : text(f.cell_address), block_id: only ? '' : text(f.block_id),
+      severity: text(f.severity || 'medium'), group: text(f.group), category: text(f.category), category_label: text(f.category_label), source: text(f.source),
+      issue_summary: text(f.issue_summary), quote: only ? '' : text(f.quote), suggestion: text(f.suggestion), suggestion_kind: text(f.suggestion_kind), reason: text(f.reason),
+      reference_only: only, reference_file: text(f.reference_file), reference_page: pageNumber(f.reference_page), reference_location_label: text(f.reference_location_label), reference_quote: text(f.reference_quote),
+      review_status: text(f.review_status || 'open'), issue_scope: text(f.issue_scope),
+      confidence: typeof f.confidence === 'number' && Number.isFinite(f.confidence) ? f.confidence : null, needs_human_review: !!f.needs_human_review,
+    };
+  });
   return {
     file_name: text(target.fileName), file_format: text(target.format), total_pages: Number(target.unitCount) || (target.units || []).length || 0, unit_kind: text(target.unitKind),
     exported_at: source.exportedAt || new Date().toISOString(), version: text(source.version), app_version: text(source.version),
@@ -1308,7 +1493,8 @@ export function buildReportData(source) {
     coverage: {
       totalUnits: Number(cov.totalUnits) || Number(target.unitCount) || 0, checkedUnitsLocal: Number(cov.checkedUnitsLocal) || 0, checkedUnitsAi: Number(cov.checkedUnitsAi) || 0,
       tablesChecked: Number(cov.tablesChecked) || 0, numbersVerified: Number(cov.numbersVerified) || 0, isPartial: !!cov.isPartial,
-      uncheckedItems: (cov.uncheckedItems || []).map(item => ({ unitNumber: Number(item.unitNumber) || 0, label: text(item.label), reason: text(item.reason) })),
+      unverifiedQuotes: pageNumber(cov.unverifiedQuotes) || 0,
+      uncheckedItems: (cov.uncheckedItems || []).map(item => ({ unitNumber: pageNumber(item.unitNumber) || undefined, label: text(item.label), reason: text(item.reason) })),
     },
   };
 }
@@ -1359,13 +1545,15 @@ export function buildReportMarkdown(data) {
 }
 
 // レポートに載せる文書。PDF は原本を別に持つので、文字だけを控えとして添える。
-function slimDocument(doc, pdfGlobal) {
+const isPdfSource = doc => !!doc && String(doc.format).toLowerCase() === 'pdf' && toBytes(doc.rawBytes).length > 0;
+function slimDocument(doc, pdfKey, pdfGlobal, pages) {
   if (!doc) return null;
-  const isPdf = String(doc.format).toLowerCase() === 'pdf' && toBytes(doc.rawBytes).length > 0;
+  const isPdf = isPdfSource(doc);
   const cell = c => c && { row: c.row, col: c.col, rowSpan: c.rowSpan || 1, colSpan: c.colSpan || 1, text: c.text ?? '', numericValue: c.numericValue ?? null, address: c.address || '', formula: c.formula || '' };
   const table = t => t && { title: t.title || '', rows: (t.rows || []).map(row => (row || []).map(cell)) };
   return {
-    id: String(doc.id || pdfGlobal), fileName: doc.fileName || '', format: doc.format || '', unitCount: doc.unitCount || 0, unitKind: doc.unitKind || '', pdfGlobal: isPdf ? pdfGlobal : '',
+    id: String(doc.id || pdfGlobal), fileName: doc.fileName || '', format: doc.format || '', unitCount: doc.unitCount || 0, unitKind: doc.unitKind || '', pdfGlobal: isPdf ? pdfGlobal : '', pdfKey: isPdf ? pdfKey : '',
+    pageImages: pages ? pages.files.length : 0, pageSizes: pages ? pages.sizes : null,
     units: (doc.units || []).map(u => ({
       unitNumber: u.unitNumber, unitLabel: u.unitLabel || '', sheetName: u.sheetName || '', isImageOnly: !!u.isImageOnly,
       plainText: isPdf || !(u.blocks || []).length ? u.plainText || '' : '',
@@ -1375,32 +1563,13 @@ function slimDocument(doc, pdfGlobal) {
 }
 
 let assetsPromise = null;
-// レポートに同梱する部品（見た目と PDF の表示部品）。アプリの配信元から1度だけ読む。
+// レポートの見た目。アプリの配信元から1度だけ読む。
 export function loadReportAssets(base = new URL('../', import.meta.url)) {
   if (!assetsPromise) {
     assetsPromise = (async () => {
-      const get = async path => {
-        const res = await fetch(new URL(path, base), { cache: 'no-store' });
-        if (!res.ok) throw new Error(`レポートの部品を読み込めませんでした（${path}）`);
-        return new Uint8Array(await res.arrayBuffer());
-      };
-      const chunks = bytes => { const out = []; for (let i = 0; i < bytes.length; i += PDF_CHUNK_BYTES) out.push(base64(bytes.subarray(i, i + PDF_CHUNK_BYTES))); return out; };
-      let payload = null;
-      const buildPayload = async () => {
-        const [lib, worker] = await Promise.all([get('pdfjs/build/pdf.min.mjs'), get('pdfjs/build/pdf.worker.min.mjs')]);
-        const cmaps = {}, rest = [...CMAP_NAMES];
-        await Promise.all(Array.from({ length: 6 }, async () => {
-          for (let name; (name = rest.shift());) {
-            try { cmaps[name + '.bcmap'] = base64(await get(`pdfjs/cmaps/${name}.bcmap`)); } catch (error) { console.warn(error); }
-          }
-        }));
-        // 古い Edge でも表示できるよう、別スレッドの部品にも同じ補いを入れる（pdf.worker.compat.mjs と同じ役目）。
-        const shim = utf8("for(const p of [Map.prototype,WeakMap.prototype])if(!p.getOrInsertComputed)Object.defineProperty(p,'getOrInsertComputed',{configurable:true,writable:true,value(k,f){if(!this.has(k))this.set(k,f(k));return this.get(k)}});\n");
-        const patched = new Uint8Array(shim.length + worker.length);
-        patched.set(shim); patched.set(worker, shim.length);
-        return `window.__PDF_KOSEI_PDFJS__=${JSON.stringify({ lib: chunks(lib), worker: chunks(patched), cmaps })};\n`;
-      };
-      return { css: new TextDecoder().decode(await get('css/app.css')), pdfPayload: () => (payload = payload || buildPayload()) };
+      const res = await fetch(new URL('css/app.css', base), { cache: 'no-store' });
+      if (!res.ok) throw new Error('レポートの部品を読み込めませんでした（css/app.css）');
+      return { css: await res.text() };
     })();
     assetsPromise.catch(() => { assetsPromise = null; });
   }
@@ -1414,19 +1583,68 @@ function pdfChunkFiles(doc, globalName, prefix) {
   }
   return files;
 }
-function describeDocuments(source) {
-  const target = slimDocument(source.target, TARGET_GLOBAL);
-  const references = (source.references || []).map((doc, i) => slimDocument(doc, refGlobal(i + 1)));
-  const chunks = [];
-  if (target && target.pdfGlobal) chunks.push(...pdfChunkFiles(source.target, TARGET_GLOBAL, 'target'));
-  references.forEach((doc, i) => { if (doc.pdfGlobal) chunks.push(...pdfChunkFiles(source.references[i], refGlobal(i + 1), 'ref' + (i + 1))); });
-  return { documents: { target, references }, chunks };
+// JPEG の実際の幅を読む。画像として壊れているものは 0 を返す。
+function jpegWidth(bytes) {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return 0;
+  for (let i = 2; i + 8 < bytes.length && bytes[i] === 0xff;) {
+    const kind = bytes[i + 1];
+    if (kind >= 0xc0 && kind <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(kind)) return bytes[i + 7] * 256 + bytes[i + 8];
+    i += 2 + bytes[i + 2] * 256 + bytes[i + 3];
+  }
+  return 0;
+}
+// PDF の全ページの画像。1 ページでも用意できなければ書き出しをやめ、欠けたレポートを残さない。
+// 画像なしで進めるのは、暗号化されていて紙面を描けないと分かっている PDF だけ。
+async function pageImageFiles(doc, key, options, tick) {
+  let pdf;
+  try { pdf = await (options.getPdf ? options.getPdf(doc) : doc.pdfContext || openNativePdfDocument(toBytes(doc.rawBytes))); }
+  catch (error) {
+    if (error && error.code === 'pdf_unreadable' && doc.pdfContext && doc.pdfContext.isEncrypted) return null;
+    throw new Error(`「${doc.fileName}」の紙面を画像にできませんでした。`, { cause: error });
+  }
+  const files = [], sizes = pdf.isEncrypted ? [] : null;
+  for (let n = 1; n <= pdf.numPages; n++) {
+    let bytes, width;
+    try {
+      if (sizes) { const { width: w, height: h } = (await pdf.getPage(n)).getViewport({ scale: 1 }); sizes.push([w, h]); }
+      const image = await options.renderPageImage({ doc, pdf, sha256: pdf.sha256, rawBytes: pdf.rawBytes, pageNumber: n, destinationWidth: PAGE_IMAGE_WIDTH, format: 'jpeg' });
+      bytes = new Uint8Array(await image.arrayBuffer());
+      width = jpegWidth(bytes);
+      if (!width) throw new Error('画像の中身が正しくありません。');
+    } catch (error) {
+      if (n === 1 && pdf.isEncrypted && error && error.code === 'pdf_unreadable') return null;
+      throw new Error(`「${doc.fileName}」の${n}ページの紙面を画像にできませんでした。`, { cause: error });
+    }
+    files.push({ name: `_data/assets/page_images/${key}_${String(n).padStart(5, '0')}.js`, later: true,
+      text: `(window.__PDF_KOSEI_PAGE_IMAGES__=window.__PDF_KOSEI_PAGE_IMAGES__||{})[${JSON.stringify(key + ':' + n)}]=${JSON.stringify({ width, data: base64(bytes) })};\n` });
+    tick();
+  }
+  return { files, sizes };
+}
+// options: { renderPageImage, getPdf, onProgress(done, total) }。renderPageImage を渡すと、対象と照合資料の全ページの画像を入れる。
+async function describeDocuments(source, options) {
+  const all = [[source.target, 'target', TARGET_GLOBAL], ...(source.references || []).map((doc, i) => [doc, 'ref' + (i + 1), refGlobal(i + 1)])];
+  const total = all.reduce((n, [doc]) => n + (isPdfSource(doc) ? Number(doc.unitCount) || 0 : 0), 0);
+  const slim = [], attached = [], images = [];
+  let done = 0;
+  for (const [doc, key, globalName] of all) {
+    let pages = null;
+    if (isPdfSource(doc)) {
+      attached.push(...pdfChunkFiles(doc, globalName, key));
+      if (options.renderPageImage) pages = await pageImageFiles(doc, key, options, () => { if (options.onProgress) options.onProgress(++done, Math.max(done, total)); });
+      if (pages) images.push(...pages.files);
+    }
+    slim.push(slimDocument(doc, key, globalName, pages));
+  }
+  const [target, ...references] = slim;
+  return { documents: { target, references }, attached: [...attached, ...images] };
 }
 
 const BRAND_MARK_SVG = '<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path class="mark-shu" d="M5 3.5v25"/><path class="mark-ink" d="M26 14V9.5l-6-6h-10v25h6M20 3.5v6h6M14 14.5h7M14 19h4"/><path class="mark-shu" d="m19 28.5.8-3.6 6.7-6.7 2.8 2.8-6.7 6.7z"/></svg>';
 // アプリ本体（index.html）と同じ印。レポートの中に持たせ、ブラウザに /favicon.ico を探しに行かせない。
 const FAVICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='32' height='32' rx='4' fill='%23fffefb' stroke='none'/%3E%3Cpath d='M5 3.5v25m14 0 .8-3.6 6.7-6.7 2.8 2.8-6.7 6.7z' stroke='%23c83e2b'/%3E%3Cpath d='M26 14V9.5l-6-6h-10v25h6M20 3.5v6h6M14 14.5h7M14 19h4' stroke='%231c1b18'/%3E%3C/svg%3E";
 
+// 大きくなるので、つなげずに断片の並びで返す。
 function reportHtml({ data, documents, css, scripts, folder }) {
   // 結果フォルダの HTML は、IE モードや確認の印が残らない開き方になりやすいので、直接開いたときは入口を案内する。
   const direct = folder ? "location.protocol!=='http:'||location.hostname!=='127.0.0.1'" : 'false';
@@ -1442,7 +1660,7 @@ box.appendChild(document.createTextNode('${message}'));
 if(!ie){var link=document.createElement('a');link.href='#';link.setAttribute('style','display:block;margin-top:24px;color:#2f5d62;');link.appendChild(document.createTextNode('このまま表示する（確認の印はこのブラウザにだけ残ります）'));link.onclick=function(){window.__reportDirectBlocked=false;box.parentNode.removeChild(box);if(window.__reportAllowDisplay)window.__reportAllowDisplay();return false;};box.appendChild(link);}
 document.body.appendChild(box);
 })();`;
-  return `<!doctype html>
+  return [`<!doctype html>
 <html lang="ja" data-view="report">
 <head>
 <meta charset="utf-8">
@@ -1458,24 +1676,25 @@ document.body.appendChild(box);
 <script id="report-direct-open-guard">${guard}</script>
 <script type="application/json" id="report-data">${jsonForHtml(data)}</script>
 <script type="application/json" id="report-documents">${jsonForHtml(documents)}</script>
-${scripts}
-<script type="module">
+`, ...scripts, `<script type="module">
 const createReviewKit = ${createReviewKit.toString()};
+const createNativePdfEngine = ${createNativePdfEngine.toString()};
 const reportMain = ${reportMain.toString()};
-if (window.__reportDirectBlocked) window.__reportAllowDisplay = () => reportMain(createReviewKit); else reportMain(createReviewKit);
+if (window.__reportDirectBlocked) window.__reportAllowDisplay = () => reportMain(createReviewKit, createNativePdfEngine); else reportMain(createReviewKit, createNativePdfEngine);
 </script>
 </body>
 </html>
-`;
+`];
 }
 
-// 1つのファイルだけで開ける HTML レポート。
-export async function buildStandaloneReportHtml(source, assets) {
+// 1つのファイルだけで開ける HTML レポート。ページ数が多いと 1 つの文字列には収まらないので、保存には断片の並びを使う。
+export async function buildStandaloneReportParts(source, assets, options = {}) {
   const parts = assets || await loadReportAssets(), data = buildReportData(source);
-  const { documents, chunks } = describeDocuments(source);
-  const inline = chunks.map(file => file.text);
-  if (chunks.length) inline.unshift(await parts.pdfPayload());
-  return reportHtml({ data, documents, css: parts.css, scripts: inline.map(text => `<script>${text}</script>`).join('\n'), folder: false });
+  const { documents, attached } = await describeDocuments(source, options);
+  return reportHtml({ data, documents, css: parts.css, scripts: attached.map(file => `<script>${file.text}</script>\n`), folder: false });
+}
+export async function buildStandaloneReportHtml(source, assets, options) {
+  return (await buildStandaloneReportParts(source, assets, options)).join('');
 }
 
 function openCommand() {
@@ -1500,16 +1719,16 @@ function folderReadme(data) {
 }
 
 // 「<対象名>_校正結果」フォルダの中身。ZIP での受け渡しとフォルダ保存の両方で使う。
-export async function buildReportFiles(source, assets) {
+export async function buildReportFiles(source, assets, options = {}) {
   const parts = assets || await loadReportAssets(), data = buildReportData(source);
-  const { documents, chunks } = describeDocuments(source);
-  const attached = chunks.length ? [{ name: '_data/assets/pdfjs_payload.js', text: await parts.pdfPayload() }, ...chunks] : [];
-  const scripts = attached.map(file => `<script src="${file.name.replace(/^_data\//, '')}"></script>`).join('\n');
+  const { documents, attached } = await describeDocuments(source, options);
+  // 紙面の画像は数が多い。async にして、届くのを待たずに指摘の一覧と先頭のページを見せる。
+  const scripts = attached.map(file => `<script src="${file.name.replace(/^_data\//, '')}"${file.later ? ' async' : ''}></script>\n`);
   const decided = data.findings.filter(f => f.review_status === 'resolved' || f.review_status === 'ignored');
   const state = { exported_at: data.exported_at, done: decided.filter(f => f.review_status === 'resolved').map(f => f.id), statuses: Object.fromEntries(decided.map(f => [f.id, f.review_status])), updated_at: data.exported_at };
   const files = [
     { name: OPEN_CMD, text: openCommand() },
-    { name: '_data/指摘レポート.html', text: reportHtml({ data, documents, css: parts.css, scripts, folder: true }) },
+    { name: '_data/指摘レポート.html', text: reportHtml({ data, documents, css: parts.css, scripts, folder: true }).join('') },
     { name: '_data/指摘.json', text: JSON.stringify(data, null, 2) },
     { name: '_data/指摘.csv', text: buildReportCsv(data) },
     { name: '_data/確認状況.json', text: JSON.stringify(state, null, 2) },
@@ -1519,8 +1738,8 @@ export async function buildReportFiles(source, assets) {
   ].map(file => ({ name: file.name, bytes: utf8(file.text) }));
   return { files, data, folderName: safeFileBase(data.file_name) + '_校正結果' };
 }
-export async function buildReportZip(source, assets) {
-  const { files, data, folderName } = await buildReportFiles(source, assets);
+export async function buildReportZip(source, assets, options) {
+  const { files, data, folderName } = await buildReportFiles(source, assets, options);
   return { bytes: buildZip(files), fileName: folderName + '.zip', data };
 }
 
@@ -1560,82 +1779,24 @@ export function buildZip(files) {
 }
 
 // 注釈付き PDF。原本に、指摘を「ハイライト＋番号札＋コメント（指摘の理由）」として書き込む。
-// pdf は、対象文書を pdf.js で開いたもの。
+// pdf は、対象文書を native-pdf.mjs で開いたもの。
 export async function buildAnnotatedPdf(source, pdf) {
-  const { PDFDocument, PDFHexString, PDFString } = await import('../pdflib/pdf-lib.esm.min.js');
-  const kit = createReviewKit(), data = buildReportData(source);
-  let out, rasterized = false;
-  try { out = await PDFDocument.load(toBytes(source.target.rawBytes).slice(), { updateMetadata: false }); }
-  catch (error) {
-    if (!/encrypt/i.test(String(error && (error.message || error)))) throw error;
-    // 編集が制限された PDF は直接書き込めないので、見た目を写した PDF に付ける。
-    rasterized = true;
-    out = await PDFDocument.create();
-    for (let i = 1; i <= pdf.numPages; i++) {
-      const page = await pdf.getPage(i), size = page.getViewport({ scale: 1 }), viewport = page.getViewport({ scale: 2 });
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
-      await page.render({ canvas, canvasContext: canvas.getContext('2d', { alpha: false }), viewport }).promise;
-      const blob = await new Promise(done => canvas.toBlob(done, 'image/jpeg', 0.9));
-      const image = await out.embedJpg(await blob.arrayBuffer());
-      out.addPage([size.width, size.height]).drawImage(image, { x: 0, y: 0, width: size.width, height: size.height });
-    }
-  }
-  const pages = out.getPages(), ctx = out.context, taken = new Map();
-  let located = 0, notes = 0, digits = null;
-  // 番号札。指摘と同じ高さの余白（左端）に、印と同じ番号を置く。描くのは数字だけなので、日本語の字形は要らない。
-  // 日本語の指摘理由は Contents に入れ、閲覧ソフトのコメントとして読めるようにする。
-  function numberTag(page, pageNo, no, color, box) {
-    const crop = page.getCropBox(), turn = ((page.getRotation().angle % 360) + 360) % 360, W = crop.width, H = crop.height;
-    // 回転して表示されるページでも、見た目の向きで位置を決める（u: 左から、v: 下から）。
-    const heightOf = (x, y) => (turn === 90 ? W - (x - crop.x) : turn === 180 ? H - (y - crop.y) : turn === 270 ? x - crop.x : y - crop.y);
-    const toPage = (u, v) => (turn === 90 ? [crop.x + W - v, crop.y + u] : turn === 180 ? [crop.x + W - u, crop.y + H - v] : turn === 270 ? [crop.x + v, crop.y + H - u] : [crop.x + u, crop.y + v]);
-    const seenWidth = turn % 180 ? H : W, seenHeight = turn % 180 ? W : H, text = String(no), w = 7 + text.length * 5.6, tall = 13, gap = 1.5;
-    const top = Math.min(seenHeight - tall - 3, box ? (heightOf(box[0], box[1]) + heightOf(box[2], box[3])) / 2 - tall / 2 : seenHeight - 28);
-    const used = taken.get(pageNo) || [];
-    taken.set(pageNo, used);
-    let column = 0, v = Math.max(3, top);
-    // 同じ高さに札が重なるときは下へ、下端まで埋まったら隣の列へずらす。
-    while (used.some(t => t.column === column && t.right === !box && Math.abs(t.v - v) < tall + gap)) { v -= tall + gap; if (v < 3) { column++; v = Math.max(3, top); } }
-    used.push({ column, v, right: !box });
-    const u = box ? 3 + column * 26 : seenWidth - w - 6 - column * 26;
-    const [x1, y1] = toPage(u, v), [x2, y2] = toPage(u + w, v + tall), a = turn * Math.PI / 180, cos = Math.round(Math.cos(a)), sin = Math.round(Math.sin(a));
-    digits = digits || ctx.register(ctx.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica-Bold', Encoding: 'WinAnsiEncoding' }));
-    const look = ctx.register(ctx.stream(`${color.join(' ')} rg 0 0 ${w.toFixed(2)} ${tall} re f BT /N 9.5 Tf 1 1 1 rg ${((w - text.length * 5.28) / 2).toFixed(2)} 3.2 Td (${text}) Tj ET`,
-      { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, w, tall], Matrix: [cos, sin, -sin, cos, 0, 0], Resources: { Font: { N: digits } } }));
-    return { Subtype: 'Text', Name: 'Comment', Rect: [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)], AP: { N: look } };
-  }
+  const kit = createReviewKit(), data = buildReportData(source), items = [];
+  let skipped = 0;
   for (const f of data.findings) {
     if (f.review_status === 'ignored') continue;
-    const pageNo = Math.min(pages.length, Math.max(1, f.page || 1)), page = pages[pageNo - 1];
-    let boxes = await kit.locateInPdf(pdf, pageNo, f.quote);
-    if (rasterized && boxes.length) {
-      const viewport = (await pdf.getPage(pageNo)).getViewport({ scale: 1 });
-      boxes = boxes.map(b => {
-        const [x1, y1] = viewport.convertToViewportPoint(b[0], b[1]), [x2, y2] = viewport.convertToViewportPoint(b[2], b[3]);
-        return [Math.min(x1, x2), viewport.height - Math.max(y1, y2), Math.max(x1, x2), viewport.height - Math.min(y1, y2)];
-      });
-    }
-    const color = f.review_status === 'resolved' ? [0.45, 0.62, 0.62] : f.severity === 'high' ? [0.93, 0.42, 0.33] : [0.95, 0.7, 0.3];
-    const ink = f.review_status === 'resolved' ? [0.18, 0.36, 0.38] : f.severity === 'high' ? [0.69, 0.2, 0.13] : [0.54, 0.32, 0.03];
-    const contents = [`${f.no}. ${kit.plain(f.issue_summary)}`, f.suggestion && '修正案：' + kit.plain(f.suggestion), f.reason && '根拠：' + kit.plain(f.reason),
-      f.reference_quote && `原文（${[f.reference_file, kit.refPlaceOf(f)].filter(Boolean).join(' ')}）：${f.reference_quote}`].filter(Boolean).join('\n');
-    const base = { Type: 'Annot', Contents: PDFHexString.fromText(contents), T: PDFHexString.fromText(`${weightLabel(f)}・${f.category_label || f.category || '確認'}`), C: color, F: 4, NM: PDFString.of('kosei-' + f.no), M: PDFString.fromDate(new Date(data.exported_at)), P: page.ref };
-    if (boxes.length) {
-      located++;
-      const rect = [Math.min(...boxes.map(b => b[0])), Math.min(...boxes.map(b => b[1])), Math.max(...boxes.map(b => b[2])), Math.max(...boxes.map(b => b[3]))];
-      const paint = `/G gs ${color.join(' ')} rg ` + boxes.map(b => `${b[0].toFixed(2)} ${b[1].toFixed(2)} ${(b[2] - b[0]).toFixed(2)} ${(b[3] - b[1]).toFixed(2)} re f`).join(' ');
-      const look = ctx.register(ctx.stream(paint, { Type: 'XObject', Subtype: 'Form', BBox: rect, Resources: { ExtGState: { G: { Type: 'ExtGState', BM: 'Multiply', ca: 0.45 } } }, Group: { S: 'Transparency', CS: 'DeviceRGB' } }));
-      const mark = ctx.register(ctx.obj({ ...base, Subtype: 'Highlight', Rect: rect, QuadPoints: boxes.flatMap(b => [b[0], b[3], b[2], b[3], b[0], b[1], b[2], b[1]]), AP: { N: look } }));
-      page.node.addAnnot(mark);
-      // 番号札は印と同じ1件の仲間（Group）にして、コメントの一覧で二重に数えられないようにする。
-      page.node.addAnnot(ctx.register(ctx.obj({ ...base, ...numberTag(page, pageNo, f.no, ink, boxes[0]), NM: PDFString.of(`kosei-${f.no}-no`), IRT: mark, RT: 'Group' })));
-    } else {
-      notes++;
-      page.node.addAnnot(ctx.register(ctx.obj({ ...base, ...numberTag(page, pageNo, f.no, ink, null) })));
-    }
+    // 注釈先は対象 PDF の実在ページだけ。原文だけにある根拠はレポートで読める。
+    if (f.reference_only || !f.page || f.page > pdf.numPages) { skipped++; continue; }
+    items.push({
+      pageNumber: f.page, no: f.no, rects: await kit.locateInPdf(pdf, f.page, f.quote),
+      color: f.review_status === 'resolved' ? [0.45, 0.62, 0.62] : f.severity === 'high' ? [0.93, 0.42, 0.33] : [0.95, 0.7, 0.3],
+      title: `${weightLabel(f)}・${f.category_label || f.category || '確認'}`,
+      contents: [`${f.no}. ${kit.plain(f.issue_summary)}`, f.suggestion && '修正案：' + kit.plain(f.suggestion), f.reason && '根拠：' + kit.plain(f.reason),
+        f.reference_quote && `原文（${[f.reference_file, kit.refPlaceOf(f)].filter(Boolean).join(' ')}）：${f.reference_quote}`].filter(Boolean).join('\n'),
+    });
   }
-  return { bytes: await out.save({ useObjectStreams: true }), located, notes, rasterized };
+  const { bytes, located, notes } = await buildNativeAnnotatedPdf(toBytes(source.target.rawBytes), { items, modifiedAt: data.exported_at });
+  return { bytes, located, notes, skipped, rasterized: false };
 }
 
 // 結果フォルダの「指摘レポートを開く.cmd」から動く、このパソコン専用の小さな配信役。
@@ -1744,6 +1905,119 @@ $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 try { $rng.GetBytes($tokenBytes) } finally { $rng.Dispose() }
 $token = -join ($tokenBytes | ForEach-Object { $_.ToString('x2') })
 $latin1 = [Text.Encoding]::GetEncoding(28591)
+
+# Draw PDF pages with the renderer built into Windows (Windows.Data.Pdf). The report page posts the
+# original PDF once, then asks for single pages when it is zoomed past the bundled page images.
+$pdfCache = [ordered]@{}
+$pdfMaxBytes = 209715200
+function Wait-Pdf($operation, [type]$resultType) {
+  $kind = if ($resultType) { 'IAsyncOperation?1' } else { 'IAsyncAction' }
+  $method = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -eq [bool]$resultType -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like $kind
+  } | Select-Object -First 1
+  if ($resultType) { $method = $method.MakeGenericMethod($resultType) }
+  $task = $method.Invoke($null, @($operation))
+  if (-not $task.Wait(30000)) { try { $operation.Cancel() } catch {}; throw 'PDF timeout' }
+  if ($resultType) { return $task.Result }
+}
+function Remove-PdfSession([string]$sha) {
+  $entry = $pdfCache[$sha]
+  $pdfCache.Remove($sha)
+  foreach ($item in @($entry.Doc, $entry.Stream)) { if ($item -is [IDisposable]) { $item.Dispose() } }
+}
+function Open-PdfSession([byte[]]$bytes, [string]$sha) {
+  if ($pdfCache.Contains($sha)) { return $pdfCache[$sha].Info }
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $pdfType = [Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime]
+  $source = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]::new()
+  $doc = $null
+  try {
+    $writer = [Windows.Storage.Streams.DataWriter,Windows.Storage.Streams,ContentType=WindowsRuntime]::new($source)
+    try {
+      $writer.WriteBytes($bytes)
+      $null = Wait-Pdf ($writer.StoreAsync()) ([uint32])
+      $null = $writer.DetachStream()
+    } finally { $writer.Dispose() }
+    $source.Seek(0)
+    $doc = Wait-Pdf ($pdfType::LoadFromStreamAsync($source)) $pdfType
+    if ($doc.IsPasswordProtected -or -not $doc.PageCount) { throw 'pdf_unreadable' }
+    $pages = for ($i = 0; $i -lt $doc.PageCount; $i++) {
+      $page = $doc.GetPage($i)
+      try { @{pageNumber=$i+1;widthPt=[Math]::Round($page.Size.Width*0.75,4);heightPt=[Math]::Round($page.Size.Height*0.75,4);rotation=90*[int]$page.Rotation} } finally { $page.Dispose() }
+    }
+    while ($pdfCache.Count -ge 6) { Remove-PdfSession @($pdfCache.Keys)[0] }
+    $pdfCache[$sha] = @{Doc=$doc;Stream=$source;Info=@{ok=$true;sha256=$sha;pageCount=$doc.PageCount;isPasswordProtected=$false;pages=@($pages)}}
+    return $pdfCache[$sha].Info
+  } catch {
+    if ($doc -is [IDisposable]) { $doc.Dispose() }
+    $source.Dispose()
+    throw
+  }
+}
+function Get-PdfPageImage($entry, [int]$number, [int]$width, [string]$format) {
+  $options = [Windows.Data.Pdf.PdfPageRenderOptions,Windows.Data.Pdf,ContentType=WindowsRuntime]::new()
+  $options.DestinationWidth = $width
+  $encoder = [Windows.Graphics.Imaging.BitmapEncoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+  $options.BitmapEncoderId = if ($format -eq 'jpeg') { $encoder::JpegEncoderId } else { $encoder::PngEncoderId }
+  $target = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]::new()
+  $page = $null
+  try {
+    $page = $entry.Doc.GetPage($number - 1)
+    Wait-Pdf ($page.RenderToStreamAsync($target, $options))
+    $target.Seek(0)
+    $imageReader = [IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($target)
+    $buffer = [IO.MemoryStream]::new()
+    try { $imageReader.CopyTo($buffer); return ,$buffer.ToArray() } finally { $imageReader.Dispose(); $buffer.Dispose() }
+  } finally {
+    if ($page) { $page.Dispose() }
+    $target.Dispose()
+  }
+}
+function Send-Json($stream, [int]$status, [string]$reason, $value) {
+  Send-Response $stream $status $reason ([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $value -Depth 5 -Compress))) 'application/json; charset=utf-8' $false
+}
+function Read-Body($reader, [int]$length) {
+  $body = New-Object byte[] $length
+  $chars = New-Object char[] 65536
+  $read = 0
+  while ($read -lt $length) {
+    $n = $reader.Read($chars, 0, [Math]::Min($chars.Length, $length - $read))
+    if ($n -le 0) { throw 'Incomplete request body' }
+    $read += $latin1.GetBytes($chars, 0, $n, $body, $read)
+  }
+  return ,$body
+}
+# Closing a connection with an unread body resets it, and the caller never sees the refusal.
+function Skip-Body($reader, $headers) {
+  $length = 0
+  if ([int]::TryParse([string]$headers['Content-Length'], [ref]$length) -and $length -gt 0) { try { $null = Read-Body $reader ([Math]::Min($length, 1048576)) } catch {} }
+}
+function Invoke-PdfRoute($stream, $reader, [string]$route, $headers) {
+  $length = 0
+  if (-not [int]::TryParse([string]$headers['Content-Length'], [ref]$length) -or $length -le 0) { Send-Json $stream 400 'Bad Request' @{ok=$false;code='invalid_pdf_request'}; return }
+  if ($length -gt $(if ($route -eq '/api/pdf/session') { $pdfMaxBytes } else { 65536 })) { Send-Json $stream 413 'Payload Too Large' @{ok=$false;code='too_large'}; return }
+  $body = Read-Body $reader $length
+  if ($route -eq '/api/pdf/session') {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $sha = [BitConverter]::ToString($hash.ComputeHash($body)).Replace('-', '').ToLowerInvariant() } finally { $hash.Dispose() }
+    if ($headers['X-Pdf-Sha256'] -and $headers['X-Pdf-Sha256'] -cne $sha) { Send-Json $stream 400 'Bad Request' @{ok=$false;code='sha256_mismatch'}; return }
+    try { $info = Open-PdfSession $body $sha }
+    catch { Write-Warning $_.Exception.Message; Send-Json $stream 422 'Unprocessable Entity' @{ok=$false;code='pdf_unreadable'}; return }
+    Send-Json $stream 200 'OK' $info
+    return
+  }
+  $ask = $null
+  try { $ask = [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json } catch {}
+  $entry = if ($ask) { $pdfCache[[string]$ask.sha256] } else { $null }
+  if (-not $entry) { Send-Json $stream 404 'Not Found' @{ok=$false;code='pdf_session_not_found'}; return }
+  if ([string]$ask.pageNumber -notmatch '^[0-9]{1,9}$' -or [int]$ask.pageNumber -lt 1 -or [int]$ask.pageNumber -gt $entry.Info.pageCount) { Send-Json $stream 400 'Bad Request' @{ok=$false;code='invalid_page'}; return }
+  $width = 1600
+  if ($ask.PSObject.Properties['destinationWidth']) { $width = [int][Math]::Min(4096.0, [Math]::Max(64.0, [double]$ask.destinationWidth)) }
+  $format = if ($ask.format -in 'jpg','jpeg') { 'jpeg' } else { 'png' }
+  try { $image = Get-PdfPageImage $entry ([int]$ask.pageNumber) $width $format }
+  catch { Write-Warning $_.Exception.Message; Send-Json $stream 500 'Internal Server Error' @{ok=$false;code='render_failed'}; return }
+  Send-Response $stream 200 'OK' $image ('image/' + $format) $false
+}
 
 function Get-ContentType([string]$extension) {
   switch ($extension.ToLowerInvariant()) {
@@ -1867,6 +2141,22 @@ try {
         if ($StopAfterRequests -gt 0 -and $handled -ge $StopAfterRequests) { break }
         continue
       }
+      if (@('/api/pdf/session','/api/pdf/render') -contains $route) {
+        # Same rule as the app: this computer only, this server's Host, and never from another site.
+        $here = '127.0.0.1:' + $port
+        if (-not [Net.IPAddress]::IsLoopback(([Net.IPEndPoint]$client.Client.RemoteEndPoint).Address) -or $headers['Host'] -ne $here -or
+            ($headers.ContainsKey('Origin') -and $headers['Origin'] -cne ('http://' + $here)) -or
+            ($headers.ContainsKey('Sec-Fetch-Site') -and @('same-origin','none') -notcontains $headers['Sec-Fetch-Site'])) {
+          Skip-Body $reader $headers
+          Send-Json $stream 403 'Forbidden' @{ok=$false;code='forbidden'}
+        } elseif ($method -ne 'POST') {
+          Skip-Body $reader $headers
+          Send-Json $stream 405 'Method Not Allowed' @{ok=$false;code='method_not_allowed'}
+        } else { Invoke-PdfRoute $stream $reader $route $headers }
+        $handled++
+        if ($StopAfterRequests -gt 0 -and $handled -ge $StopAfterRequests) { break }
+        continue
+      }
       if ($parts.Length -ge 2 -and $parts[1].Split('?')[0] -eq '/__report-state') {
         $isWrite = ($method -eq 'PUT' -or $method -eq 'POST')
         $contentLength = 0
@@ -1948,6 +2238,7 @@ try {
   }
 } finally {
   $listener.Stop()
+  foreach ($sha in @($pdfCache.Keys)) { Remove-PdfSession $sha }
   if ($owned) {
     try { if ($identityPath -and (Test-Path -LiteralPath $identityPath)) { [IO.File]::Delete($identityPath) } } catch {}
     $mutex.ReleaseMutex()

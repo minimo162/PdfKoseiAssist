@@ -16,6 +16,8 @@
 #   GET  /__health  /__heartbeat  /__page-closed  /__shutdown
 # =====================================================================
 
+. (Join-Path $PSScriptRoot 'PdfRenderer.ps1')
+
 function Get-KoseiContentType {
     param([string]$Path)
     $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
@@ -213,7 +215,7 @@ function Test-KoseiRequestHasBody {
 }
 
 function Read-KoseiRequestBodyText {
-    param($Request, [int64]$MaxBytes = 209715200)  # 200MB（base64込みのパケットPDFを許容）
+    param($Request, [int64]$MaxBytes = 209715200, [switch]$Binary)  # 200MB（base64込みのパケットPDFを許容）
     if ($Request.ContentLength64 -gt $MaxBytes) { throw (New-KoseiBodyTooLargeException -MaxBytes $MaxBytes) }
     $stream = $Request.InputStream
     if ($null -eq $stream) { return '' }
@@ -226,6 +228,7 @@ function Read-KoseiRequestBodyText {
             if ($total -gt $MaxBytes) { throw (New-KoseiBodyTooLargeException -MaxBytes $MaxBytes) }
             $memory.Write($buffer, 0, $read)
         }
+        if ($Binary) { return ,$memory.ToArray() }
         if ($total -eq 0) { return '' }
         $memory.Position = 0
         $reader = New-Object System.IO.StreamReader($memory, [System.Text.Encoding]::UTF8, $true)
@@ -242,10 +245,6 @@ function Test-KoseiAllowedStaticRelativePath {
     if ($rel -ieq 'index.html' -or $rel -ieq 'VERSION') { return $true }
     if ($rel -match '^js/[A-Za-z0-9_.-]+\.(?:mjs|js)$') { return $true }
     if ($rel -match '^css/[A-Za-z0-9_.-]+\.css$') { return $true }
-    if ($rel -match '^pdfjs/build/[A-Za-z0-9_.-]+\.(?:mjs|js)$') { return $true }
-    if ($rel -match '^pdfjs/cmaps/[A-Za-z0-9_.-]+\.bcmap$') { return $true }
-    if ($rel -match '^pdfjs/wasm/[A-Za-z0-9_.-]+\.(?:wasm|js)$') { return $true }
-    if ($rel -match '^pdflib/[A-Za-z0-9_.-]+\.(?:mjs|js)$') { return $true }
     # 開発用ベンチマーク（Run-Benchmark.ps1 / Try-FullReview.ps1）が読む PDF 素材のみ許可（配布物には含まれない）
     if ($rel -match '^docs/benchmarks/(?:fixtures|real)/[A-Za-z0-9_.-]+\.pdf$') { return $true }
     return $false
@@ -928,6 +927,42 @@ function Invoke-KoseiRoute {
             Send-KoseiJson -Response $response -StatusCode 200 -Object @{ ok = $true }
             return
         }
+        if ($method -eq 'POST' -and $path -eq '/api/pdf/session') {
+            $bytes = Read-KoseiRequestBodyText -Request $request -Binary
+            $expected = Get-KoseiRequestHeaderInfo $request 'X-Pdf-Sha256'
+            if (!$bytes.Length -or ($expected.Present -and $expected.Value -notmatch '^[0-9a-f]{64}$')) {
+                Send-KoseiJson $response 400 @{ok=$false;code='invalid_pdf_request'}
+                return
+            }
+            try { $info = Register-KoseiPdfSession -Bytes $bytes -ExpectedSha256 $expected.Value }
+            catch {
+                if ($_.Exception.Message -eq 'sha256_mismatch') { Send-KoseiJson $response 400 @{ok=$false;code='sha256_mismatch'} }
+                else { Send-KoseiJson $response 422 @{ok=$false;code='pdf_unreadable';message='PDFを開けませんでした。'} }
+                return
+            }
+            Send-KoseiJson $response 200 $info
+            return
+        }
+        if ($method -eq 'POST' -and $path -eq '/api/pdf/render') {
+            $body = Read-KoseiRequestBodyText -Request $request -MaxBytes 65536 | ConvertFrom-Json
+            $width = 1600
+            if ($body.PSObject.Properties['destinationWidth']) { $width = [int][Math]::Min(4096.0,[Math]::Max(64.0,[double]$body.destinationWidth)) }
+            $format = 'png'
+            if ($body.PSObject.Properties['format'] -and $body.format -in 'jpg','jpeg') { $format = 'jpeg' }
+            if (!$body.PSObject.Properties['pageNumber'] -or [string]$body.pageNumber -notmatch '^[0-9]{1,9}$') {
+                Send-KoseiJson $response 400 @{ok=$false;code='invalid_page'}
+                return
+            }
+            try { $image = Invoke-KoseiPdfPageRender $body.sha256 $body.pageNumber $width $format }
+            catch {
+                if ($_.Exception.Message -eq 'pdf_session_not_found') { Send-KoseiJson $response 404 @{ok=$false;code='pdf_session_not_found'} }
+                elseif ($_.Exception.Message -eq 'invalid_page') { Send-KoseiJson $response 400 @{ok=$false;code='invalid_page'} }
+                else { throw }
+                return
+            }
+            Send-KoseiBytes $response 200 "image/$format" $image
+            return
+        }
     } catch {
         $errorStatus = Get-KoseiExceptionHttpStatusCode -ErrorRecord $_ -Default 400
         Write-KoseiLog ("APIエラー " + $method + ' ' + $path + ': ' + $_.Exception.Message) 'ERROR'
@@ -1067,6 +1102,7 @@ function Start-KoseiServer {
             }
         }
     } finally {
+        Clear-KoseiPdfSessions
         try { Clear-KoseiServerBackgroundHandles -ForceStop } catch {}
         try { $listener.Stop(); $listener.Close() } catch {}
         try { Remove-Item -LiteralPath $urlFile -Force -ErrorAction SilentlyContinue } catch {}

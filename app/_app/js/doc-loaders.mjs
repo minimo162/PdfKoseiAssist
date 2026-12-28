@@ -4,6 +4,7 @@ import {
   reconstructTextContentDetailed,
   extractTablesFromTextContent,
 } from './pdf-text-reconstruct.mjs';
+import { measurements } from './quantities.mjs';
 
 export const SUPPORTED_EXTENSIONS = Object.freeze(['.pdf', '.docx', '.xlsx', '.xlsm', '.csv', '.tsv', '.pptx', '.txt', '.md']);
 export const LANGUAGE_LABELS = Object.freeze({ ja: '日本語', en: '英語', mixed: '日英混在', unknown: '不明' });
@@ -53,7 +54,12 @@ export function detectLanguage(text) {
 export function parseNumericText(text) {
   const s = String(text ?? '').normalize('NFKC').replace(/[−–—‐‑]/g, '-').trim();
   const m = s.match(/^([△▲+\-])?\s*(\()?\s*([△▲+\-])?\s*(?:[¥$€£]|US\$|JPY|USD|EUR)?\s*([△▲+\-])?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)\s*(\))?\s*(%|bps|pt|ポイント|兆円|億円|百万円|千円|万円|円|兆|億|百万|万|千|件|人|名|社|台|個|株|回|日|本|枚|箱|時間|か月|ヶ月|カ月|年|(?:thousand|million|billion|trillion)(?:\s+(?:yen|units|shares|dollars))?|yen|units|shares|people|K|M|B)?\s*(\))?$/i);
-  if (!m) return null;
+  if (!m) {
+    if (!/\d/.test(s) || s.length > 100) return null;
+    const [q] = measurements(s, { cell: true });
+    if (!q || !q.family || q.compound || q.raw !== s && '(' + q.raw + ')' !== s) return null;
+    return { value: q.value / q.scale, decimals: q.decimals, suffix: q.symbol, percent: q.family === 'percent', digits: s.replace(/\D/g, '').length };
+  }
   if (m[2] ? !(m[6] || m[8]) : (m[6] || m[8])) return null;
   const negative = [m[1], m[3], m[4]].some(x => x && x !== '+') || Boolean(m[2]);
   const digits = m[5].replace(/,/g, '');
@@ -279,22 +285,7 @@ async function finishDocument({ bytes, fileName, format, unitKind, units, unchec
 }
 
 // ---- PDF --------------------------------------------------------------------
-let pdfjsPromise = null;
-export function loadPdfjs() {
-  return pdfjsPromise ||= (async () => {
-    for (const type of [Map, WeakMap]) {
-      if (typeof type.prototype.getOrInsertComputed === 'function') continue;
-      Object.defineProperty(type.prototype, 'getOrInsertComputed', { configurable: true, writable: true, value(key, make) { if (!this.has(key)) this.set(key, make(key)); return this.get(key); } });
-    }
-    if (isNode) {
-      globalThis.DOMMatrix ??= class DOMMatrix {};
-      if (!Uint8Array.prototype.toHex) Object.defineProperty(Uint8Array.prototype, 'toHex', { configurable: true, value() { return Array.from(this, b => b.toString(16).padStart(2, '0')).join(''); } });
-    }
-    const lib = await import('../pdfjs/build/pdf.min.mjs');
-    lib.GlobalWorkerOptions.workerSrc = new URL(isNode ? '../pdfjs/build/pdf.worker.min.mjs' : '../pdfjs/build/pdf.worker.compat.mjs', import.meta.url).href;
-    return lib;
-  })();
-}
+import { openNativePdfDocument } from './native-pdf.mjs';
 const joinLines = lines => lines.reduce((text, line) => {
   if (!text) return line;
   // 日本語どうしの折り返しは詰める。英文は空白でつなぎ、行末のハイフンは残す。
@@ -460,14 +451,9 @@ function pdfUnit({ number, layout, content, warning }) {
   };
 }
 async function loadPdf(bytes, fileName) {
-  const lib = await loadPdfjs();
-  const local = url => (isNode ? decodeURIComponent(url.pathname).replace(/^\/(?=[A-Za-z]:)/, '') : url.href);
   let pdf;
   try {
-    pdf = await lib.getDocument({
-      data: bytes.slice(), cMapUrl: local(new URL('../pdfjs/cmaps/', import.meta.url)), cMapPacked: true,
-      wasmUrl: local(new URL('../pdfjs/wasm/', import.meta.url)), disableFontFace: false, useSystemFonts: true, verbosity: 0,
-    }).promise;
+    pdf = await openNativePdfDocument(bytes);
   } catch (error) {
     if (/password/i.test(`${error?.name} ${error?.message}`)) throw new Error('パスワード付きのPDFは読み込めません。(No password given)', { cause: error });
     throw new Error(`PDFを開けませんでした。壊れている可能性があります。(${error?.message || error})`, { cause: error });
@@ -480,7 +466,7 @@ async function loadPdf(bytes, fileName) {
       const content = await page.getTextContent({ includeMarkedContent: false, disableCombineTextItems: false });
       // 段落・表・全文のどれもこの部品から組み立てるので、ここで1回だけ直す。
       for (const item of content.items) if (item.str) item.str = normalizeCjkVariants(item.str);
-      pages.push({ number, content, warning: '', layout: reconstructTextContentDetailed(content, { page: { width: view.width, height: view.height } }) });
+      pages.push({ number, content, warning: page.extractionWarning, layout: reconstructTextContentDetailed(content, { page: { width: view.width, height: view.height } }) });
       page.cleanup?.();
     } catch {
       pages.push({ number, content: { items: [] }, warning: 'このページの文字を読み取れませんでした。', layout: { text: '', blocks: [], warnings: [] } });
