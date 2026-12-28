@@ -68,7 +68,6 @@ function Test-KoseiReleasePath {
     if ($p -match '^_app/css/[^/]+\.css$') { return $true }
     if ($p -match '^_app/src/[^/]+\.ps1$') { return $true }
     if ($p -match '^_app/copilot-bridge/(?:[^/]+\.(?:ps1|cs|js)|COPILOT_BRIDGE\.SOURCE\.txt)$') { return $true }
-    if ($p -match '^_app/(?:pdfjs|pdflib)/.+$') { return $true }
     return $false
 }
 
@@ -134,6 +133,7 @@ try {
     $skipped = 0
     foreach ($file in $sourceFiles) {
         $relative = $file.FullName.Substring($AppDir.Length).TrimStart('\', '/')
+        if ($relative.Replace('\','/') -match '^_app/(js|src|css)/.*\.vbs$') { throw "配布元にVBSが混入しています: $relative" }
         if (-not (Test-KoseiReleasePath -RelativePath $relative)) { $skipped++; continue }
         $target   = Join-Path $stageApp $relative
         $targetDir = Split-Path -Parent $target
@@ -169,6 +169,7 @@ try {
         '_app\css\app.css',
         '_app\js\doc-loaders.mjs',
         '_app\js\local-checks.mjs',
+        '_app\js\quantities.mjs',
         '_app\js\serial-planner.mjs',
         '_app\js\answer-checks.mjs',
         '_app\js\engine-controller.mjs',
@@ -184,10 +185,8 @@ try {
         '_app\src\CopilotClient.ps1',
         '_app\src\ReviewJob.ps1',
         '_app\src\Server.ps1',
-        '_app\pdfjs\build\pdf.min.mjs',
-        '_app\pdfjs\build\pdf.worker.compat.mjs',
-        '_app\pdfjs\build\pdf.worker.min.mjs',
-        '_app\pdflib\pdf-lib.esm.min.js'
+        '_app\js\native-pdf.mjs',
+        '_app\src\PdfRenderer.ps1'
     )
     $missing = @()
     foreach ($rel in $required) {

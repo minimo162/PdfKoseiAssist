@@ -3,10 +3,11 @@
 // 読み取り・検算・AI チェックの中身は engine-controller.mjs、紙面と書き出しは report-exporter.mjs が持つ。
 
 import { APP_VERSION, SUPPORTED_EXTENSIONS, createKoseiEngineController } from './engine-controller.mjs';
+import { openNativePdfDocument } from './native-pdf.mjs';
 import { parseRange } from './serial-planner.mjs';
 import {
   createReviewKit, buildReportData, buildReportCsv, buildReportMarkdown, buildReportFiles, buildReportZip,
-  buildStandaloneReportHtml, buildAnnotatedPdf, buildZip, safeFileBase,
+  buildStandaloneReportParts, buildAnnotatedPdf, buildZip, safeFileBase,
 } from './report-exporter.mjs';
 
 const root = document.documentElement;
@@ -566,30 +567,25 @@ function renderRecover(box) {
 // ---------------------------------------------------------------------
 // 校正デスク
 // ---------------------------------------------------------------------
-const pdfs = new Map();
-let pdfLibrary = null;
-function pdfjs() {
-  if (!pdfLibrary) pdfLibrary = (async () => {
-    for (const proto of [Map.prototype, WeakMap.prototype]) if (!proto.getOrInsertComputed) Object.defineProperty(proto, 'getOrInsertComputed', { configurable: true, writable: true, value(key, make) { if (!this.has(key)) this.set(key, make(key)); return this.get(key); } });
-    const lib = await import('../pdfjs/build/pdf.min.mjs');
-    lib.GlobalWorkerOptions.workerSrc = new URL('../pdfjs/build/pdf.worker.compat.mjs', import.meta.url).href;
-    return lib;
-  })();
-  return pdfLibrary;
+const pdfs = new WeakMap(), pages = kit.createPageClient();
+async function openPdf(doc) {
+  const pdf = doc.pdfContext && doc.pdfContext.getPage ? doc.pdfContext : await openNativePdfDocument(new Uint8Array(doc.rawBytes));
+  if (!pdf.isEncrypted) return pdf;
+  const info = await pages.open(pdf);
+  return kit.sizedPdf(pdf, info.pages.map(page => [page.widthPt, page.heightPt]));
 }
 function getPdf(doc) {
-  if (doc.pdfContext && doc.pdfContext.getPage) return Promise.resolve(doc.pdfContext);
-  if (!pdfs.has(doc.id)) {
-    const loading = pdfjs().then(lib => lib.getDocument({ data: new Uint8Array(doc.rawBytes).slice(), cMapUrl: new URL('../pdfjs/cmaps/', import.meta.url).href, cMapPacked: true, useSystemFonts: true }).promise);
-    loading.catch(() => pdfs.delete(doc.id));
-    pdfs.set(doc.id, loading);
+  if (!pdfs.has(doc)) {
+    const loading = openPdf(doc);
+    loading.catch(() => pdfs.delete(doc));
+    pdfs.set(doc, loading);
   }
-  return pdfs.get(doc.id);
+  return pdfs.get(doc);
 }
 function buildWork() {
   ribbon = kit.createRibbon({ onCancel: stopRun });
   desk = kit.createDesk({
-    getPdf, copy: text => navigator.clipboard.writeText(text),
+    getPdf, renderPageImage: pages.render, copy: text => navigator.clipboard.writeText(text),
     onStatus: (id, next) => { controller.setFindingStatus(id, next); saved = false; },
   });
   $('view-work').append(ribbon.element, desk.element);
@@ -626,40 +622,54 @@ function renderWork(now) {
 // 書き出し
 // ---------------------------------------------------------------------
 function download(name, data, type) {
-  const url = URL.createObjectURL(new Blob([data], { type }));
+  const url = URL.createObjectURL(new Blob([data].flat(), { type }));
   const a = h('a', { href: url, download: name });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
+// レポートには、対象と照合資料の全ページの紙面を画像で入れる。ページ数が多いと時間がかかるので、進み具合を見せる。
+const paperOptions = { getPdf, renderPageImage: pages.render, onProgress(done, total) {
+  const box = document.querySelector('.toast[data-progress]'), text = `紙面を保存用の画像にしています（${num(done)} / ${num(total)} ページ）`;
+  if (box) box.textContent = text;
+  else { toast(text); clearTimeout(toastTimer); document.querySelector('.toast').dataset.progress = '1'; }
+} };
 const OUTPUTS = {
-  async html(source, base) { download(`${base}_校正結果.html`, await buildStandaloneReportHtml(source), 'text/html;charset=utf-8'); return 'HTML レポートを保存しました。'; },
+  async html(source, base) { download(`${base}_校正結果.html`, await buildStandaloneReportParts(source, null, paperOptions), 'text/html;charset=utf-8'); return 'HTML レポートを保存しました。'; },
   async csv(source, base) { download(`${base}_校正結果.csv`, buildReportCsv(buildReportData(source)), 'text/csv;charset=utf-8'); return 'CSV を保存しました。'; },
   async json(source, base) { download(`${base}_校正結果.json`, JSON.stringify(buildReportData(source), null, 2), 'application/json'); return 'JSON を保存しました。'; },
   async markdown(source) { await navigator.clipboard.writeText(buildReportMarkdown(buildReportData(source))); return 'Markdown をコピーしました。'; },
   async pdf(source, base) {
     const result = await buildAnnotatedPdf(source, await getPdf(source.target));
     download(`${base}_注釈付き.pdf`, result.bytes, 'application/pdf');
-    return '注釈付き PDF を保存しました。印か番号を選ぶと、指摘の理由を読めます。' + (result.notes ? `場所を特定できない ${num(result.notes)} 件は、ページの右端に番号で入れました。` : '');
+    if (result.skipped) return `PDF を保存しました。対象ページのない ${num(result.skipped)} 件は注釈に含みません。根拠は HTML レポートで確認できます。`;
+    return 'PDF を保存しました。' + (result.notes ? `文字の位置を特定できない ${num(result.notes)} 件は、ページの右端に番号で入れました。` : result.located ? '印か番号を選ぶと、指摘の理由を読めます。' : '');
   },
   async folder(source, base, parent) {
     if (parent) {
-      const { writeReportFolder } = await import('./report-folder.mjs'), set = await buildReportFiles(source);
+      const { writeReportFolder } = await import('./report-folder.mjs'), set = await buildReportFiles(source, null, paperOptions);
       return `「${await writeReportFolder(parent, set.folderName, set.files)}」フォルダに保存しました。`;
     }
-    const zip = await buildReportZip(source);
+    const zip = await buildReportZip(source, null, paperOptions);
     download(zip.fileName, zip.bytes, 'application/zip');
     return 'レポート一式を ZIP で保存しました。すべて展開してから開いてください。';
   },
 };
+let exporting = false;
 async function output(kind) {
+  if (exporting) return;
   let parent = null;
   if (kind === 'folder' && window.showDirectoryPicker) {
     try { parent = await window.showDirectoryPicker({ mode: 'readwrite' }); }
     catch (error) { if (error && error.name === 'AbortError') return; }
   }
   const source = reportSource();
+  exporting = true; render();
   try { const text = await OUTPUTS[kind](source, safeFileBase(source.target.fileName), parent); saved = true; toast(text); }
-  catch (error) { console.error(error); toast('保存できませんでした。' + textOf(error)); }
+  catch (error) {
+    console.error(error);
+    const cause = error && error.cause ? textOf(error.cause) : '';
+    toast('保存できませんでした。' + textOf(error) + (isNetworkFailure(cause) ? friendly(cause) : ''));
+  } finally { exporting = false; render(); }
 }
 
 // ---------------------------------------------------------------------
@@ -769,7 +779,7 @@ function render() {
   if (view === 'setup' || loading) renderSetup();
   if (view === 'work' && docs().target) renderWork(now);
   $('output-pdf').hidden = (docs().target || {}).format !== 'pdf';
-  $('output-button').disabled = running;
+  $('output-button').disabled = running || exporting;
   $('output-button').title = running ? 'チェックが終わると保存できます' : '';
 
   const r = ready(), click = running && (now.needs_user_visibility || (now.progress && now.progress.phase === 'needs_user_visibility'));
@@ -847,7 +857,8 @@ window.__koseiAutomation = {
   acknowledgeCancelled: job => controller.acknowledgeCancelled(job),
   async exportReportZip(postUrl) {
     if (postUrl && !/^\/api\/drop\/[0-9a-f]{32}\/report$/.test(postUrl)) throw new Error('保存先が不正です。');
-    const source = reportSource(), zip = await buildReportZip(source);
+    const source = reportSource(), zip = await buildReportZip(source, null, paperOptions);
+    document.querySelector('.toast[data-progress]')?.remove();
     if (postUrl) {
       const response = await fetch(postUrl, { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: new Blob([zip.bytes], { type: 'application/zip' }) });
       if (!response.ok) throw new Error('レポートを保存できませんでした（' + response.status + '）。');

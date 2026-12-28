@@ -53,13 +53,14 @@ try {
             '/_app/js/finding-quality.mjs',
             '/_app/js/heading-index.mjs',
             '/_app/src/ReviewJob.ps1',
-            '/_app/pdfjs/build/pdf.worker.compat.mjs'
+            '/_app/js/native-pdf.mjs',
+            '/_app/src/PdfRenderer.ps1'
         )) {
             if (-not @($names | Where-Object { $_.EndsWith($need, [System.StringComparison]::Ordinal) }).Count) {
                 throw "required entry missing: $need"
             }
         }
-        if (@($names | Where-Object { $_ -match '/docs/benchmarks/' -or $_ -match '/tools/' -or $_ -match '\.(pdf|vbs)$' }).Count) {
+        if (@($names | Where-Object { $_ -match '/(?:pdfjs|pdflib|tools/fixtures)/' -or $_ -match '/docs/benchmarks/' -or $_ -match '/tools/' -or $_ -match '\.(pdf|vbs)$' }).Count) {
             throw 'sensitive or development entry was packaged'
         }
         foreach ($entry in $zip.Entries) {
@@ -151,7 +152,7 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $share $need) -PathType Leaf)) { throw "DeployTo missing: $need" }
     }
     $null = Read-KoseiReleaseManifest -Source (Join-Path $share '_app')
-    $vbsProbe=Join-Path $repo 'app/_app/pdfjs/release-rejection-probe.vbs'
+    $vbsProbe=Join-Path $repo 'app/_app/js/release-rejection-probe.vbs'
     if(Test-Path -LiteralPath $vbsProbe){throw 'VBS probe path already exists'}
     try {
         [IO.File]::WriteAllText($vbsProbe,'test fixture')

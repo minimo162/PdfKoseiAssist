@@ -17,15 +17,14 @@
 // 出力は「型ごとの件数」と「実例」。仕様（docs/plan/NUMBER_MASKING_SPEC.md）に
 // 規則を足すときは、必ずここに出た現物を根拠にすること。
 //
-// pdf.js はブラウザ用ビルドなので Node からは読めない（DOMMatrix が無い）。
-// Test-FixtureTextLayer.mjs と同じく、ローカルに配ってヘッドレスEdgeで実行する。
+// 製品と同じモジュールをヘッドレスブラウザで実行する。
 
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, basename, resolve } from "node:path";
 import {
-  runHeadlessPdfJsPage, sha256File, sha256Text, writeJsonAtomic,
-  PDFJS_EXTRACT_SCHEMA, PDFJS_BUNDLED_VERSION, TEXT_RECONSTRUCTION_VERSION, EXTRACT_TEXT_SEPARATOR,
+  runHeadlessPdfPage, sha256File, sha256Text, writeJsonAtomic,
+  NATIVE_PDF_SCHEMA, NATIVE_PDF_VERSION, TEXT_RECONSTRUCTION_VERSION, EXTRACT_TEXT_SEPARATOR,
 } from "./pdfjs-headless-runner.mjs";
 import { Masker, maskSidecarByRole, verify } from "../js/number-mask.mjs";
 import { reconstructTextContentByVisualLines, reconstructTextContentDetailed, marginaliaSignatureKeys, marginaliaScanPageNumbers, collectRepeatedMarginaliaSignatures, applyRepeatedMarginaliaSignatures, serializeLayoutBlocksForPrompt, LAYOUT_TEXT_RECONSTRUCTION_VERSION } from "../js/pdf-text-reconstruct.mjs";
@@ -50,8 +49,8 @@ const send = (path, t) => fetch(path, { method: "POST", headers: { "content-type
 const post = t => send("/result", t);
 const progress = t => send("/progress", t);
 try {
-  const pdfjs = await import("/app/pdfjs/build/pdf.min.mjs");
-  pdfjs.GlobalWorkerOptions.workerSrc = "/app/pdfjs/build/pdf.worker.min.mjs";
+  const { openNativePdfDocument } = await import("/app/js/native-pdf.mjs");
+  const { normalizeCjkVariants } = await import("/app/js/doc-loaders.mjs");
   const sharedReconstruct = ${reconstructTextContentByVisualLines.toString()};
   const sharedDetailedReconstruct = ${reconstructTextContentDetailed.toString()};
   const marginaliaSignatureKeys = ${marginaliaSignatureKeys.toString()};
@@ -124,7 +123,7 @@ try {
     }
     return out.join("\\n").trim();
   };
-  const doc = await pdfjs.getDocument("/input.pdf").promise;
+  const doc = await openNativePdfDocument(await (await fetch("/input.pdf")).arrayBuffer());
   const layouts = [];
   const itemDumps = {};
   const layoutSummaries = {};
@@ -135,6 +134,8 @@ try {
     const extracted = await Promise.all(numbers.map(async p => {
       const page = await doc.getPage(p);
       const c = await page.getTextContent({ includeMarkedContent: false });
+      if (page.extractionWarning) throw Error(page.extractionWarning);
+      for (const item of c.items) item.str = normalizeCjkVariants(item.str);
       const viewport = page.getViewport({ scale:1 });
       const layout = sharedDetailedReconstruct(c, { page:{ width:viewport.width, height:viewport.height, rotation:viewport.rotation || 0 } });
       const items = wantItems.includes(p) ? (c.items || []).map(function (it) {
@@ -159,15 +160,15 @@ try {
     const layout=layouts[p-1];
     layoutSummaries[p]={warnings:layout.warnings,stats:layout.stats,blocks:layout.blocks.map(b=>({id:b.id,pane:b.pane,column:b.column,role:b.role,confidence:b.confidence,bbox:b.bbox,textSample:b.text.slice(0,120)}))};
   }
-  await post({ pages, canonicalPages, itemDumps, layoutSummaries, pdfjsVersion:pdfjs.version, reconstructionVersion:${JSON.stringify(LAYOUT_TEXT_RECONSTRUCTION_VERSION)} });
+  await post({ pages, canonicalPages, itemDumps, layoutSummaries, engineVersion:${JSON.stringify(NATIVE_PDF_VERSION)}, reconstructionVersion:${JSON.stringify(LAYOUT_TEXT_RECONSTRUCTION_VERSION)} });
 } catch (e) { await post({ error: String(e && e.stack || e) }); }
 <\/script>`;
 let data;
 try {
-  data = await runHeadlessPdfJsPage({ appDir, html:PAGE, routes:{"/input.pdf":pdfPath}, tempPrefix:"kosei-maskaudit-", batchLabel:"文書マスク監査" });
+  data = await runHeadlessPdfPage({ appDir, html:PAGE, routes:{"/input.pdf":pdfPath}, tempPrefix:"kosei-maskaudit-", batchLabel:"文書マスク監査" });
 } catch (error) { console.error("抽出に失敗: " + error.message); process.exit(1); }
-if (String(data.pdfjsVersion) !== PDFJS_BUNDLED_VERSION) {
-  throw new Error(`PDF.js version mismatch: expected ${PDFJS_BUNDLED_VERSION}, got ${data.pdfjsVersion || "(missing)"}`);
+if (String(data.engineVersion) !== NATIVE_PDF_VERSION) {
+  throw new Error(`Native PDF version mismatch: expected ${NATIVE_PDF_VERSION}, got ${data.engineVersion || "(missing)"}`);
 }
 if (String(data.reconstructionVersion) !== LAYOUT_TEXT_RECONSTRUCTION_VERSION) {
   throw new Error(`text reconstruction version mismatch: expected ${LAYOUT_TEXT_RECONSTRUCTION_VERSION}, got ${data.reconstructionVersion || "(missing)"}`);
@@ -175,8 +176,8 @@ if (String(data.reconstructionVersion) !== LAYOUT_TEXT_RECONSTRUCTION_VERSION) {
 if (argv.includes("--save-extract")) {
   const savePath = resolve(argv[argv.indexOf("--save-extract") + 1]);
   writeJsonAtomic(savePath, {
-    schema:PDFJS_EXTRACT_SCHEMA, source:pdfPath, sourceSha256:sha256File(pdfPath),
-    pdfjsVersion:data.pdfjsVersion, reconstructionVersion:data.reconstructionVersion,
+    schema:NATIVE_PDF_SCHEMA, source:pdfPath, sourceSha256:sha256File(pdfPath),
+    engineVersion:data.engineVersion, reconstructionVersion:data.reconstructionVersion,
     textSha256:sha256Text(data.pages.join(EXTRACT_TEXT_SEPARATOR)), pages:data.pages, canonicalPages:data.canonicalPages || [], itemDumps:data.itemDumps || {}, layoutSummaries:data.layoutSummaries || {},
   });
   console.log(`抽出テキストを保存: ${savePath}`);

@@ -2,6 +2,7 @@
 // 方針: 計算の前提（どの行を足すか、どの列が前期か）を言い切れないときは指摘しない。
 import { normalizeCjkVariants, parseNumericText, withRunningOnce } from './doc-loaders.mjs';
 import { yearStarts } from './number-mask.mjs';
+import { JP_SCALE, adjusted, approximate, describeUnit, formatValue, inUnit, isCurrency, isRateUnit, measurements, sameFamily } from './quantities.mjs';
 import {
   detectNumberOfAgreementCandidate, findUnbalancedBrackets, findRepeatedWords, findSpellingVariants, findNumberingIssues,
 } from './structural-checks.mjs';
@@ -50,17 +51,17 @@ function makeFinding(type, { unit, block = null, cell = null, severity = 'high',
 // ---- 表の読み取り -------------------------------------------------------------
 const RATE_HEADER = /率|割合|比(?:$|[（(])|比率|平均|単価|構成比|シェア|利回り|順位|倍率|[%％]|\bavg\b|average|\brate\b|ratio|margin|per\s|price|share\b|yoy|\bpct\b/i;
 const CODE_HEADER = /コード|番号|^no\.?$|^#$|\bid\b|\bcode\b|年月日|日付|^年$|\bdate\b|電話|郵便/i;
-const QUANTITY_HEADER = /数量|個数|人数|工数|時間数|\bqty\b|quantity|hours/i, UNIT_PRICE_HEADER = /単価|unit\s*price|\bprice\b|\brate\b/i, AMOUNT_HEADER = /金額|小計|合計|amount|subtotal|total/i;
-const PARTIAL_TABLE = /主な|主要|抜粋|一部|上位|ベスト|\btop\s*\d|major|selected|excerpt/i;
+const QUANTITY_HEADER = /数量|個数|人数|工数|時間数|台数|件数|\b(?:qty|quantity|hours|units)\b/i, UNIT_PRICE_HEADER = /単価|unit\s*(?:price|cost)|\bprice\b|\brate\b/i, AMOUNT_HEADER = /金額|小計|合計|amount|subtotal|total|line\s*cost/i;
+const PARTIAL_TABLE = /主な|主要|抜粋|一部|上位|ベスト|省略|明細略|\btop\s*\d|\b(?:major|selected|excerpt|omitted|partial|sample)\b/i;
 const isYear = parsed => parsed && (!parsed.suffix || parsed.suffix === '年') && parsed.decimals === 0 && parsed.value >= 1900 && parsed.value <= 2100;
 
 export function totalKind(label) {
   const text = compact(label).replace(/[（(【\[].*$/, '').replace(/^[■●・*※<>＜＞\-]+/, '');
   if (!text) return '';
   if (/^(?:差引|差引額|差引残高|差引合計|純計|純額|net|nettotal)$/.test(text)) return 'net';
-  if (/小計|中計$|sub-?total/.test(text)) return 'sub';
+  if (/(?:小計|中計)(?:額|金額|数|件数|人数)?$|^sub-?total/.test(text)) return 'sub';
   if (/(?:会|設|統|時|家|推|集|余|累)計(?:額)?$/.test(text)) return '';
-  if (/(?:総合計|総計|合計|計)(?:額|金額|数|件数|人数)?$/.test(text) || /^(?:合計|総計|総額)/.test(text) || /^(?:grandtotal|total|sum)(?:$|[a-z])/.test(text) || /total$/.test(text)) return /総|grand/.test(text) ? 'grand' : 'total';
+  if (/(?:総合計|総計|合計|計)(?:額|金額|数|件数|人数)?$/.test(text) || /^(?:合計|総計|総額)/.test(text) || /^(?:grandtotal|total|sum)$/.test(text) || /^(?:grand\s+)?total\b|\btotal\s*(?:$|\()/i.test(fold(label).trim())) return /総|grand/.test(text) ? 'grand' : 'total';
   return '';
 }
 function numberOf(cell) {
@@ -79,12 +80,15 @@ export function readTable(block, context = '') {
   const rows = block.table.rows.map(cells => ({ cells, byColumn: new Map(cells.map(cell => [cell.col, cell])) }));
   const covered = new Map();
   for (const cell of block.table.rows.flat()) if (cell.rowSpan > 1) for (let r = cell.row + 1; r < cell.row + cell.rowSpan; r++) covered.set(`${r}:${cell.col}`, cell);
+  let body = false;
   for (const row of rows) {
     row.number = row.cells[0]?.row ?? 0;
     row.numbers = new Map(row.cells.map(cell => [cell.col, numberOf(cell)]).filter(entry => entry[1]));
     const values = [...row.numbers.values()];
     // 年度だけが並ぶ行は見出し。
-    row.isHeader = !values.length || (values.every(isYear) && row.cells.length > 1);
+    row.isHeader = !values.length || (!body && values.every(isYear) && row.cells.length > 1 &&
+      !row.cells.some(cell => totalKind(cell.text)) && (values.length > 1 || !rows.indexOf(row) || /年/.test(values[0].shown)));
+    if (!row.isHeader) body = true;
     // 罫線の代わりに - を並べた行は無視する。
   }
   const first = rows.findIndex(row => !row.isHeader);
@@ -102,48 +106,115 @@ export function readTable(block, context = '') {
     row.labelFor = col => texts.filter(cell => cell.col < col).pop()?.text || row.label;
     row.kind = row.labels.map(totalKind).find(Boolean) || '';
   }
-  return { block, rows, headers, data, columns, headerOf, text: `${block.table.title} ${context}` };
+  const table = { block, rows, headers, data, columns, headerOf, text: `${block.table.title || ''} ${context}` };
+  table.caption = tableUnit(table);
+  table.units = new Map(columns.map(col => [col, columnUnit(headerOf.get(col), table.caption)]));
+  return table;
 }
 const rowQuote = (row, cell) => (cell.address ? cell.text : row.cells.length <= 7 ? row.cells.map(item => item.text.replace(/\s+/g, ' ')).join(' | ') : `${row.label} | ${cell.text}`);
 
 // ---- 合計・小計 ---------------------------------------------------------------
 const near = (a, b, tolerance) => Math.abs(a - b) <= tolerance * 1.0001 + Math.abs(a) * 1e-9;
-/** 並び順の項目から、合計として正しいとみなせる組み合わせを作る。 */
-function sumCandidates(items) {
-  const leaves = items.filter(item => !item.kind && !item.memo), subs = items.filter(item => item.kind);
-  const lastTotal = items.map(item => Boolean(item.kind)).lastIndexOf(true);
-  const segment = items.slice(lastTotal + 1).filter(item => !item.memo);
-  const sum = list => list.reduce((total, item) => total + item.number.value, 0);
-  const onlySubs = subs.filter(item => item.kind === 'sub');
-  const lowest = onlySubs.length ? onlySubs : subs;
-  const beforeFirstSub = [];
-  // 小計に含まれない行（小計の後に続く単独の行）も合計には入る。
-  if (lowest.length) { let open = []; for (const item of items) { if (item.memo) continue; if (item.kind) { if (lowest.includes(item)) open = []; } else open.push(item); } beforeFirstSub.push(...open); }
-  const out = [];
-  const add = (list, how) => { if (list.length >= 2) out.push({ list, how, total: sum(list) }); };
-  if (lowest.length) { add([...lowest, ...beforeFirstSub], '小計の合計'); if (beforeFirstSub.length) add(lowest, '小計の合計'); }
-  add(segment, lastTotal >= 0 ? '直前の合計より後の内訳' : '内訳');
-  if (lastTotal >= 0) { add(leaves, 'すべての内訳'); add([items[lastTotal], ...segment], '直前の合計と以降の内訳'); if (subs.length > 1) add(subs.slice(-2), '直前の2つの合計'); }
-  // 途中に区切りのない表では、直前から連続する一部だけを足していることがある。
-  const runs = [];
-  for (let start = leaves.length - 2; start > 0; start--) runs.push({ list: leaves.slice(start), how: '直前の内訳', total: sum(leaves.slice(start)) });
-  return { primary: out, alternates: runs, segment, leaves };
+function columnUnit(header, caption) {
+  const text = fold(header).trim();
+  const explicit = describeUnit(text) || captionUnit(text);
+  if (explicit) return explicit;
+  if (/人数|人員|参加者|出席者|headcount|participants|employees/i.test(text)) return describeUnit('人');
+  if (/件数/.test(text)) return describeUnit('件');
+  if (/台数/.test(text)) return describeUnit('台');
+  if (/個数/.test(text)) return describeUnit('個');
+  if (/(?:数量|\bqty\b|quantity|時間数|工数|率|構成比|差異率|\brate\b|\bshare\b)/i.test(text)) return null;
+  return caption;
 }
-function checkTotalLine({ items, total }) {
-  const { primary, alternates } = sumCandidates(items);
-  if (!primary.length) return null;
-  const unit = Math.max(total.unit, ...items.map(item => item.number.unit).filter(value => value <= total.unit * 1000 && value >= total.unit));
-  const matches = candidate => near(candidate.total, total.value, unit) || near(-candidate.total, total.value, unit);
-  const exact = candidate => near(candidate.total, total.value, unit * 0.001);
-  if ([...primary, ...alternates].some(exact)) return { ok: true, unit };
-  const close = primary.find(matches);
-  if (close) return { ok: true, rounding: true, unit, best: close };
-  return { ok: false, unit, best: primary[0] };
+function numberUnit(number, fallback) {
+  if (!number) return null;
+  if (number.percent) return describeUnit('%');
+  const text = number.shown || '';
+  if (/[¥￥$€£]|(?:JPY|USD|EUR|GBP)/i.test(text)) {
+    const [quantity] = measurements(text, { cell: true });
+    if (quantity) return quantity;
+  }
+  return (number.suffix && describeUnit(number.suffix)) || fallback;
 }
-function describeSum(best, decimals, scaleUnit) {
-  const show = value => comma(value, scaleUnit >= 1 ? 0 : decimals);
+function rowUnit(label) {
+  return /[（(\[]|単位/.test(label) ? describeUnit(label) || captionUnit(label) : null;
+}
+function additive(items, total, totalUnit) {
+  const family = totalUnit?.family || '';
+  if (isRateUnit(family)) return null;
+  const scaled = [];
+  for (const item of items) {
+    const source = item.measure;
+    if (!sameFamily(family, source?.family || '')) return null;
+    const factor = (source?.scale || 1) / (totalUnit?.scale || 1);
+    const number = item.number;
+    scaled.push(factor === 1 ? item : { ...item, number: { ...number, value: number.value * factor, unit: number.unit * factor, decimals: Math.max(0, number.decimals - Math.round(Math.log10(factor))) } });
+  }
+  const sum = scaled.reduce((n, item) => n + item.number.value, 0);
+  const step = [total.unit, ...scaled.map(item => item.number.unit)];
+  const unit = items.some(item => item.measure?.scale !== totalUnit?.scale) ? Math.min(...step) : Math.max(...step);
+  const best = { list: scaled, total: sum, symbol: totalUnit?.symbol || '', how: '内訳' };
+  if (!Number.isFinite(sum)) return null;
+  const rounding = !near(sum, total.value, unit * 0.001) && near(sum, total.value, unit);
+  return { ok: near(sum, total.value, unit), rounding, unit, best };
+}
+
+// Only use siblings at the same level. A named total closes a section. Its
+// children are never re-used as details of the next subtotal or of a parent.
+const memoLine = /^[\s　(（]*(?:うち|内[、,，数訳]|of\s*which|including\b|注[：:（(0-9]|参考)/i;
+const genericTotal = label => /^(?:小計|中計|合計|計|総合計|総計|総額|(?:grand|sub-?)?total|sum)(?:金額|額|数|人数|件数|amount|cost)?$/i.test(compact(label).replace(/\(.*$/, ''));
+function components(table, index, total) {
+  const groups = [], tail = [];
+  const isSub = total.kind === 'sub', generic = genericTotal(total.label);
+  let invalid = false;
+  for (let i = 0; i < index; i++) {
+    const row = table.data[i];
+    if (memoLine.test(row.label)) continue;
+    if (row.kind) {
+      if (row.kind === 'net' || row.kind === 'grand') groups.length = 0;
+      groups.push(row);
+      tail.length = 0;
+      invalid = false;
+    } else if (row.isHeader) {
+      if (row.cells.every(isBlank)) continue;
+      invalid = /[\d…]|非公開|N\/A|未定|集計中|非開示|省略/i.test(row.cells.map(c => c.text).join(' '));
+      if (!invalid) tail.length = 0;
+    } else {
+      if (row.labels.some(nonAdditiveRow) || !row.label && row.cells.some(c => c.col > 1) && table.block.bbox) invalid = true;
+      tail.push(row);
+    }
+  }
+  if (invalid) return [];
+  if (!isSub && groups.length && (generic || !tail.length || total.kind === 'grand')) {
+    // A lone preceding subtotal cannot explain a larger (often cross-page) total.
+    if (!tail.length && groups.length === 1) return [];
+    if (!tail.length || groups.at(-1).kind === 'sub' || total.kind === 'grand') return [...groups, ...tail];
+  }
+  if (tail.length < 2) return [];
+  if (!generic) {
+    // A named total embedded among independent indicators requires evidence
+    // for that subject. Only an adjacent, matching breakdown is additive.
+    const topic = fold(total.label).replace(/\s*\(.*$/, '').trim().replace(/^total\s+|(?:合計|小計|計)$/i, '');
+    const head = topic.match(/[a-z]+$/i)?.[0].toLowerCase().replace(/(?:xes|ies|s)$/, s => s === 'ies' ? 'y' : s === 'xes' ? 'x' : '');
+    const belongs = row => {
+      const label = fold(row.label).replace(/\s*\(.*$/, '').toLowerCase();
+      if (/before|prior to|pre[- ]?tax|税引前|控除前/i.test(label)) return false;
+      return head ? label.split(/[\s,-]+/).some(word => word === head || word === head + 's' || word === head + 'es' || word.replace(/ies$/, 'y') === head) : topic.length > 1 && label.includes(topic);
+    };
+    let first = tail.length;
+    while (first && belongs(tail[first - 1])) first--;
+    if (tail.length - first >= 2 && first && !belongs(tail[0]) && tail.slice(0, first).some(row => /(?:before|profit|income|loss|expense|margin|sales|revenue|税引|利益|損失|売上|収益)/i.test(row.label))) return tail.slice(first);
+    const indicators = tail.filter(row => /(?:\b(?:profit|loss|income|earnings|margin)\b|税引|利益|損失|収益)/i.test(row.label));
+    if (first && indicators.length && !belongs(tail.at(-1)) && (indicators.length >= 2 || /(?:tax(?:es)?|税)$/i.test(topic))) return [];
+    if (/続き|続表|\bcont(?:inued|['’]d)\b/i.test(table.block.table.title || '') && !groups.length && first === tail.length) return [];
+  }
+  return tail;
+}
+function describeSum(best, decimals) {
+  const show = value => comma(value, Math.min(decimals, 10));
   const parts = best.list.map(item => show(item.number.value));
-  return parts.length <= 8 ? `${parts.join(' + ').replace(/\+ -/g, '- ')} = ${show(best.total)}` : `${best.how}（${parts.length}件）を足すと ${show(best.total)}`;
+  const equation = parts.length <= 8 ? parts.join(' + ').replace(/\+ -/g, '- ') + ' = ' + show(best.total) : best.how + '（' + parts.length + '件）を足すと ' + show(best.total);
+  return equation + (best.symbol ? '（単位 ' + best.symbol + '）' : '');
 }
 function sumFinding({ unit, table, row, cell, total, result, axis, label, header, uncertain }) {
   const decimals = Math.max(total.decimals, ...result.best.list.map(item => item.number.decimals));
@@ -154,7 +225,7 @@ function sumFinding({ unit, table, row, cell, total, result, axis, label, header
     unit, block: table.block, cell, severity: small ? 'low' : uncertain ? 'medium' : 'high', confidence: small || uncertain ? 0.6 : 0.97,
     summary: small ? `「${label}」が内訳の合計と最小桁で1だけ違います（端数処理による差の可能性）` : `「${label}」${header ? `（${header}）` : ''}が内訳の合計と合いません`,
     quote: rowQuote(row, cell), suggestion: `正しい合計を確かめる（計算では ${shown(result.best.total)}）`, kind: 'action',
-    reason: `${axis}の検算: ${describeSum(result.best, decimals, result.unit)}。記載は ${shown(total.value)} で、差は ${shown(diff)} です。${small ? '四捨五入や切り捨てによる差かもしれません。' : ''}${uncertain ? '表に載っていない内訳がある可能性もあります。' : ''}${formulaNote}`,
+    reason: `${axis}の検算: ${describeSum(result.best, decimals)}。記載は ${shown(total.value)} で、差は ${shown(diff)} です。${small ? '四捨五入や切り捨てによる差かもしれません。' : ''}${uncertain ? '表に載っていない内訳がある可能性もあります。' : ''}${formulaNote}`,
     key: `${table.block.blockId}|${axis}|${cell.row}:${cell.col}`,
   });
 }
@@ -166,7 +237,7 @@ function checkSums(unit, table, stats, sumsByCell) {
   const report = (checked, make) => {
     const failed = checked.filter(item => !item.result.ok), passed = checked.length - failed.length;
     const none = checked.length >= 2 && !passed;
-    if (none && (checked.length >= 3 || PARTIAL_TABLE.test(table.text))) return;
+    if (none && PARTIAL_TABLE.test(table.text)) return;
     const add = (item, uncertain) => {
       const finding = make(item, uncertain);
       findings.push(finding);
@@ -180,20 +251,21 @@ function checkSums(unit, table, stats, sumsByCell) {
   if (!PARTIAL_TABLE.test(table.text)) {
     table.data.forEach((row, index) => {
       if (!row.kind || row.kind === 'net') return;
+      const rows = components(table, index, row);
+      if (rows.length < 2) return;
       const checked = [];
       for (const col of table.columns.filter(usable)) {
         const cell = row.byColumn.get(col), total = row.numbers.get(col);
         if (!total || total.percent) continue;
-        const items = [];
-        let complete = true;
-        for (const above of table.data.slice(0, index)) {
-          const number = above.numbers.get(col), source = above.byColumn.get(col);
-          if (!number) { if (source && !isBlank(source)) { if (/\d|非公開|n\/a|未定|集計中/i.test(source.text)) complete = false; else if (above.isHeader) { /* 途中の小見出し */ } } continue; }
-          if (number.percent !== total.percent || (above.isHeader && isYear(number))) continue;
-          items.push({ number, kind: above.kind === 'net' ? 'total' : above.kind, memo: /^[\s　(（]*(?:うち|内[、,，数訳]|of\s*which|including|注|参考)/i.test(above.label), row: above });
-        }
-        if (!complete || items.filter(item => !item.memo).length < 2) continue;
-        const result = checkTotalLine({ items, total });
+        const measure = table.units.get(col);
+        // Do not silently drop a wrapped, shifted or unreadable row.
+        if (rows.some(above => !above.numbers.has(col) && !/^\s*[-－―ー–—]\s*$/.test(above.byColumn.get(col)?.text || ''))) continue;
+        const items = rows.filter(above => above.numbers.has(col)).map(above => {
+          const number = above.numbers.get(col);
+          return { number, measure: numberUnit(number, rowUnit(above.label) || measure) };
+        });
+        if (items.length < 2) continue;
+        const result = additive(items, total, numberUnit(total, rowUnit(row.label) || measure));
         if (!result) continue;
         stats.numbers += items.length + 1;
         checked.push({ col, cell, total, result, decimals: total.decimals });
@@ -230,18 +302,20 @@ function checkSums(unit, table, stats, sumsByCell) {
     const left = table.columns.filter(other => other < col);
     const headers = left.map(other => table.headerOf.get(other) || '');
     if (headers.some(header => QUANTITY_HEADER.test(header) || UNIT_PRICE_HEADER.test(header))) continue;
-    const parts = left.filter(usable);
+    let parts = left.filter(usable);
+    const positions = parts.filter(other => totalKind(table.headerOf.get(other) || ''));
+    if (positions.length) parts = [...positions, ...parts.filter(other => other > positions.at(-1))];
     if (parts.length < 2) continue;
     const checked = [];
     for (const row of table.data) {
       if (row.labels.some(nonAdditiveRow)) continue;
       const total = row.numbers.get(col), cell = row.byColumn.get(col);
       if (!total || total.percent) continue;
-      const items = parts.map(other => ({ number: row.numbers.get(other), kind: totalKind(table.headerOf.get(other) || ''), source: row.byColumn.get(other) }));
-      if (items.some(item => !item.number && !isBlank(item.source))) continue;
+      const items = parts.map(other => ({ number: row.numbers.get(other), measure: numberUnit(row.numbers.get(other), table.units.get(other)), source: row.byColumn.get(other) }));
+      if (items.some(item => !item.number && !/^\s*[-－―ー–—]\s*$/.test(item.source?.text || ''))) continue;
       const present = items.filter(item => item.number && !item.number.percent);
       if (present.length < 2) continue;
-      const result = checkTotalLine({ items: present, total });
+      const result = additive(present, total, numberUnit(total, table.units.get(col)));
       if (!result) continue;
       stats.numbers += present.length + 1;
       checked.push({ row, cell, total, result, decimals: total.decimals });
@@ -250,42 +324,55 @@ function checkSums(unit, table, stats, sumsByCell) {
     if (checked.length >= 2 && passed * 2 < checked.length) continue;
     report(checked, item => sumFinding({ unit, table, row: item.row, cell: item.cell, total: item.total, result: item.result, axis: '横計', label: `${item.row.label || '各行'}の${(table.headerOf.get(col) || '合計').trim()}`, header: '' }));
   }
-  // 数量 × 単価 = 金額
+  // 数量 × 単価 = 金額。1行の明細でも、列の役割が明示されていれば検算する。
   const pick = pattern => table.columns.filter(col => pattern.test(table.headerOf.get(col) || ''));
-  const [quantity] = pick(QUANTITY_HEADER), [price] = pick(UNIT_PRICE_HEADER), amount = pick(AMOUNT_HEADER).find(col => col > Math.max(quantity ?? 0, price ?? 0));
-  if (quantity && price && amount) {
-    const rows = table.data.filter(row => !row.kind && row.numbers.get(quantity) && row.numbers.get(price) && row.numbers.get(amount)).map(row => {
-      const [q, p, a] = [quantity, price, amount].map(col => row.numbers.get(col)), expected = q.value * p.value;
-      return { row, a, q, p, expected, ok: near(expected, a.value, Math.max(a.unit, p.unit * Math.abs(q.value) / 2)) };
-    });
-    stats.numbers += rows.length * 3;
-    if (rows.some(item => item.ok)) for (const item of rows.filter(entry => !entry.ok)) {
-      const cell = item.row.byColumn.get(amount);
+  const quantities = pick(QUANTITY_HEADER), prices = pick(UNIT_PRICE_HEADER);
+  const amounts = pick(AMOUNT_HEADER).filter(col => !prices.includes(col) && !quantities.includes(col) && !RATE_HEADER.test(table.headerOf.get(col)));
+  const adjustments = [...table.headerOf.values()].join(' ') + ' ' + (table.block.table.title || '');
+  if (quantities.length === 1 && prices.length === 1 && amounts.length === 1 && !adjusted(adjustments) && !approximate(adjustments)) {
+    const [qCol] = quantities, [pCol] = prices, [aCol] = amounts;
+    for (const row of table.data) {
+      if (row.kind || adjusted(row.labels.join(' ')) || approximate(row.labels.join(' '))) continue;
+      const [q, p, a] = [qCol, pCol, aCol].map(col => row.numbers.get(col));
+      if (!q || !p || !a || q.percent || p.percent || a.percent || qCol === pCol) continue;
+      const quantity = numberUnit(q, table.units.get(qCol)), price = numberUnit(p, table.units.get(pCol)), amount = numberUnit(a, table.units.get(aCol));
+      if (isCurrency(quantity?.family) || isRateUnit(quantity?.family) || (price?.family && amount?.family && price.family !== amount.family)) continue;
+      if (price && !isCurrency(price.family) || amount && !isCurrency(amount.family)) continue;
+      const factor = (price?.scale || 1) / (amount?.scale || 1);
+      const expected = q.value * p.value * factor;
+      const tolerance = (a.decimals || amount?.scale > 1 ? a.unit / 2 : 0) + (p.decimals ? Math.abs(q.value) * p.unit * factor / 2 : 0);
+      stats.numbers += 3;
+      if (!Number.isFinite(expected) || near(expected, a.value, tolerance)) continue;
+      const cell = row.byColumn.get(aCol);
+      const show = (number, measure) => inUnit(number.value * (measure?.scale || 1), measure || {});
       findings.push(makeFinding('product_mismatch', {
-        unit, block: table.block, cell, summary: `「${item.row.label || '明細'}」の金額が数量×単価と合いません`, quote: rowQuote(item.row, cell), suggestion: `金額を確かめる（計算では ${comma(item.expected, item.a.decimals)}）`, kind: 'action',
-        reason: `${comma(item.q.value, item.q.decimals)} × ${comma(item.p.value, item.p.decimals)} = ${comma(item.expected, item.a.decimals)} ですが、記載は ${comma(item.a.value, item.a.decimals)} です。`,
+        unit, block: table.block, cell, summary: `「${row.label || '明細'}」の金額が数量×単価と合いません`, quote: rowQuote(row, cell), suggestion: `金額を確かめる（計算では ${show({ value: expected }, amount)}）`, kind: 'action',
+        reason: `${show(q, quantity)} × ${show(p, price)} = ${show({ value: expected }, amount)} ですが、記載は ${show(a, amount)} です。`,
+        key: table.block.blockId + '|' + cell.row + ':' + aCol,
       }));
     }
   }
   return findings;
 }
-
 // ---- 増減額・増減率・構成比 ------------------------------------------------------
-const PRIOR = /前期|前年|前年度|前回|前月|前四半期|昨年|旧|prior|previous|last\s*year|budget|予算|計画|目標|plan/i, CURRENT = /当期|当年|今期|今年|今回|当月|実績|current|this\s*year|actual|新/i;
+const PRIOR = /前期|前年|前年度|前回|前月|前四半期|昨年|旧|予算|計画|目標|\b(?:prior|previous|last\s*year|budget|plan|old|baseline)\b/i, CURRENT = /当期|当年|今期|今年|今回|当月|実績|新|\b(?:current|this\s*year|actual|new)\b/i;
 const CHANGE_RATE = /増減率|増加率|減少率|伸び率|伸長率|成長率|変化率|前年(?:同期|度|同月)?比|前期比|前月比|対前(?:年|期)|達成率|(?:change|growth|increase|variance|yoy|y\/y).{0,6}(?:%|rate)|%\s*(?:change|growth)|^yoy$/i;
-const CHANGE_AMOUNT = /増減額|増減$|差額|差異|増加額|減少額|^差$|^(?:change|variance|difference|increase(?:\s*\/?\s*\(?decrease\)?)?)$/i;
+const CHANGE_AMOUNT = /増減(?:額|数|量)?$|差額|差異|増加[額数量]|減少[額数量]|^差$|^(?:change|variance|difference|decrease|increase(?:\s*\/?\s*\(?decrease\)?)?)$/i;
+const CHANGE_POINT = /ポイント差|差.*ポイント|増減.*(?:pt|ポイント|bps)|(?:change|difference|variance).*(?:\bpp\b|point|pts?\b|bps)|^(?:percentage\s+points?|pp|ポイント|bps)$/i;
 function yearOf(text) {
   const s = fold(text), western = s.match(/(?:19|20)\d{2}/), era = s.match(/(令和|平成|R|H)\s*(元|\d{1,2})/);
   return western ? Number(western[0]) : era ? (/令|R/.test(era[1]) ? 2018 : 1988) + (era[2] === '元' ? 1 : Number(era[2])) : 0;
 }
-function rateTolerance(stated, a, b) {
+function rateTolerance(stated, a, b, rounded) {
   const step = 10 ** -stated.decimals, base = Math.abs(a.value);
-  return Math.max(1.5 * step, 0.5 * step + 100 * (b.unit / 2 / base + Math.abs(b.value) * (a.unit / 2) / base ** 2));
+  return step * 0.500001 + (rounded ? 100 * (b.unit / 2 / base + Math.abs(b.value) * (a.unit / 2) / base ** 2) : 0);
 }
 function checkRates(unit, table, stats) {
-  const findings = [], isRate = col => CHANGE_RATE.test(table.headerOf.get(col) || ''), isDiff = col => !isRate(col) && CHANGE_AMOUNT.test((table.headerOf.get(col) || '').split(' ').pop());
-  const targets = table.columns.filter(col => isRate(col) || isDiff(col));
-  const values = table.columns.filter(col => !isRate(col) && !isDiff(col) && !CODE_HEADER.test(table.headerOf.get(col) || '') && !RATE_HEADER.test(table.headerOf.get(col) || '') && table.data.some(row => row.numbers.get(col) && !row.numbers.get(col).percent));
+  const findings = [], header = col => fold(table.headerOf.get(col) || '').trim();
+  const isPoint = col => CHANGE_POINT.test(header(col)), isRate = col => !isPoint(col) && CHANGE_RATE.test(header(col));
+  const isDiff = col => !isRate(col) && CHANGE_AMOUNT.test(header(col).replace(/\s*\(.*$/, ''));
+  const targets = table.columns.filter(col => isRate(col) || isDiff(col) || isPoint(col));
+  const values = table.columns.filter(col => !targets.includes(col) && !CODE_HEADER.test(header(col)) && (!RATE_HEADER.test(header(col)) || PRIOR.test(header(col)) || CURRENT.test(header(col)) || yearOf(header(col))));
   for (const col of targets) {
     const before = values.filter(other => other < col), pool = before.length >= 2 ? before.slice(-2) : before.length + values.filter(other => other > col).length === 2 ? values : [];
     if (pool.length !== 2) continue;
@@ -294,30 +381,44 @@ function checkRates(unit, table, stats) {
     const byYear = yearOf(hx) && yearOf(hy) ? Math.sign(yearOf(hy) - yearOf(hx)) : 0;
     const orientations = byWords || byYear ? [byWords || byYear] : [1, -1];
     const evaluate = direction => table.data.map(row => {
-      const [a, b] = (direction > 0 ? [x, y] : [y, x]).map(other => row.numbers.get(other)), stated = row.numbers.get(col);
-      if (!a || !b || !stated || a.percent || b.percent) return null;
+      const [first, second] = direction > 0 ? [x, y] : [y, x];
+      const a = row.numbers.get(first), b = row.numbers.get(second), stated = row.numbers.get(col);
+      if (!a || !b || !stated || row.labels.some(approximate)) return null;
+      const [ma, mb, ms] = [first, second, col].map(c => numberUnit(row.numbers.get(c), table.units.get(c)));
+      if (!sameFamily(ma?.family || '', mb?.family || '') || ma?.scale !== mb?.scale) return null;
+      if (isPoint(col) || ms?.family === 'point') {
+        if (ma?.family !== 'percent' || stated.percent) return null;
+        const factor = ms?.scale || (/\bbps\b/i.test(header(col)) ? 0.01 : 1), expected = (b.value - a.value) / factor;
+        return { row, a, b, stated, expected, symbol: factor === 0.01 ? ' bps' : 'ポイント', ok: near(expected, stated.value, stated.unit / 2), formula: `${formatValue(b.value)}% − ${formatValue(a.value)}%` };
+      }
       if (isRate(col)) {
-        if (a.value <= 0 || b.value < 0 || Math.abs(stated.value) > 900) return null;
+        if (a.value <= 0 || b.value < 0) return null;
         // Excel で % 書式でない 0.052 のような値は、率として読む。
         const candidates = stated.percent || !row.byColumn.get(col).address || Math.abs(stated.value) >= 1 ? [stated] : [{ ...stated, value: stated.value * 100, decimals: Math.max(0, stated.decimals - 2) }, stated];
         const change = (b.value - a.value) / a.value * 100, ratio = b.value / a.value * 100;
         // 「減少率」は減った量を正で記載する表もある。
-        const decrease = /減少率/.test(table.headerOf.get(col)) && change < 0;
-        const ok = candidates.some(item => (decrease ? [change, -change] : [change, ratio]).some(value => Math.abs(value - item.value) <= rateTolerance(item, a, b)));
-        const asRatio = /比$|比率|達成率/.test(compact(table.headerOf.get(col))) && Math.abs(ratio - stated.value) < Math.abs(change - stated.value);
-        return { row, a, b, stated: candidates[0], ok, expected: asRatio ? ratio : decrease ? -change : change, formula: decrease ? '減少額 ÷ 元の値' : asRatio ? `${comma(b.value, b.decimals)} ÷ ${comma(a.value, a.decimals)}` : `(${comma(b.value, b.decimals)} − ${comma(a.value, a.decimals)}) ÷ ${comma(a.value, a.decimals)}` };
+        const decrease = /減少率|\bdecrease/i.test(header(col)) && change < 0;
+        const ratioOnly = /達成率/.test(header(col)), either = /比|yoy|y\/y/i.test(header(col));
+        const expectedValues = ratioOnly ? [ratio] : decrease ? [change, -change] : either ? [change, ratio] : [change];
+        const ok = candidates.some(item => expectedValues.some(value => Math.abs(value - item.value) <= rateTolerance(item, a, b, ma?.scaled || a.decimals || b.decimals)));
+        const asRatio = ratioOnly || either && Math.abs(ratio - stated.value) < Math.abs(change - stated.value);
+        const av = inUnit(a.value * (ma?.scale || 1), ma || {}), bv = inUnit(b.value * (mb?.scale || 1), mb || {});
+        return { row, a, b, stated: candidates[0], ok, expected: asRatio ? ratio : decrease ? -change : change, formula: asRatio ? `${bv} ÷ ${av}` : decrease ? `(${av} − ${bv}) ÷ ${av}` : `(${bv} − ${av}) ÷ ${av}` };
       }
-      if (stated.percent) return null;
-      return { row, a, b, stated, ok: near(b.value - a.value, stated.value, Math.max(a.unit, b.unit, stated.unit)), expected: b.value - a.value, formula: `${comma(b.value, b.decimals)} − ${comma(a.value, a.decimals)}` };
+      if (stated.percent || ma?.family === 'percent' || ms && ma && (ms.family !== ma.family || ms.scale !== ma.scale)) return null;
+      const decrease = /減少|\bdecrease/i.test(header(col)) && a.value > b.value, expected = decrease ? a.value - b.value : b.value - a.value;
+      const ok = near(expected, stated.value, ma?.scaled ? Math.max(a.unit, b.unit, stated.unit) : stated.unit / 2) || decrease && near(-expected, stated.value, stated.unit / 2);
+      const av = inUnit(a.value * (ma?.scale || 1), ma || {}), bv = inUnit(b.value * (mb?.scale || 1), mb || {});
+      return { row, a, b, stated, ok, expected, symbol: ms?.symbol || ma?.symbol, formula: decrease ? av + ' − ' + bv : bv + ' − ' + av };
     }).filter(Boolean);
     const best = orientations.map(evaluate).sort((p, q) => q.filter(item => item.ok).length - p.filter(item => item.ok).length)[0];
     const passed = best.filter(item => item.ok).length;
     stats.numbers += best.length;
-    // 列の意味を取り違えていれば、どの行も合わない。1行も合わない複数行の表は指摘しない。
-    if ((best.length >= 2 && passed * 2 < best.length) || (orientations.length > 1 && !passed)) continue;
+    // 前後関係を数値から推定したときは、別の行でも計算が合うことが必要。
+    if (orientations.length > 1 && (!passed || passed * 2 < best.length)) continue;
     for (const item of best.filter(entry => !entry.ok)) {
       const cell = item.row.byColumn.get(col), rate = isRate(col), decimals = rate ? Math.max(1, item.stated.decimals) : item.stated.decimals;
-      const expected = `${item.expected > 0 && /^[+＋]/.test(cell.text) ? '+' : ''}${comma(item.expected, decimals)}${rate ? '%' : ''}`;
+      const expected = `${item.expected > 0 && /^[+＋]/.test(cell.text) ? '+' : ''}${comma(item.expected, decimals)}${item.symbol || (rate ? '%' : '')}`;
       findings.push(makeFinding('rate_mismatch', {
         unit, block: table.block, cell, summary: `「${item.row.label || '各行'}」の${rate ? '増減率・比率' : '増減額'}が、前後の値から計算した結果と合いません`, quote: rowQuote(item.row, cell),
         suggestion: `${rate ? '率' : '増減額'}を確かめる（計算では ${expected}）`, kind: 'action', reason: `${item.formula} = ${expected} ですが、記載は ${cell.text} です。`,
@@ -326,11 +427,31 @@ function checkRates(unit, table, stats) {
   }
   // 構成比の内訳は 100% になる。
   for (const col of table.columns.filter(other => /構成比|構成割合|内訳比|share\s*of\s*total|%\s*of\s*(?:the\s*)?total|composition/i.test(table.headerOf.get(other) || ''))) {
-    const rows = table.data.filter(row => row.numbers.get(col)), leaves = rows.filter(row => !row.kind && !/^(?:うち|内)/.test(row.label)), total = rows.find(row => row.kind === 'total' || row.kind === 'grand');
+    const rows = table.data.filter(row => row.numbers.get(col)), leaves = rows.filter(row => !row.kind && !memoLine.test(row.label)), total = rows.find(row => row.kind === 'total' || row.kind === 'grand');
     const scale = rows.every(row => !row.numbers.get(col).percent && Math.abs(row.numbers.get(col).value) <= 1.0001) && rows.some(row => row.byColumn.get(col).address) ? 100 : 1;
     const sum = leaves.reduce((n, row) => n + row.numbers.get(col).value * scale, 0), step = 10 ** -Math.max(0, ...leaves.map(row => row.numbers.get(col).decimals));
     if (leaves.length < 2 || rows.some(row => row.kind === 'sub') || PARTIAL_TABLE.test(table.text) || !(total && near(total.numbers.get(col).value * scale, 100, 0.5)) && !(sum > 90 && sum < 110)) continue;
+    if (rows.length !== table.data.length || rows.filter(row => row.kind).length > 1 || /複数回答|重複|multiple responses/i.test(table.text)) continue;
     stats.numbers += leaves.length;
+    const parts = table.columns.filter(c => c !== col && !RATE_HEADER.test(header(c)) && !CODE_HEADER.test(header(c)) && !targets.includes(c));
+    if (total && parts.length === 1) {
+      const [valueCol] = parts, base = total.numbers.get(valueCol);
+      const values = leaves.map(row => row.numbers.get(valueCol));
+      if (base?.value > 0 && values.every(x => x && !x.percent && x.value >= 0 && x.suffix === base.suffix) && near(values.reduce((n, x) => n + x.value, 0), base.value, 0)) {
+        stats.numbers += values.length + 1;
+        const issues = [];
+        for (const row of leaves) {
+          const own = row.numbers.get(valueCol), stated = row.numbers.get(col), cell = row.byColumn.get(col);
+          const expected = own.value / base.value * 100;
+          const slack = 0.5 * stated.unit * scale + (table.units.get(valueCol)?.scaled ? 50 * (own.unit + base.unit * own.value / base.value) / base.value : 0);
+          if (near(stated.value * scale, expected, slack)) continue;
+          const calc = formatValue(expected, Math.max(1, stated.decimals)) + '%';
+          issues.push(makeFinding('rate_mismatch', { unit, block: table.block, cell, summary: `「${row.label}」の構成比が内訳と合計から計算した割合と違います`, quote: rowQuote(row, cell),
+            suggestion: '構成比を確かめる（計算では ' + calc + '）', kind: 'action', reason: `${own.shown} ÷ ${base.shown} = ${calc} ですが、記載は ${cell.text} です。`, key: table.block.blockId + '|' + cell.row + ':' + col }));
+        }
+        if (issues.length) { findings.push(...issues); continue; }
+      }
+    }
     if (Math.abs(sum - 100) <= Math.max(0.5, leaves.length * step / 2) + 1e-9) continue;
     const row = total || leaves[leaves.length - 1], cell = row.byColumn.get(col);
     findings.push(makeFinding('rate_mismatch', {
@@ -342,7 +463,7 @@ function checkRates(unit, table, stats) {
 }
 
 // ---- 文中の数量 ----------------------------------------------------------------
-const JA_SCALE = { 兆: 1e12, 千億: 1e11, 百億: 1e10, 十億: 1e9, 億: 1e8, 千万: 1e7, 百万: 1e6, 十万: 1e5, 万: 1e4, 千: 1e3 };
+const JA_SCALE = JP_SCALE;
 const EN_SCALE = { trillion: 1e12, tn: 1e12, billion: 1e9, bn: 1e9, b: 1e9, million: 1e6, mn: 1e6, m: 1e6, thousand: 1e3, k: 1e3 };
 const JA_QUANTITY = /([△▲+\-]\s*)?(\d[\d,]*(?:\.\d+)?)\s*(兆|千億|百億|十億|億|千万|百万|十万|万|千)?((?:\s*\d[\d,]*(?:\.\d+)?\s*(?:億|千万|百万|十万|万|千))*)(?:\s*(\d[\d,]*)(?=\s*円))?\s*(円|米ドル|ドル|ユーロ|人民元|%|パーセント|ポイント|pt|bps|件|人|名|社|台|個|株|店舗|拠点|カ国|か国)?/g;
 const EN_QUANTITY = /(?:(US\$|\$|¥|€|£|JPY|USD|EUR|GBP)\s*)?(\(|-)?(?:(¥|\$|€|£)\s*)?(\d[\d,]*(?:\.\d+)?)(?:\s*-?\s*(trillion|billion|million|thousand|tn|bn|mn)s?\b|(K|M|B)\b)?\s*(yen|US\s*dollars|dollars|euros|percentage\s*points?|percent|%|bps|pts?\b|units|shares|people|employees|companies|stores)?/gi;
@@ -575,7 +696,12 @@ const CAPTION_UNITS = [
 ];
 export function captionUnit(text) {
   const source = fold(text);
-  for (const [pattern, scale, family] of CAPTION_UNITS) if (pattern.test(source)) return { scale, family };
+  for (const [pattern, scale, family] of CAPTION_UNITS) {
+    const match = pattern.exec(source);
+    if (match) return { scale, family, symbol: match[0].replace(/^単位\s*:?\s*|[()]/g, ''), scaled: scale > 1 };
+  }
+  const unit = /単位\s*:\s*([^\s、,、()]+)|\bunits?\s*:\s*([A-Za-z²³0-9]+)/i.exec(source);
+  if (unit) return describeUnit(unit[1] || unit[2]);
   return null;
 }
 function tableContext(unit, block) {

@@ -111,7 +111,8 @@ export function createKoseiEngineController(callbacks = {}) {
 
   // ---- 文書 -----------------------------------------------------------------
   const assertIdle = () => { if (session.running) throw new Error('チェックの実行中です。中断してから、文書を変えてください。'); };
-  const release = document => { const pdf = document?.pdfContext; if (pdf) setTimeout(() => { if (target !== document && !references.includes(document)) Promise.resolve(pdf.loadingTask?.destroy?.()).catch(() => {}); }, 3000).unref?.(); };
+  const closePdf = document => { Promise.resolve(document?.pdfContext?.destroy?.()).catch(() => {}); };
+  const release = document => { if (document?.pdfContext) setTimeout(() => { if (target !== document && !references.includes(document)) closePdf(document); }, 3000).unref?.(); };
   function resetResults() { token++; session = newSession(); manual = null; emit('onFindingsChange', [], getCoverage()); changed(); }
   function readStatuses(document) {
     try { const saved = JSON.parse(storage()?.getItem(STATUS_KEY + document.sha256) || '{}'); return saved && typeof saved === 'object' ? saved : {}; } catch { return {}; }
@@ -159,7 +160,7 @@ export function createKoseiEngineController(callbacks = {}) {
   async function detectLanguageFromUrl(url, fileName) {
     const document = await loadDocument(await fetchBytes(url), fileName || decodeURIComponent(String(url).split(/[?#]/)[0].split('/').pop() || ''));
     const result = { language: LANGUAGE_LABELS[document.language], pages: document.unitCount, sample_chars: document.totalChars };
-    Promise.resolve(document.pdfContext?.loadingTask?.destroy?.()).catch(() => {});
+    closePdf(document);
     return result;
   }
 

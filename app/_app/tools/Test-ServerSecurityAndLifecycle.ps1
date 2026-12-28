@@ -81,6 +81,7 @@ function Invoke-MockRoute {
         Invoke-KoseiRoute -Context $ctx -Settings $script:TestSettings -ServerState $script:TestServerState
         return [pscustomobject]@{
             StatusCode     = [int]$res.StatusCode
+            Bytes          = $res.OutputStream.Bytes
             Body           = [string]$res.OutputStream.Text
             StreamPosition = [int64]$req.InputStream.Position
         }
@@ -183,6 +184,8 @@ try {
     # =========================================================================
     $sampleJobId = '0123456789abcdef0123456789abcdef'
     $mutationRoutes = @(
+        @{ Path = '/api/pdf/session'; Body = 'invalid' },
+        @{ Path = '/api/pdf/render'; Body = '{}' },
         @{ Path = '/api/review/jobs'; Body = '{"packets":[]}' },
         @{ Path = '/api/review/cancel'; Body = '{}' },
         @{ Path = '/api/review/recoverable/ack'; Body = '{}' },
@@ -299,17 +302,37 @@ try {
     # =========================================================================
     # 4. L4: Static file serving uses strict whitelist
     # =========================================================================
+    $headers = @{Host='127.0.0.1:8098';Origin='http://127.0.0.1:8098'}
+    $binary = [IO.File]::ReadAllBytes((Join-Path $appRoot 'tools/fixtures/native-pdf/Stream.pdf'))
+    $r = Invoke-MockRoute POST /api/pdf/session $headers -RawBytes $binary -Chunked
+    Assert-Eq 200 $r.StatusCode $r.Body
+    $info = $r.Body | ConvertFrom-Json
+    Assert-Eq 90 $info.pages[0].rotation 'PDF rotation'
+    Assert-Eq 792 $info.pages[0].widthPt 'PDF width in points'
+    Assert-Eq 612 $info.pages[0].heightPt 'PDF height in points'
+    foreach ($format in 'png','jpeg','jpg') {
+        $body = @{sha256=$info.sha256;pageNumber=1;destinationWidth=100;format=$format} | ConvertTo-Json
+        $r = Invoke-MockRoute POST /api/pdf/render $headers $body
+        Assert-Eq 200 $r.StatusCode 'PDF render'
+        $magic = if ($format -eq 'png') { '89-50-4E-47' } else { 'FF-D8-FF' }
+        Assert-True ([BitConverter]::ToString($r.Bytes,0,4).StartsWith($magic)) 'PDF image header'
+    }
+    $invalid = @{sha256=$info.sha256;pageNumber=2} | ConvertTo-Json
+    Assert-Eq 400 (Invoke-MockRoute POST /api/pdf/render $headers $invalid).StatusCode 'invalid page'
+    Assert-Eq 422 (Invoke-MockRoute POST /api/pdf/session $headers 'bad').StatusCode 'unreadable PDF'
+    Assert-Eq 400 (Invoke-MockRoute POST /api/pdf/session $headers).StatusCode 'empty PDF'
+    $badHash = $headers + @{'X-Pdf-Sha256'='0'*64}
+    Assert-Eq 400 (Invoke-MockRoute POST /api/pdf/session $badHash -RawBytes $binary).StatusCode 'PDF hash mismatch'
+    Clear-KoseiPdfSessions
+    Assert-Eq 404 (Invoke-MockRoute POST /api/pdf/render $headers $body).StatusCode 'session cleared'
+
     $allowedStaticPaths = @(
         '/',
         '/index.html',
         '/VERSION',
         '/js/review-merge.mjs',
         '/js/review-merge.mjs?v=78',
-        '/pdfjs/build/pdf.min.mjs',
-        '/pdfjs/build/pdf.worker.compat.mjs',
-        '/pdfjs/cmaps/78-EUC-H.bcmap',
-        '/pdfjs/wasm/jbig2.wasm',
-        '/pdflib/pdf-lib.esm.min.js'
+        '/js/native-pdf.mjs'
     )
     foreach ($p in $allowedStaticPaths) {
         $resolved = Resolve-KoseiStaticPath -UrlPath $p
@@ -338,6 +361,8 @@ try {
         '/tools/Test-Launcher.ps1',
         '/js/../Start-KoseiAssist.ps1',
         '/js/..%2fStart-KoseiAssist.ps1',
+        '/pdfjs/build/pdf.min.mjs',
+        '/pdflib/pdf-lib.esm.min.js',
         '/pdfjs/LICENSE'
     )
     foreach ($p in $blockedStaticPaths) {

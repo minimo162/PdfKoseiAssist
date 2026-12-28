@@ -1,6 +1,6 @@
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { runHeadlessPdfJsPage } from "./pdfjs-headless-runner.mjs";
+import { runHeadlessPdfPage } from "./pdfjs-headless-runner.mjs";
 
 const prefix = `kosei-runner-exit-test-${process.pid}-`;
 const dirs = () => readdirSync(tmpdir()).filter(name => name.startsWith(prefix)).sort();
@@ -10,7 +10,7 @@ const started = Date.now();
 let rejected = false;
 try {
   process.env.KOSEI_BROWSER = process.execPath;
-  await runHeadlessPdfJsPage({
+  await runHeadlessPdfPage({
     appDir: new URL("..", import.meta.url).pathname,
     html: "<!doctype html><title>must not open</title>",
     tempPrefix: prefix,

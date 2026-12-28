@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import {
-  PDFJS_EXTRACT_SCHEMA, PDFJS_BUNDLED_VERSION, TEXT_RECONSTRUCTION_VERSION,
+  NATIVE_PDF_SCHEMA, NATIVE_PDF_VERSION, TEXT_RECONSTRUCTION_VERSION,
   EXTRACT_TEXT_SEPARATOR, sha256Text,
 } from "./pdfjs-headless-runner.mjs";
 
@@ -23,8 +23,8 @@ try {
     "グローバル販売台数は304千台となりました。\n（単位：千台）\n計 301 304 +4 +1.2%",
     "(単位：千台／億円)\n(左肩：売上高利益率)\n％ ％ ％ ％\n計 3 10,998 △8.8 12,857 +16.9\n日 本 29 32 +10.5 33 +2.7\n北 米 30 147 +0.7 154 +4.8\n計 34 301 △2.8 304 +1.2",
   ];
-  const validExtract = { schema: PDFJS_EXTRACT_SCHEMA, source: "mazda-mini.pdf",
-    sourceSha256: "0".repeat(64), pdfjsVersion: PDFJS_BUNDLED_VERSION,
+  const validExtract = { schema: NATIVE_PDF_SCHEMA, source: "mazda-mini.pdf",
+    sourceSha256: "0".repeat(64), engineVersion: NATIVE_PDF_VERSION,
     reconstructionVersion: TEXT_RECONSTRUCTION_VERSION,
     textSha256: sha256Text(pages.join(EXTRACT_TEXT_SEPARATOR)), pages };
   writeFileSync(input, JSON.stringify(validExtract));
@@ -43,7 +43,7 @@ try {
 
   for (const [name, patch] of [
     ["本文改変", { pages: [...pages.slice(0, -1), pages.at(-1) + "x"] }],
-    ["PDF.js版不一致", { pdfjsVersion: "0.0.0" }],
+    ["Native PDF版不一致", { engineVersion: "0.0.0" }],
     ["行復元版不一致", { reconstructionVersion: "legacy" }],
     ["schema欠落", { schema: undefined }],
   ]) {

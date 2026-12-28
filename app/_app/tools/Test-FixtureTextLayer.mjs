@@ -31,7 +31,7 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { runHeadlessPdfJsPage } from "./pdfjs-headless-runner.mjs";
+import { runHeadlessPdfPage } from "./pdfjs-headless-runner.mjs";
 import { Masker, maskSidecarByRole, verify } from "../js/number-mask.mjs";
 import { NUMBER_PAIRS, LOCAL_ERRORS }
   from "../docs/benchmarks/fixtures/long-fixture-content.mjs";
@@ -51,15 +51,13 @@ for (const f of [...FIXTURES.map(x => x.pdf), "gold-long.json"]) {
   }
 }
 
-// pdf.js はブラウザ用ビルドなので Node からは読めない（DOMMatrix が無い）。
-// 製品と同じ pdfjs で読むために、ローカルに配ってヘッドレスブラウザで実行する。
+// 製品と同じモジュールをヘッドレスブラウザで実行する。
 const PAGE = `<!doctype html><meta charset="utf-8"><script type="module">
 const post = t => fetch("/result", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(t) });
 const progress = t => fetch("/progress", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(t) });
 try {
   const startedAt = performance.now();
-  const pdfjs = await import("/app/pdfjs/build/pdf.min.mjs");
-  pdfjs.GlobalWorkerOptions.workerSrc = "/app/pdfjs/build/pdf.worker.min.mjs";
+  const { openNativePdfDocument } = await import("/app/js/native-pdf.mjs");
   const reconstructDetailed = ${reconstructTextContentDetailed.toString()};
   const marginaliaSignatureKeys = ${marginaliaSignatureKeys.toString()};
   const collectRepeatedMarginaliaSignatures = ${collectRepeatedMarginaliaSignatures.toString()};
@@ -71,16 +69,16 @@ try {
   const out = { files: [], missing: [], notUnique: [], pages: {}, timings: [] };
   for (const f of ${JSON.stringify(FIXTURES.map(x => x.pdf))}) {
     const fileStartedAt = performance.now();
-    const doc = await pdfjs.getDocument(base + f).promise;
+    const doc = await openNativePdfDocument(await (await fetch(base + f)).arrayBuffer());
     const layouts = new Array(doc.numPages);
-    // 401ページを1ページずつ待つ必要はない。pdf.js workerへ小さなバッチで渡し、
-    // メモリを抑えながらページ取得の待ち時間を重ねる。
+    // メモリ使用量を抑えるため、ページを小分けに読み取る。
     const batchSize = 8;
     for (let first = 1; first <= doc.numPages; first += batchSize) {
       const pageNumbers = Array.from({ length: Math.min(batchSize, doc.numPages - first + 1) }, (_, i) => first + i);
       const extracted = await Promise.all(pageNumbers.map(async p => {
         const page = await doc.getPage(p);
         const c = await page.getTextContent();
+        if (page.extractionWarning) throw Error(page.extractionWarning);
         const viewport = page.getViewport({ scale:1 });
         const layout = reconstructDetailed(c, { page:{ width:viewport.width, height:viewport.height, rotation:viewport.rotation || 0 } });
         page.cleanup();
@@ -120,7 +118,7 @@ const timeoutMs = Math.max(30000, Number(process.env.KOSEI_FIXTURE_TIMEOUT_MS) |
 const idleTimeoutMs = Math.max(30000, Number(process.env.KOSEI_FIXTURE_IDLE_TIMEOUT_MS) || 90000);
 let data;
 try {
-  data = await runHeadlessPdfJsPage({ appDir, html:PAGE, tempPrefix:"kosei-textlayer-", batchLabel:"401ページfixture抽出", idleTimeoutMs, totalTimeoutMs:timeoutMs });
+  data = await runHeadlessPdfPage({ appDir, html:PAGE, tempPrefix:"kosei-textlayer-", batchLabel:"401ページfixture抽出", idleTimeoutMs, totalTimeoutMs:timeoutMs });
 } catch (error) {
   console.error("  FAIL 抽出そのものに失敗: " + error.message);
   process.exit(1);
@@ -132,9 +130,9 @@ const t = (name, cond, detail) => {
   else console.log(`  ok   ${name}`);
 };
 
-console.log(`  info PDF.js抽出: ${data.files.reduce((n, f) => n + f.pages, 0)}ページ / ${(data.elapsedMs / 1000).toFixed(1)}秒`
+console.log(`  info Native PDF抽出: ${data.files.reduce((n, f) => n + f.pages, 0)}ページ / ${(data.elapsedMs / 1000).toFixed(1)}秒`
   + `（${data.timings.map(x => `${x.file} ${(x.ms / 1000).toFixed(1)}秒`).join("、")}）`);
-t("PDF.js抽出が10秒以内", data.elapsedMs <= 10000, `${data.elapsedMs}ms > 10000ms`);
+t("Native PDF抽出が10秒以内", data.elapsedMs <= 10000, `${data.elapsedMs}ms > 10000ms`);
 
 for (const f of data.files) {
   // 見た目は同じで、ページ数の検査も通る。抽出テキストだけが別物になる種類の壊れ方。

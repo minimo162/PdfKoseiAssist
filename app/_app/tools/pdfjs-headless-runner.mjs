@@ -1,4 +1,4 @@
-// 共通ヘッドレスEdgeランナー。PDF.jsを使う監査・統合試験の起動、進捗監視、
+// 共通ヘッドレスEdgeランナー。Native PDFを使う監査・統合試験の起動、進捗監視、
 // エラー診断、プロファイル単位の終了処理を1か所に集約する。
 import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -9,8 +9,8 @@ import { createHash } from "node:crypto";
 import { killHeadlessByProfile } from "./headless-cleanup.mjs";
 import { TEXT_RECONSTRUCTION_VERSION } from "../js/pdf-text-reconstruct.mjs";
 
-export const PDFJS_EXTRACT_SCHEMA = "kosei-pdfjs-extract-v1";
-export const PDFJS_BUNDLED_VERSION = "5.6.205";
+export const NATIVE_PDF_SCHEMA = "kosei-native-pdf-extract-v1";
+export const NATIVE_PDF_VERSION = "1.0.0";
 export { TEXT_RECONSTRUCTION_VERSION };
 export const EXTRACT_TEXT_SEPARATOR = "\n\f\n";
 
@@ -26,8 +26,8 @@ export function findBrowserExe() {
 const MIME = { ".mjs":"text/javascript", ".js":"text/javascript", ".html":"text/html; charset=utf-8", ".pdf":"application/pdf", ".json":"application/json" };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-export async function runHeadlessPdfJsPage({
-  appDir, html, routes = {}, tempPrefix = "kosei-pdfjs-", batchLabel = "PDF.js",
+export async function runHeadlessPdfPage({
+  appDir, html, routes = {}, tempPrefix = "kosei-native-pdf-", batchLabel = "Native PDF",
   startupTimeoutMs = 10000, idleTimeoutMs = 90000, totalTimeoutMs = 300000,
   onProgress = null,
 }) {
