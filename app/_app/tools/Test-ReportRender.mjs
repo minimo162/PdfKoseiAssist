@@ -101,6 +101,13 @@ try {
   const single = join(temp, '結果.html');
   writeFileSync(single, html);
   const folder = writeFolder('結果', (await buildReportFiles(source, { css }, options)).files);
+  // 描かれる幅には Windows の表示倍率が掛かる。どのパソコンでも、倍率 100%（1600px）と 150%（2400px）の両方の画像で確かめる。
+  const osScale = Number(html.match(/\["target:1"\]=\{"width":(\d+)/)[1]) / 1600;
+  const folders = [];
+  for (const width of [1600, 2400]) {
+    const sized = { renderPageImage: page => client.render({ ...page, destinationWidth: Math.round(width / osScale) }) };
+    folders.push({ width, root: writeFolder('結果' + width, (await buildReportFiles(source, { css }, sized)).files) });
+  }
 
   browser = await launch();
   const context = await browser.newContext({ viewport: { width: 1500, height: 900 }, deviceScaleFactor: 2 });
@@ -186,10 +193,11 @@ try {
     console.log('  ok   結果フォルダ（file://）');
   }
   // ---- 4. 結果フォルダの入口から ----
-  {
-    const report = await open(await serve(folder)), { page, requests } = report;
+  for (const { width: expected, root } of folders) {
+    const report = await open(await serve(root)), { page, requests } = report;
     await checkAll(report);
     const packed = await page.evaluate(() => window.__PDF_KOSEI_PAGE_IMAGES__['target:1'].width);
+    assert(Math.abs(packed - expected) <= 2, `同梱の画像の幅（${packed}、想定 ${expected}）`);
     assert(!requests.some(url => url.endsWith('/api/pdf/render')), 'ふつうの大きさでは同梱の画像を使う');
     for (const side of [0, 1]) {
       const { width } = await zoomTo300(page, side);
@@ -197,7 +205,7 @@ try {
     }
     assert.equal(requests.filter(url => url.endsWith('/api/pdf/session')).length, 2, '対象と資料を 1 回ずつ渡す');
     assert.deepEqual(report.errors.filter(text => !/404/.test(text)), []);
-    console.log('  ok   結果フォルダの入口（高い倍率は描き直す）');
+    console.log(`  ok   結果フォルダの入口（同梱 ${packed}px、高い倍率は描き直す）`);
   }
   console.log('Test-ReportRender: PASS');
 } finally {

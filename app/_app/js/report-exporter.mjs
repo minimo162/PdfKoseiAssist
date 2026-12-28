@@ -519,7 +519,7 @@ export function createReviewKit() {
           ratio = Math.min(ratio, Math.sqrt(16e6 / (rec.w * rec.h * s * s)));
           const viewport = page.getViewport({ scale: s * ratio });
           // 描き直しは少し待つ。幅や倍率を続けて変えている途中の大きさは、描かずに済ませる。
-          job.task = renderPage({ doc, pdf, sha256: pdf.sha256, rawBytes: pdf.rawBytes, pageNumber: i + 1, destinationWidth: Math.ceil(viewport.width), wait: rec.drawn ? 120 : 0 });
+          job.task = renderPage({ doc, pdf, sha256: pdf.sha256, rawBytes: pdf.rawBytes, pageNumber: i + 1, destinationWidth: Math.ceil(viewport.width), enlarged: s > Math.max(1, fitScale()), wait: rec.drawn ? 120 : 0 });
           const canvas = await job.task.promise;
           if (rec.job !== job) return;
           rec.sheet.replaceChildren(canvas);
@@ -1333,6 +1333,7 @@ export function reportMain(createKit, createEngine) {
     return pdfs.get(doc);
   }
   // 紙面は同梱の画像で見せる。結果フォルダの入口から開いたときは、画像より大きく拡げた分だけ描き直す。
+  // 同梱の画像の幅は、書き出したパソコンの表示倍率で変わる。幅だけで決めず、100% と幅合わせまでは描き直さない。
   const client = served ? kit.createPageClient() : null;
   async function packedImage(doc, n, signal) {
     if (!doc.pageImages) return null;
@@ -1341,9 +1342,9 @@ export function reportMain(createKit, createEngine) {
     while (!images() && document.readyState !== 'complete') { await new Promise(done => setTimeout(done, 30)); signal.throwIfAborted(); }
     return images() || null;
   }
-  async function renderPageImage({ doc, signal, ...page }) {
+  async function renderPageImage({ doc, signal, enlarged, ...page }) {
     const packed = await packedImage(doc, page.pageNumber, signal);
-    if (client && (!packed || page.destinationWidth > packed.width)) {
+    if (client && (!packed || (enlarged && page.destinationWidth > packed.width))) {
       try { return await client.render({ ...page, signal }); }
       catch (error) { if (signal.aborted || !packed) throw error; console.warn(error); }
     }
